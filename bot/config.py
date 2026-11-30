@@ -896,6 +896,7 @@ RECRUIT_MODES: tuple[str, ...] = ("smart", "manual")
 MISSION_MODES: tuple[str, ...] = (
     "turkey_pumpkin",
     "eudemon_garden",
+    "hunting_house",
     "assassins_plot",
     "blacksmith_trouble",
     "rock_village",
@@ -905,6 +906,7 @@ MISSION_MODES: tuple[str, ...] = (
 MISSION_MODE_LABELS: dict[str, str] = {
     "turkey_pumpkin": "Event Turkey Boss",
     "eudemon_garden": "Hunting House - Eudemon Garden",
+    "hunting_house": "Hunting House (Auto-Sweep)",
     "assassins_plot": "Grade A (Lv 54) - The Assassins' Plot",
     "blacksmith_trouble": "Grade A (Lv 52) - Blacksmith's Trouble",
     "rock_village": "Grade A (Lv 44) - Request from the Rock Village",
@@ -1415,7 +1417,7 @@ def load_config(config_path: Path) -> BotConfig:
         raise ValueError(f"browser_prefer_monitor tidak valid: {prefer_monitor}")
 
     mission_mode = str(raw.get("mission_mode", "turkey_pumpkin"))
-    if mission_mode not in MISSION_MODES:
+    if mission_mode not in MISSION_MODES and not mission_mode.startswith("custom_"):
         raise ValueError(f"mission_mode tidak valid: {mission_mode}")
 
     recruit_mode = str(raw.get("recruit_mode", "smart"))

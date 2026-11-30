@@ -22,6 +22,8 @@ HTTP_PROTECTED_PREFIXES: tuple[str, ...] = (
     "config.json",
     "nshub_brain.json",
     "templates_local",
+    "amf_schema_report.json",
+    "custom_missions.json",
     "debug",
     "browser_profile",
     ".venv",

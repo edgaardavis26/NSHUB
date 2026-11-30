@@ -15,6 +15,7 @@ from bot.progress import FriendCard
 
 BRAIN_FILENAME = "nshub_brain.json"
 TEMPLATES_LOCAL_DIRNAME = "templates_local"
+SELF_HEAL_EXCLUDED_PREFIXES: tuple[str, ...] = ("npc_", "enemy_", "slot_", "char_slot_")
 
 
 def estimate_enemy_hp_ratio(frame_bgr: np.ndarray) -> float | None:
@@ -404,11 +405,18 @@ class SelfLearningBrain:
         score: float,
         *,
         threshold: float = 0.80,
+        expected_shape: tuple[int, int] | None = None,
     ) -> Path | None:
         if (
-            crop_bgr is None
+            not name
+            or name.startswith(SELF_HEAL_EXCLUDED_PREFIXES)
+            or crop_bgr is None
             or crop_bgr.size == 0
             or crop_bgr.ndim != 3
+            or crop_bgr.shape[0] < 16
+            or crop_bgr.shape[1] < 16
+            or (expected_shape is not None and crop_bgr.shape[:2] != expected_shape)
+            or float(crop_bgr.std()) < 18.0
             or score < threshold
             or score >= min(0.92, threshold + 0.08)
         ):

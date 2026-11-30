@@ -14,6 +14,11 @@ from typing import Callable, Protocol
 import cv2
 import numpy as np
 
+from bot.amf_reader import (
+    is_friend_on_recruit_cooldown,
+    resolve_friend_cards_with_amf,
+)
+from bot.custom_missions import CustomMissionSpec, load_custom_missions
 from bot.combat_script import (
     ParsedCombatScript,
     evaluate_combat_script,
@@ -52,6 +57,7 @@ from bot.dpi import is_emergency_stop_triggered
 from bot.hotkeys import MacroController
 from bot.progress import (
     MissionProgressTracker,
+    _normalize_ocr_fuzzy,
     find_recruit_button_by_custom_name,
     format_duration_short,
     pick_smart_recruit_cards,
@@ -331,6 +337,8 @@ class BossMissionRunner:
         self._turn_counted_this_turn: bool = False
         self._cached_combat_script: tuple[str, float, ParsedCombatScript] | None = None
         self._last_page_flip_thumb: np.ndarray | None = None
+        self.custom_missions: dict[str, CustomMissionSpec] = {}
+        self._custom_page_flips: int = 0
         self._consecutive_idle_steps: int = 0
         self._last_forest_npc_and_offset: tuple[str, int] | None = None
         self._pending_latency_kind: str | None = None
@@ -340,6 +348,28 @@ class BossMissionRunner:
         self._last_battle_cp_ratio: float | None = None
 
         self.stop_reason: StopReason | None = None
+        if base_dir is not None:
+            self.reload_custom_missions()
+
+    def reload_custom_missions(self) -> None:
+        specs = load_custom_missions(self.base_dir)
+        self.custom_missions = {s.key: s for s in specs}
+
+    def _active_custom_mission(self) -> CustomMissionSpec | None:
+        mode = str(self.config.mission_mode or "")
+        if not mode.startswith("custom_"):
+            return None
+        spec = self.custom_missions.get(mode)
+        if spec is None:
+            self.reload_custom_missions()
+            spec = self.custom_missions.get(mode)
+        return spec
+
+    def _is_grade_a_flow(self) -> bool:
+        if self.config.mission_mode in GRADE_A_MISSION_MODES:
+            return True
+        spec = self._active_custom_mission()
+        return spec is not None and spec.category == "grade_a"
 
     def _inspect(
         self,
@@ -368,6 +398,7 @@ class BossMissionRunner:
         description: str,
         *,
         unhover: bool = False,
+        allow_self_heal: bool = True,
     ) -> tuple[int, int]:
         px, py = self._pick_click_point(match)
         if self.dry_run:
@@ -397,25 +428,37 @@ class BossMissionRunner:
             m_name, m_crop, m_score = self._last_marginal_match
             m_tmpl = self.templates.get(m_name)
             m_thr = m_tmpl.spec.threshold if m_tmpl is not None else 0.80
-            healed = self.brain.record_marginal_template_match(m_name, m_crop, m_score, threshold=m_thr)
+            m_shape = (m_tmpl.height, m_tmpl.width) if m_tmpl is not None else None
+            healed = self.brain.record_marginal_template_match(
+                m_name,
+                m_crop,
+                m_score,
+                threshold=m_thr,
+                expected_shape=m_shape,
+            )
             if healed is not None:
                 logger.info("Self-Healing Template disimpan lokal untuk '%s': %s", m_name, healed.name)
             self._last_marginal_match = None
         tmpl = self.templates.get(match.name)
         if (
-            tmpl is not None
+            allow_self_heal
+            and tmpl is not None
+            and not match.name.startswith(("npc_", "enemy_", "slot_", "char_slot_"))
             and match.box is not None
             and self._last_frame_ctx is not None
             and tmpl.spec.threshold <= match.score < min(0.92, tmpl.spec.threshold + 0.08)
         ):
             ctx_frame, ctx_ox, ctx_oy = self._last_frame_ctx
             bx, by, bw, bh = match.box
-            lx0 = max(0, bx - ctx_ox)
-            ly0 = max(0, by - ctx_oy)
-            lx1 = min(ctx_frame.shape[1], lx0 + bw)
-            ly1 = min(ctx_frame.shape[0], ly0 + bh)
-            if (lx1 - lx0) >= 8 and (ly1 - ly0) >= 8:
-                self._last_marginal_match = (match.name, ctx_frame[ly0:ly1, lx0:lx1].copy(), float(match.score))
+            if bw == tmpl.width and bh == tmpl.height:
+                lx0 = max(0, bx - ctx_ox)
+                ly0 = max(0, by - ctx_oy)
+                lx1 = min(ctx_frame.shape[1], lx0 + bw)
+                ly1 = min(ctx_frame.shape[0], ly0 + bh)
+                if (lx1 - lx0) == tmpl.width and (ly1 - ly0) == tmpl.height:
+                    crop = ctx_frame[ly0:ly1, lx0:lx1]
+                    if float(crop.std()) >= 18.0:
+                        self._last_marginal_match = (match.name, crop.copy(), float(match.score))
         self.last_activity_at = now_clicked
         self.last_activity_desc = f"{match.name} ({description})"
         self.last_discord_alert_at = 0.0
@@ -538,6 +581,7 @@ class BossMissionRunner:
         self._disabled_battle_since = None
         self._last_universal_kind = None
         self._forest_walk_attempts = 0
+        self._custom_page_flips = 0
         self.battle_turn_count = 0
         self._last_page_flip_thumb = None
         self._consecutive_idle_steps = 0
@@ -1457,6 +1501,23 @@ class BossMissionRunner:
             )
             return None
 
+        amf_friends = (
+            self.screen.get_amf_friends()
+            if hasattr(self.screen, "get_amf_friends")
+            else []
+        )
+        amf_stats = (
+            self.screen.get_amf_player_stats()
+            if hasattr(self.screen, "get_amf_player_stats")
+            else None
+        )
+        cooldown_keys: set[str] = set()
+        for af in amf_friends:
+            if is_friend_on_recruit_cooldown(af):
+                nk = _normalize_ocr_fuzzy(af.name) or "".join(ch for ch in af.name.lower() if ch.isalnum())
+                if nk:
+                    cooldown_keys.add(nk)
+
         if self.config.recruit_mode == "smart":
             btn_tmpl = self.templates.get("btn_recruit")
             if btn_tmpl is None:
@@ -1471,8 +1532,11 @@ class BossMissionRunner:
                 if hud_stats is not None:
                     self.progress.update_hud_stats(hud_stats)
                     my_level = hud_stats.level
+            if my_level is None and amf_stats is not None and amf_stats.level is not None:
+                my_level = amf_stats.level
 
             cards = scan_friendlist_cards(frame, ox, oy, btn_tmpl, self.templates, read_names=False)
+            cards = resolve_friend_cards_with_amf(cards, amf_friends)
             eligible = self.brain.rank_friends_by_performance(
                 pick_smart_recruit_cards(cards, my_level, limit=max(2, len(cards))),
                 my_level,
@@ -1489,6 +1553,10 @@ class BossMissionRunner:
             )
             for idx, card in ordered_smart:
                 fkey = "".join(ch for ch in card.name.strip().lower() if ch.isalnum()) or f"smart{idx}"
+                fk_norm = _normalize_ocr_fuzzy(card.name) or fkey
+                if fk_norm in cooldown_keys or fkey in cooldown_keys:
+                    logger.info("Skip Smart Recruit '%s' — masih cooldown di AMF.", card.name)
+                    continue
                 if fkey in self.recruited_friends_this_round or self._is_recruit_box_already_clicked(card.recruit_box):
                     continue
                 attempts = self.recruit_attempts_this_round.get(fkey, 0)
@@ -1564,7 +1632,12 @@ class BossMissionRunner:
         )
         for _orig_idx, fname in ordered_manual:
             fkey = "".join(ch for ch in fname.strip().lower() if ch.isalnum())
+            target_norm = _normalize_ocr_fuzzy(fname) or fkey
             if not fkey or fkey in self.recruited_friends_this_round:
+                continue
+            if target_norm in cooldown_keys or fkey in cooldown_keys:
+                logger.info("Skip Manual Recruit '%s' — masih cooldown di AMF.", fname)
+                self.recruit_attempts_this_round[fkey] = max_attempts
                 continue
             attempts = self.recruit_attempts_this_round.get(fkey, 0)
             if attempts >= max_attempts:
@@ -1589,6 +1662,25 @@ class BossMissionRunner:
                     fname,
                     self.templates.get("btn_recruit"),
                 )
+            if rec_btn is None and amf_friends:
+                amf_cards = resolve_friend_cards_with_amf(
+                    scan_friendlist_cards(frame, ox, oy, self.templates.get("btn_recruit"), self.templates, read_names=False),
+                    amf_friends,
+                )
+                target_norm = _normalize_ocr_fuzzy(fname) or fkey
+                for ac in amf_cards:
+                    ac_norm = _normalize_ocr_fuzzy(ac.name) or "".join(ch for ch in ac.name.lower() if ch.isalnum())
+                    if target_norm and ac_norm and (target_norm == ac_norm or target_norm in ac_norm):
+                        bx, by, bw, bh = ac.recruit_box
+                        rec_btn = MatchResult(
+                            name="btn_recruit",
+                            matched=True,
+                            score=1.0,
+                            box=ac.recruit_box,
+                            center=(bx + bw // 2, by + bh // 2),
+                            reason="amf_match",
+                        )
+                        break
 
             if rec_btn is None or self._is_recruit_box_already_clicked(rec_btn.box):
                 self.recruit_attempts_this_round[fkey] = attempts + 1
@@ -1682,7 +1774,7 @@ class BossMissionRunner:
             center=(walk_x, walk_y),
             reason=npc.reason,
         )
-        pt = self._perform_click(walk_target, desc, unhover=True)
+        pt = self._perform_click(walk_target, desc, unhover=True, allow_self_heal=False)
         self.last_nav_click_name = tmpl_name
         self.last_nav_click_at = self.clock()
         self.inputs.sleep(self.config.post_action_wait_seconds)
@@ -2024,7 +2116,15 @@ class BossMissionRunner:
             "fierce_cats": ("mulai misi 'Fierce Cats Gone Wild' (centang hijau)", "confirm_fierce_cats"),
             "assassins_plot": ("mulai misi 'The Assassins' Plot' (centang hijau)", "confirm_assassins_plot"),
         }
-        confirm_desc, confirm_action = confirm_meta[self.config.mission_mode]
+        c_spec = self._active_custom_mission()
+        if self.config.mission_mode in confirm_meta:
+            confirm_desc, confirm_action = confirm_meta[self.config.mission_mode]
+        elif c_spec is not None:
+            confirm_desc = f"mulai misi '{c_spec.label}' (centang hijau)"
+            confirm_action = f"confirm_{c_spec.key}"
+        else:
+            confirm_desc = f"mulai misi '{self.config.mission_name}' (centang hijau)"
+            confirm_action = "confirm_custom_mission"
         for ok_name in ("btn_mission_confirm_ok", "btn_mission_victory_ok", "btn_level_up_ok"):
             ok_btn = self._inspect(ok_name, frame, ox, oy)
             if ok_btn and ok_btn.matched:
@@ -2059,12 +2159,18 @@ class BossMissionRunner:
             if confirm_out is not None:
                 return confirm_out
 
+        c_spec = self._active_custom_mission()
+        if c_spec is not None and c_spec.category == "grade_a":
+            return self._handle_custom_grade_a_menu(c_spec, now, frame, ox, oy)
+
         target_mission_map = {
             "blacksmith_trouble": ("mission_blacksmith_trouble", "pilih misi 'Blacksmith's Trouble'", "select_blacksmith_trouble"),
             "rock_village": ("mission_rock_village", "pilih misi 'Request from the Rock Village'", "select_rock_village"),
             "fierce_cats": ("mission_fierce_cats", "pilih misi 'Fierce Cats Gone Wild'", "select_fierce_cats"),
             "assassins_plot": ("mission_assassins_plot", "pilih misi 'The Assassins' Plot'", "select_assassins_plot"),
         }
+        if self.config.mission_mode not in target_mission_map:
+            return None
         nav_name, desc, action_label = target_mission_map[self.config.mission_mode]
         row_res = self._inspect(nav_name, frame, ox, oy)
         if row_res and row_res.matched:
@@ -2125,6 +2231,150 @@ class BossMissionRunner:
                 )
 
         return None
+
+    def _handle_custom_grade_a_menu(
+        self,
+        spec: CustomMissionSpec,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Select a user-defined Grade A mission row by page + row without template images."""
+        if self.last_nav_click_name == f"select_{spec.key}":
+            confirm_out = self._handle_grade_a_confirm(now, frame, ox, oy)
+            if confirm_out is not None:
+                return confirm_out
+
+        next_res = self._inspect("btn_mission_next_page", frame, ox, oy)
+        if next_res and next_res.matched:
+            self.unknown_since = None
+            target_flips = max(0, int(spec.page) - 1)
+            if self._custom_page_flips < target_flips:
+                debounce_sec = self._page_flip_debounce_seconds(frame)
+                if self.last_nav_click_name == "btn_mission_next_page" and (now - self.last_nav_click_at) < debounce_sec:
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="debounce_nav")
+                self._last_page_flip_thumb = self._capture_page_flip_thumb(frame)
+                pt = self._perform_click(
+                    next_res,
+                    f"panah kanan misi custom hal {self._custom_page_flips + 2}/{spec.page}",
+                    unhover=True,
+                )
+                self._custom_page_flips += 1
+                self.last_nav_click_name = "btn_mission_next_page"
+                self.last_nav_click_at = self.clock()
+                self.inputs.sleep(min(0.015, self.config.post_action_wait_seconds * 0.7))
+                return StepOutcome(
+                    action="mission_next_page",
+                    clicked_template="btn_mission_next_page",
+                    click_point=pt,
+                )
+
+            if self.last_nav_click_name == f"select_{spec.key}" and (now - self.last_nav_click_at) < 0.25:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="debounce_nav")
+            fh, fw = frame.shape[:2]
+            row_idx = max(0, min(5, int(spec.row) - 1))
+            click_x = ox + int(round(fw * 0.34))
+            click_y = oy + int(round(fh * (0.31 + row_idx * 0.088)))
+            row_target = MatchResult(
+                name=f"custom_row_{spec.row}",
+                matched=True,
+                score=1.0,
+                box=(click_x - 24, click_y - 12, 48, 24),
+                center=(click_x, click_y),
+                reason="custom_grade_a_row",
+            )
+            self.recruit_done_this_round = True
+            self.left_main_menu = True
+            self._last_page_flip_thumb = None
+            pt = self._perform_click(row_target, f"pilih misi '{spec.label}' (Hal {spec.page}, Baris {spec.row})", allow_self_heal=False)
+            self.last_nav_click_name = f"select_{spec.key}"
+            self.last_nav_click_at = self.clock()
+            self.inputs.sleep(min(0.02, self.config.post_action_wait_seconds))
+            return StepOutcome(action=f"select_{spec.key}", clicked_template=row_target.name, click_point=pt)
+
+        return None
+
+    def _handle_generic_forest_walk(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Generic right-canvas forest walk for custom missions without NPC sprite templates."""
+        if self.in_battle:
+            return None
+        if self.last_nav_click_name == "generic_forest_walk" and (now - self.last_nav_click_at) < 0.35:
+            self.inputs.sleep(self.config.poll_interval_seconds)
+            return StepOutcome(action="debounce_nav")
+        fh, fw = frame.shape[:2]
+        if fh < 200 or fw < 320:
+            return None
+        attempt = self._forest_walk_attempts % 3
+        self._forest_walk_attempts += 1
+        x_fracs = (0.80, 0.88, 0.72)
+        y_fracs = (0.66, 0.72, 0.62)
+        wx = ox + int(round(fw * x_fracs[attempt]))
+        wy = oy + int(round(fh * y_fracs[attempt]))
+        target = MatchResult(
+            name="generic_forest_walk",
+            matched=True,
+            score=1.0,
+            box=(wx - 8, wy - 8, 16, 16),
+            center=(wx, wy),
+            reason="generic_forest_walk",
+        )
+        self.unknown_since = None
+        pt = self._perform_click(target, "jalan ke kanan (misi custom hutan)", unhover=True, allow_self_heal=False)
+        self.last_nav_click_name = "generic_forest_walk"
+        self.last_nav_click_at = self.clock()
+        self.inputs.sleep(self.config.post_action_wait_seconds)
+        return StepOutcome(action="generic_forest_walk", clicked_template="generic_forest_walk", click_point=pt)
+
+    def _handle_hunting_house_mode(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """AMF-aware Hunting House Auto-Sweep: farms active bosses and stops when AMF shows 0x left."""
+        snap_fn = getattr(self.screen, "get_amf_snapshot", None)
+        if callable(snap_fn) and not self.in_battle:
+            amf_snap = snap_fn()
+            if amf_snap.hunting_bosses and all(b.remaining <= 0 for b in amf_snap.hunting_bosses):
+                logger.info("Semua %d boss Hunting House sudah 0x (habis di AMF)! Bot berhenti otomatis.", len(amf_snap.hunting_bosses))
+                self.stop_reason = StopReason.MAX_RUNS_REACHED
+                return StepOutcome(action="hunting_house_exhausted_stop", stop_reason=self.stop_reason)
+
+        eud_win = self._inspect("popup_mission_success", frame, ox, oy)
+        if eud_win and eud_win.matched:
+            self.unknown_since = None
+            for ok_name in ("btn_win_close", "btn_mission_success_ok", "btn_level_up_ok"):
+                ok_btn = self._inspect(ok_name, frame, ox, oy)
+                if ok_btn and ok_btn.matched:
+                    self._reset_battle_state()
+                    self._reset_recruit_state()
+                    pt = self._perform_click(ok_btn, "tutup popup 'Mission Success!' Hunting House")
+                    self.last_nav_click_name = "hunting_win_close"
+                    self.last_nav_click_at = self.clock()
+                    if not self.dry_run and not self.run_counted_this_cycle:
+                        self.runs_completed += 1
+                        self.run_counted_this_cycle = True
+                        dur = (now - self.current_run_started_at) if self.current_run_started_at is not None else None
+                        self.current_run_started_at = None
+                        self._on_mission_cycle_completed(dur)
+                        logger.info("Hunting House Sweep #%d selesai.", self.runs_completed)
+                    self.inputs.sleep(self.config.post_action_wait_seconds)
+                    return StepOutcome(action="click_hunting_win_close", clicked_template=ok_name, click_point=pt)
+
+        eud_out = self._handle_eudemon_navigation(now, frame, ox, oy)
+        if eud_out is not None:
+            return eud_out
+        return self._handle_character_select_grid(now, frame, ox, oy)
 
     def _trigger_browser_reload(
         self,
@@ -2216,6 +2466,15 @@ class BossMissionRunner:
         # 0. Periodic HUD Level/XP scan + Auto-Switch Mission + Auto-Stop at Target Level
         self.progress.mission_mode = self.config.mission_mode
         self.progress.target_level = self.config.target_level
+        # Live exact AMF level sync (zero-OCR accuracy when CDP AMF listener has active stats)
+        snap_fn = getattr(self.screen, "get_amf_snapshot", None)
+        if callable(snap_fn):
+            amf_snap = snap_fn()
+            if amf_snap.player_stats is not None and amf_snap.player_stats.level is not None:
+                amf_lv = int(amf_snap.player_stats.level)
+                if self.progress.current_level != amf_lv:
+                    self.progress.current_level = amf_lv
+
         in_fast_nav_burst = (
             not self.in_battle
             and self.last_nav_click_name in ("banner_click_continue", *GRADE_A_FAST_NAV_NAMES)
@@ -2373,8 +2632,9 @@ class BossMissionRunner:
 
         # 1-fast. Ultra-fast consecutive story cutscene path: skip heavy popup/victory scans while advancing cutscenes
         checked_story_early = False
+        is_grade_a_flow = self._is_grade_a_flow()
         if (
-            self.config.mission_mode in GRADE_A_MISSION_MODES
+            is_grade_a_flow
             and not self.in_battle
             and self.last_nav_click_name == "banner_click_continue"
             and (now - self.last_nav_click_at) < 2.5
@@ -2386,7 +2646,7 @@ class BossMissionRunner:
 
         # 1-fast2. Ultra-fast Grade A menu / page-flip path: skip heavy combat/popup scans
         if (
-            self.config.mission_mode in GRADE_A_MISSION_MODES
+            is_grade_a_flow
             and not self.in_battle
             and self.last_nav_click_name in GRADE_A_FAST_NAV_NAMES
             and (now - self.last_nav_click_at) < 2.5
@@ -2522,7 +2782,7 @@ class BossMissionRunner:
                         click_point=pt,
                     )
 
-        if self.config.mission_mode in GRADE_A_MISSION_MODES:
+        if is_grade_a_flow:
             vic_banner = self._inspect("mission_victory_banner", frame, ox, oy)
             if vic_banner and vic_banner.matched:
                 self.unknown_since = None
@@ -2546,7 +2806,7 @@ class BossMissionRunner:
         # 1d. Fast-path story cutscene ('click anywhere to continue') before scanning all 12 combat templates
         if (
             not checked_story_early
-            and self.config.mission_mode in GRADE_A_MISSION_MODES
+            and is_grade_a_flow
             and not self.in_battle
         ):
             checked_story_early = True
@@ -2613,7 +2873,57 @@ class BossMissionRunner:
             return combat_outcome
 
         # 4 & 5. Mission-specific pre-battle navigation
-        if self.config.mission_mode in GRADE_A_MISSION_MODES:
+        custom_spec = self._active_custom_mission()
+        if custom_spec is not None and custom_spec.category == "grade_a":
+            story_outcome = self._handle_story_continue(now, frame, ox, oy) if not checked_story_early else None
+            if story_outcome is not None:
+                return story_outcome
+            confirm_outcome = self._handle_grade_a_confirm(now, frame, ox, oy)
+            if confirm_outcome is not None:
+                return confirm_outcome
+            char_grid_outcome = self._handle_character_select_grid(now, frame, ox, oy)
+            if char_grid_outcome is not None:
+                return char_grid_outcome
+            c_menu_out = self._handle_custom_grade_a_menu(custom_spec, now, frame, ox, oy)
+            if c_menu_out is not None:
+                return c_menu_out
+            for nav_name, desc, action_label in (
+                ("btn_grade_a_mission", "buka daftar Grade A Mission", "click_grade_a_mission"),
+                ("btn_mission_room", "buka gedung Mission Room di desa utama", "click_mission_room"),
+                ("btn_char_play", "masuk desa dengan karakter (Play)", "click_char_play"),
+                ("char_edgaar", "pilih karakter 'edgaar'", "select_char_edgaar"),
+                ("char_slot_level", "pilih karakter pertama (Select Character)", "select_char_slot"),
+            ):
+                res = self._inspect(nav_name, frame, ox, oy)
+                if not (res and res.matched):
+                    continue
+                if nav_name == "btn_mission_room":
+                    self._custom_page_flips = 0
+                    if self.left_main_menu:
+                        self.left_main_menu = False
+                        self._reset_recruit_state()
+                        if not self.dry_run and not self.run_counted_this_cycle and self.current_run_started_at is not None:
+                            self.runs_completed += 1
+                            self.run_counted_this_cycle = True
+                            dur = now - self.current_run_started_at
+                            self.current_run_started_at = None
+                            self._on_mission_cycle_completed(dur)
+                    recruit_outcome = self._handle_friend_recruit(now, frame, ox, oy)
+                    if recruit_outcome is not None:
+                        return recruit_outcome
+                if nav_name == "btn_grade_a_mission":
+                    self._custom_page_flips = 0
+                self.unknown_since = None
+                pt = self._perform_click(res, desc)
+                self.last_nav_click_name = nav_name
+                self.last_nav_click_at = self.clock()
+                self.inputs.sleep(self.config.post_action_wait_seconds)
+                return StepOutcome(action=action_label, clicked_template=nav_name, click_point=pt)
+            if custom_spec.has_forest_walk and not self.in_battle:
+                walk_out = self._handle_generic_forest_walk(now, frame, ox, oy)
+                if walk_out is not None:
+                    return walk_out
+        elif self.config.mission_mode in GRADE_A_MISSION_MODES:
             is_blacksmith = self.config.mission_mode == "blacksmith_trouble"
             is_rock_village = self.config.mission_mode == "rock_village"
             is_fierce_cats = self.config.mission_mode == "fierce_cats"
@@ -2775,6 +3085,12 @@ class BossMissionRunner:
                 )
                 self.inputs.sleep(wait_after)
                 return StepOutcome(action=action_label, clicked_template=nav_name, click_point=pt)
+        elif self.config.mission_mode == "hunting_house" or (
+            custom_spec is not None and custom_spec.category == "hunting_house"
+        ):
+            hh_out = self._handle_hunting_house_mode(now, frame, ox, oy)
+            if hh_out is not None:
+                return hh_out
         elif self.config.mission_mode == "eudemon_garden":
             eud_win = self._inspect("popup_mission_success", frame, ox, oy)
             if eud_win and eud_win.matched:

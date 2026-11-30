@@ -12,6 +12,8 @@ import threading
 import time
 from pathlib import Path
 
+from bot.amf_reader import format_daily_and_amf_report, resolve_friend_cards_with_amf
+from bot.custom_missions import CustomMissionSpec, load_custom_missions, save_custom_mission
 from bot.browser_cdp import (
     CdpBrowserSession,
     CdpInputBackend,
@@ -41,6 +43,7 @@ from bot.hotkeys import GlobalHotkeyListener, MacroController
 from bot.overlay import MacroToggleHUD
 from bot.power import abort_pc_shutdown, schedule_pc_shutdown
 from bot.progress import (
+    FriendCard,
     MissionProgressTracker,
     filter_eligible_friends,
     format_duration_short,
@@ -358,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
             auto_launch=True,
             auto_crop_game_area=config.auto_crop_game_area,
             low_resource_browser_mode=config.low_resource_browser_mode,
+            enable_amf_listener=True,
         )
         try:
             cdp_session.ensure_connected(wait_seconds=18.0)
@@ -413,11 +417,43 @@ def main(argv: list[str] | None = None) -> int:
 
     def _on_toggle_mission(mode: str) -> None:
         config.mission_mode = mode
-        config.mission_name = MISSION_MODE_LABELS.get(mode, mode)
+        custom_map = {s.key: s for s in load_custom_missions(BASE_DIR)}
+        if mode in custom_map:
+            spec = custom_map[mode]
+            config.mission_name = spec.label
+            if spec.combat_script_file:
+                config.combat_script_file = spec.combat_script_file
+                config.manual_attack_override = False
+                if active_runner_box.get("runner") is not None:
+                    active_runner_box["runner"]._cached_combat_script = None
+        else:
+            config.mission_name = MISSION_MODE_LABELS.get(mode, mode)
         logging.getLogger("ninjasaga_boss_macro").info(
             "Mode Misi diubah ke: %s (%s)",
             config.mission_name,
             mode,
+        )
+
+    def _on_create_custom_mission(spec: CustomMissionSpec) -> None:
+        save_custom_mission(BASE_DIR, spec)
+        config.mission_mode = spec.key
+        config.mission_name = spec.label
+        if spec.combat_script_file:
+            config.combat_script_file = spec.combat_script_file
+            config.manual_attack_override = False
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        if active_runner_box.get("runner") is not None:
+            active_runner_box["runner"].reload_custom_missions()
+            active_runner_box["runner"]._cached_combat_script = None
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Misi Custom baru disimpan & dipilih: %s (Hal %d, Baris %d, Auto-Walk=%s)",
+            spec.label,
+            spec.page,
+            spec.row,
+            "ON" if spec.has_forest_walk else "OFF",
         )
 
     def _on_change_target_level(lv: int | None) -> None:
@@ -428,9 +464,13 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     def _on_scan_friends():
+        amf_friends = []
+        amf_stats = None
         if use_cdp and cdp_session is not None:
             frame = cdp_session.capture_frame_bgr()
             ox, oy = 0, 0
+            amf_friends = cdp_session.get_amf_friends()
+            amf_stats = cdp_session.get_amf_player_stats()
         else:
             tmp_screen = MssScreenBackend()
             try:
@@ -440,15 +480,31 @@ def main(argv: list[str] | None = None) -> int:
         matcher = TemplateMatcher()
         stats = read_hud_xp_and_level(frame, ox, oy, matcher, templates.get("hud_cp_icon"))
         my_lv = stats.level if stats is not None else None
+        if my_lv is None and amf_stats is not None and amf_stats.level is not None:
+            my_lv = amf_stats.level
         cards = scan_friendlist_cards(frame, ox, oy, templates.get("btn_recruit"), templates)
+        if amf_friends:
+            cards = resolve_friend_cards_with_amf(cards, amf_friends)
+            if not cards:
+                cards = [FriendCard(name=af.name, level=af.level, recruit_box=(0, 0, 0, 0)) for af in amf_friends]
         eligible = filter_eligible_friends(cards, my_lv)
         logging.getLogger("ninjasaga_boss_macro").info(
-            "Scan friendlist: Levelku=%s | Total=%d | Memenuhi syarat (Lv <= aku)=%s",
+            "Scan friendlist: Levelku=%s | Total=%d | AMF=%d | Memenuhi syarat (Lv <= aku)=%s",
             my_lv,
             len(cards),
+            len(amf_friends),
             [c.dropdown_label for c in eligible],
         )
         return my_lv, eligible
+
+    def _on_fit_browser() -> str:
+        if not (use_cdp and cdp_session is not None):
+            return "Fit Layar hanya tersedia di mode Browser CDP."
+        res = cdp_session.fit_game_to_viewport()
+        if not res.get("ok"):
+            return f"Fit Layar gagal: {res.get('reason') or 'kanvas tidak ditemukan'}"
+        pct = int(round(float(res.get("zoom") or 1.0) * 100))
+        return f"Fit Layar selesai: Zoom {pct}% | Kalibrasi 960px aktif!"
 
     latest_progress_box: dict[str, object] = {
         "snap": None,
@@ -791,6 +847,7 @@ def main(argv: list[str] | None = None) -> int:
             else "dinonaktifkan (token kosong)",
         )
 
+    custom_missions_list = load_custom_missions(BASE_DIR)
     hud: MacroToggleHUD | None = None
     if not args.no_hud:
         hud_pos = "+24+120"
@@ -811,6 +868,8 @@ def main(argv: list[str] | None = None) -> int:
             on_scan_friends=_on_scan_friends,
             mission_mode=config.mission_mode,
             on_toggle_mission=_on_toggle_mission,
+            custom_missions=custom_missions_list,
+            on_create_custom_mission=_on_create_custom_mission,
             thanksgiving_enemy=config.thanksgiving_enemy,
             eudemon_monster=config.eudemon_monster,
             on_select_thanksgiving_enemy=_on_select_thanksgiving_enemy,
@@ -821,6 +880,7 @@ def main(argv: list[str] | None = None) -> int:
             selected_monitor_index=selected_monitor_idx,
             browser_maximized=config.browser_maximized,
             on_select_monitor=_on_select_monitor,
+            on_fit_browser=_on_fit_browser,
             character_slot=config.character_slot,
             on_select_character_slot=_on_select_character_slot,
             target_level=config.target_level,
@@ -950,6 +1010,11 @@ def main(argv: list[str] | None = None) -> int:
             if active_runner_box.get("runner") is not None
             else ""
         ),
+        get_daily_report_fn=(
+            lambda: format_daily_and_amf_report(cdp_session.get_amf_snapshot())
+            if (use_cdp and cdp_session is not None)
+            else ""
+        ),
     )
     if config.discord_bot_token:
         remote_bot.start()
@@ -1011,6 +1076,18 @@ def main(argv: list[str] | None = None) -> int:
             def try_auto_login(self, username: str, password: str) -> str:
                 fn = getattr(raw_screen, "try_auto_login", None)
                 return str(fn(username, password)) if callable(fn) else "none"
+
+            def get_amf_friends(self):
+                fn = getattr(raw_screen, "get_amf_friends", None)
+                return fn() if callable(fn) else []
+
+            def get_amf_player_stats(self):
+                fn = getattr(raw_screen, "get_amf_player_stats", None)
+                return fn() if callable(fn) else None
+
+            def get_amf_snapshot(self):
+                fn = getattr(raw_screen, "get_amf_snapshot", None)
+                return fn() if callable(fn) else None
 
             def close(self) -> None:
                 raw_screen.close()
@@ -1161,4 +1238,36 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as _fatal_exc:
+        import traceback
+
+        _tb = traceback.format_exc()
+        _log_path = Path(__file__).resolve().parent / "debug" / "macro.log"
+        try:
+            _log_path.parent.mkdir(parents=True, exist_ok=True)
+            with _log_path.open("a", encoding="utf-8") as _fh:
+                _fh.write(f"\n[FATAL] NSHUB gagal start:\n{_tb}\n")
+        except Exception:
+            pass
+        if sys.stderr is None or "pythonw" in str(sys.executable).lower():
+            try:
+                import tkinter as _tk
+                from tkinter import messagebox as _mb
+
+                _r = _tk.Tk()
+                _r.withdraw()
+                _mb.showerror(
+                    "NSHUB Error",
+                    f"NSHUB gagal dibuka:\n{_fatal_exc}\n\nDetail error tersimpan di:\n{_log_path}",
+                    parent=_r,
+                )
+                _r.destroy()
+            except Exception:
+                pass
+        else:
+            print(_tb, file=sys.stderr)
+        sys.exit(1)

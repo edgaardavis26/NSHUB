@@ -17,3 +17,5 @@ templates/btn_recruit_candidate_*.png
 nshub_brain.json
 templates_local/
 .nshub_version.json
+amf_schema_report.json
+custom_missions.json

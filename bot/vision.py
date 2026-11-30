@@ -111,20 +111,27 @@ def load_template_from_array(spec: TemplateSpec, image: np.ndarray) -> LoadedTem
 
 
 def load_templates(config: BotConfig, base_dir: Path) -> dict[str, LoadedTemplate]:
-    """Load all existing template files configured in BotConfig (preferring templates_local/)."""
+    """Load all existing template files configured in BotConfig (preferring valid templates_local/)."""
     templates_dir = config.resolve_templates_dir(base_dir)
     local_dir = Path(base_dir) / "templates_local"
+    excluded_prefixes = ("npc_", "enemy_", "slot_", "char_slot_")
     loaded: dict[str, LoadedTemplate] = {}
     for name, spec in config.templates.items():
-        local_path = local_dir / spec.filename
-        if not local_path.is_file():
-            local_path = local_dir / f"{name}.png"
-        path = local_path if local_path.is_file() else (templates_dir / spec.filename)
-        if not path.exists():
-            continue
-        raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        orig_path = templates_dir / spec.filename
+        raw = cv2.imread(str(orig_path), cv2.IMREAD_UNCHANGED) if orig_path.exists() else None
+        if not name.startswith(excluded_prefixes):
+            local_path = local_dir / spec.filename
+            if not local_path.is_file():
+                local_path = local_dir / f"{name}.png"
+            if local_path.is_file():
+                local_raw = cv2.imread(str(local_path), cv2.IMREAD_UNCHANGED)
+                if local_raw is not None and float(local_raw.std()) >= 16.0:
+                    if raw is None or local_raw.shape[:2] == raw.shape[:2]:
+                        raw = local_raw
         if raw is None:
-            raise ValueError(f"Gagal membaca gambar template: {path}")
+            if not orig_path.exists():
+                continue
+            raise ValueError(f"Gagal membaca gambar template: {orig_path}")
         loaded[name] = load_template_from_array(spec, raw)
     return loaded
 

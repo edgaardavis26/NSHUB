@@ -4123,6 +4123,7 @@ class CombatScriptEngineTests(unittest.TestCase):
         self.assertIsNotNone(parsed)
         assert parsed is not None
         self.assertEqual(parsed.warnings, ())
+        self.assertFalse(parsed.allow_charge)
 
         # Verify real uploaded enemy crops are recognized distinctly via BossMissionRunner._detect_battle_enemies
         tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
@@ -4264,6 +4265,38 @@ class CombatScriptEngineTests(unittest.TestCase):
         self.assertIsNotNone(d_c6)
         assert d_c6 is not None
         self.assertEqual(d_c6.action_key, "attack")
+
+        # Low CP (5%): do NOT charge when slot 1/2/3 are still ready!
+        d_lowcp_evil = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=("B1", "B2", "B3"), cp_ratio=0.05),
+            active_enemies=("fierce_evil_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_lowcp_evil)
+        assert d_lowcp_evil is not None
+        self.assertEqual(d_lowcp_evil.action_key, "B1")
+
+        d_lowcp_cat = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=("B1", "B2", "B3"), cp_ratio=0.05),
+            active_enemies=("fierce_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_lowcp_cat)
+        assert d_lowcp_cat is not None
+        self.assertEqual(d_lowcp_cat.action_key, "B1")
+
+        d_lowcp_cat_blocked = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=("B1", "B2", "B3", "B6"), cp_ratio=0.05),
+            blocked_actions={"B6"},
+            active_enemies=("fierce_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_lowcp_cat_blocked)
+        assert d_lowcp_cat_blocked is not None
+        self.assertEqual(d_lowcp_cat_blocked.action_key, "B1")
 
     def test_zero_git_http_updater_checks_and_extracts_safely_without_touching_config(self) -> None:
         import io
@@ -4610,6 +4643,483 @@ class CombatScriptEngineTests(unittest.TestCase):
             self.assertEqual((app_dir / "run_bot.py").read_text(encoding="utf-8"), "# new v2 from zip fallback\n")
             self.assertIn("teman1", personal_cfg.read_text(encoding="utf-8"))
             self.assertIn('"1": 5', brain_file.read_text(encoding="utf-8"))
+
+    def test_self_healing_blocks_npc_sprites_wrong_size_and_low_variance_and_amf_tokens(self) -> None:
+        from bot.browser_cdp import extract_printable_amf_tokens
+        from bot.self_learning import SelfLearningBrain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            brain = SelfLearningBrain(app_dir, persist=True, save_interval_seconds=0.0)
+
+            good_patch = make_distinct_patch(24, 48, (210, 180, 70), (25, 45, 70), "bars")
+            flat_patch = np.full((24, 48, 3), 85, dtype=np.uint8)
+            wrong_size_patch = make_distinct_patch(16, 16, (210, 180, 70), (25, 45, 70), "bars")
+
+            # 1) Never save npc_/enemy_/slot_ sprites even after repeated marginal scores
+            for _ in range(3):
+                self.assertIsNone(brain.record_marginal_template_match("npc_cat_orange", good_patch, 0.82, threshold=0.80))
+                self.assertIsNone(brain.record_marginal_template_match("enemy_fierce_cat", good_patch, 0.82, threshold=0.80))
+
+            # 2) Never save flat / low-variance crops or wrong-dimension crops
+            for _ in range(3):
+                self.assertIsNone(brain.record_marginal_template_match("btn_mission_room", flat_patch, 0.82, threshold=0.80, expected_shape=(24, 48)))
+                self.assertIsNone(brain.record_marginal_template_match("btn_mission_room", wrong_size_patch, 0.82, threshold=0.80, expected_shape=(24, 48)))
+
+            # 3) load_templates ignores corrupt templates_local/npc_cat_orange.png & wrong-sized templates_local/btn_mission_room.png
+            tmpl_dir = app_dir / "templates"
+            local_dir = app_dir / "templates_local"
+            tmpl_dir.mkdir(parents=True, exist_ok=True)
+            local_dir.mkdir(parents=True, exist_ok=True)
+
+            orig_cat = make_distinct_patch(36, 40, (40, 130, 230), (20, 40, 80), "grid")
+            orig_btn = make_distinct_patch(24, 48, (70, 90, 120), (220, 220, 220), "bars")
+            cv2.imwrite(str(tmpl_dir / "npc_cat_orange.png"), orig_cat)
+            cv2.imwrite(str(tmpl_dir / "btn_mission_room.png"), orig_btn)
+            cv2.imwrite(str(local_dir / "npc_cat_orange.png"), wrong_size_patch)
+            cv2.imwrite(str(local_dir / "btn_mission_room.png"), wrong_size_patch)
+
+            cfg_load = BotConfig(
+                templates_dir="templates",
+                templates={
+                    "npc_cat_orange": default_templates_dict()["npc_cat_orange"],
+                    "btn_mission_room": default_templates_dict()["btn_mission_room"],
+                },
+            )
+            loaded = load_templates(cfg_load, app_dir)
+            self.assertTrue(np.array_equal(loaded["npc_cat_orange"].bgr, orig_cat))
+            self.assertTrue(np.array_equal(loaded["btn_mission_room"].bgr, orig_btn))
+
+        # 4) extract_printable_amf_tokens parses friendlist names cleanly & redacts secrets
+        sample_amf = b"\x00\x03\nfriendlist\x06\x0fbangdanz\x04\x30password\x06\x13SuperSecretPass123!\x06\x0fopang67"
+        tokens = extract_printable_amf_tokens(sample_amf)
+        self.assertIn("friendlist", tokens)
+        self.assertIn("bangdanz", tokens)
+        self.assertIn("opang67", tokens)
+        self.assertIn("[REDACTED]", tokens)
+        self.assertNotIn("SuperSecretPass123", tokens)
+
+    def test_amf0_and_amf3_decoder_extracts_friends_player_stats_and_resolves_teman_placeholder(self) -> None:
+        from bot.amf_reader import decode_amf_packet, parse_amf_network_payload, resolve_friend_cards_with_amf
+        from bot.progress import FriendCard
+
+        def _amf0_str(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return b"\x02" + struct.pack("!H", len(b)) + b
+
+        def _amf0_prop(k: str, val_bytes: bytes) -> bytes:
+            kb = k.encode("utf-8")
+            return struct.pack("!H", len(kb)) + kb + val_bytes
+
+        def _amf0_num(v: float) -> bytes:
+            return b"\x00" + struct.pack("!d", float(v))
+
+        def _amf0_obj(props: dict[str, bytes]) -> bytes:
+            out = bytearray(b"\x03")
+            for k, vb in props.items():
+                out.extend(_amf0_prop(k, vb))
+            out.extend(b"\x00\x00\x09")
+            return bytes(out)
+
+        def _amf0_array(items: list[bytes]) -> bytes:
+            out = bytearray(b"\x0a" + struct.pack("!I", len(items)))
+            for it in items:
+                out.extend(it)
+            return bytes(out)
+
+        def _amf0_packet(body: bytes) -> bytes:
+            t_uri = b"/1/onResult"
+            r_uri = b"null"
+            return (
+                b"\x00\x00\x00\x00\x00\x01"
+                + struct.pack("!H", len(t_uri))
+                + t_uri
+                + struct.pack("!H", len(r_uri))
+                + r_uri
+                + struct.pack("!I", len(body))
+                + body
+            )
+
+        friends_pkt = _amf0_packet(
+            _amf0_obj(
+                {
+                    "status": _amf0_num(1),
+                    "result": _amf0_array(
+                        [
+                            _amf0_obj(
+                                {
+                                    "uid": _amf0_str("101"),
+                                    "character_id": _amf0_str("c1"),
+                                    "character_name": _amf0_str("ACH"),
+                                    "character_level": _amf0_num(53),
+                                    "character_xp": _amf0_num(410000),
+                                    "recruit_last_time": _amf0_num(0),
+                                }
+                            ),
+                            _amf0_obj(
+                                {
+                                    "uid": _amf0_str("102"),
+                                    "character_id": _amf0_str("c2"),
+                                    "character_name": _amf0_str("bangdanz"),
+                                    "character_level": _amf0_num(48),
+                                    "character_xp": _amf0_num(250000),
+                                    "recruit_last_time": _amf0_num(1234),
+                                }
+                            ),
+                            _amf0_obj(
+                                {
+                                    "uid": _amf0_str("103"),
+                                    "character_id": _amf0_str("c3"),
+                                    "character_name": _amf0_str("opang67"),
+                                    "character_level": _amf0_num(34),
+                                    "character_xp": _amf0_num(90000),
+                                }
+                            ),
+                        ]
+                    ),
+                }
+            )
+        )
+        friends, _ = parse_amf_network_payload(friends_pkt)
+        self.assertEqual([(f.name, f.level) for f in friends], [("ACH", 53), ("bangdanz", 48), ("opang67", 34)])
+        self.assertEqual(friends[0].recruit_last_time, 0)
+
+        player_pkt = _amf0_packet(
+            _amf0_obj(
+                {
+                    "character_id": _amf0_str("00093155"),
+                    "character_name": _amf0_str("edgaar"),
+                    "character_level": _amf0_num(62),
+                    "character_xp": _amf0_num(589296),
+                    "character_gold": _amf0_num(3824681),
+                }
+            )
+        )
+        p_friends, p_stats = parse_amf_network_payload(player_pkt)
+        self.assertEqual(p_friends, [])
+        self.assertIsNotNone(p_stats)
+        assert p_stats is not None
+        self.assertEqual((p_stats.name, p_stats.level, p_stats.xp, p_stats.gold), ("edgaar", 62, 589296, 3824681))
+
+        # AMF3 inline dynamic object inside AMF0 switch (0x11)
+        amf3_pkt = _amf0_packet(
+            b"\x11\x0a\x0b\x01"
+            + b"\x1dcharacter_name\x06\x07Wyz"
+            + b"\x1fcharacter_level\x04\x38"  # int 56
+            + b"\x07uid\x06\x07999"
+            + b"\x01"
+        )
+        decoded_amf3 = decode_amf_packet(amf3_pkt)
+        self.assertTrue(decoded_amf3 and isinstance(decoded_amf3[0], dict))
+        f3, _ = parse_amf_network_payload(amf3_pkt)
+        self.assertEqual([(f.name, f.level) for f in f3], [("Wyz", 56)])
+
+        # Upgrades 'Teman #4 (Lv 53)' -> 'ACH (Lv 53)' preserving exact recruit_box
+        raw_cards = [
+            FriendCard(name="Teman #4", level=53, recruit_box=(10, 20, 40, 20)),
+            FriendCard(name="bangdanz", level=48, recruit_box=(70, 20, 40, 20)),
+        ]
+        resolved = resolve_friend_cards_with_amf(raw_cards, friends)
+        self.assertEqual([(c.name, c.level, c.recruit_box) for c in resolved], [("ACH", 53, (10, 20, 40, 20)), ("bangdanz", 48, (70, 20, 40, 20))])
+
+    def test_cdp_fit_game_to_viewport_fast_zoom_reprobe_and_url_redaction(self) -> None:
+        import time
+        from unittest.mock import patch
+        from bot.browser_cdp import redact_sensitive_url_params
+
+        red = redact_sensitive_url_params(
+            "https://ninjasaga.cc/emulator?fb_uid=100804&fb_at=SECRET_TOK&access_token=ABC&time=0"
+        )
+        self.assertIn("fb_uid=100804", red)
+        self.assertNotIn("SECRET_TOK", red)
+        self.assertNotIn("=ABC", red)
+
+        sess = CdpBrowserSession(port=9222, auto_launch=False, normalize_stage_scale=True, canonical_stage_width=960)
+        sess._raw_shot_shape = (1080, 1400)
+        sess._stage_css_width = 720.0
+        sess._stage_probe_at = time.monotonic() - 2.2
+
+        eval_calls = 0
+
+        def _fake_call(method: str, params: dict | None = None) -> dict:
+            nonlocal eval_calls
+            if method == "Runtime.evaluate":
+                eval_calls += 1
+                expr = (params or {}).get("expression", "")
+                if "style.zoom" in expr:
+                    return {"result": {"value": [1.25, 960.0, 620.0, 1212.0, 820.0]}}
+                return {"result": {"value": [1080.0, 1400.0, 1.0, 960.0]}}
+            return {"data": ""}
+
+        with patch.object(sess, "call", side_effect=_fake_call):
+            fit_res = sess.fit_game_to_viewport()
+            self.assertTrue(fit_res["ok"])
+            self.assertAlmostEqual(float(fit_res["zoom"]), 1.25, places=3)
+            self.assertIsNone(sess._raw_shot_shape)
+
+            # Fast zoom re-probe fires after >= 2.0s even when img shape didn't change
+            sess._raw_shot_shape = (1080, 1400)
+            sess._stage_css_width = 720.0
+            sess._stage_probe_at = time.monotonic() - 2.2
+            prev_calls = eval_calls
+            sess._refresh_css_scale(1080, 1400)
+            self.assertEqual(eval_calls, prev_calls + 1)
+            self.assertAlmostEqual(sess._stage_css_width, 960.0, places=1)
+
+    def test_amf_message_target_uri_and_schema_sanitizer_redacts_secrets(self) -> None:
+        from bot.amf_reader import decode_amf_messages, sanitize_amf_for_schema
+
+        def _amf0_str(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return b"\x02" + struct.pack("!H", len(b)) + b
+
+        def _amf0_obj(props: dict[str, bytes]) -> bytes:
+            out = bytearray(b"\x03")
+            for k, vb in props.items():
+                kb = k.encode("utf-8")
+                out.extend(struct.pack("!H", len(kb)) + kb + vb)
+            out.extend(b"\x00\x00\x09")
+            return bytes(out)
+
+        t_uri = b"MissionService.startMission"
+        r_uri = b"/1"
+        body = _amf0_obj(
+            {
+                "mission_id": _amf0_str("msn_60"),
+                "character_hash": _amf0_str("secret_hash_xyz"),
+                "fb_sig": _amf0_str("secret_sig_123"),
+                "password": _amf0_str("hunter2"),
+            }
+        )
+        pkt = (
+            b"\x00\x00\x00\x00\x00\x01"
+            + struct.pack("!H", len(t_uri))
+            + t_uri
+            + struct.pack("!H", len(r_uri))
+            + r_uri
+            + struct.pack("!I", len(body))
+            + body
+        )
+        msgs = decode_amf_messages(pkt)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]["target_uri"], "MissionService.startMission")
+
+        sanitized = sanitize_amf_for_schema(
+            {
+                **msgs[0]["body"],
+                "skills": [f"skill_{i}" for i in range(1, 9)],
+                "missions": [{"id": f"m{i}"} for i in range(20)],
+            }
+        )
+        self.assertEqual(sanitized["mission_id"], "msn_60")
+        self.assertEqual(sanitized["character_hash"], "[REDACTED]")
+        self.assertEqual(sanitized["fb_sig"], "[REDACTED]")
+        self.assertEqual(sanitized["password"], "[REDACTED]")
+        self.assertEqual(len(sanitized["skills"]), 8)
+        self.assertEqual(sanitized["missions"]["_list_len"], 20)
+        self.assertEqual(len(sanitized["missions"]["_sample"]), 6)
+
+    def test_amf_extended_extractors_hunting_daily_skills_inventory_and_discord_daily(self) -> None:
+        from bot.amf_reader import (
+            AmfFriendInfo,
+            format_daily_and_amf_report,
+            is_friend_on_recruit_cooldown,
+            sanitize_amf_for_schema,
+        )
+        from bot.discord_remote import DiscordRemoteBot
+        from bot.hotkeys import MacroController
+
+        # Ensure equipped_skill is NOT falsely redacted by substring 'ip'
+        san = sanitize_amf_for_schema({"equipped_skill": "179,228", "character_hash": "abc"})
+        self.assertEqual(san["equipped_skill"], "179,228")
+        self.assertEqual(san["character_hash"], "[REDACTED]")
+
+        sess = CdpBrowserSession(port=9222, auto_launch=False)
+        # 1) Profile + Inventory packet
+        sess.ingest_amf_payload(
+            json.dumps(
+                {
+                    "result": {
+                        "character_id": "00093155",
+                        "character_name": "edgaar",
+                        "character_level": 62,
+                        "character_xp": 10710988,
+                        "character_gold": 3848681,
+                    }
+                }
+            ).encode("utf-8")
+        )
+        # 2) Skills + Pet + Daily statuses packet
+        sess.ingest_amf_payload(
+            json.dumps(
+                {
+                    "profiles": {"pve": "179,228,167,127,180,168,125,901"},
+                    "equipped_skill": "179,228,167,127,180,168,125,901",
+                    "bloodline": [{"skill_id": 1023}],
+                    "senjutsu": [{"skill_id": 3000}],
+                    "player_pet": [{"name": "Easa", "level": 62, "xp": 2123868, "equipped": True}],
+                    "dailyRoulette_remainTime": 0,
+                    "wishing_tree_time": 0,
+                    "DailyReward": {"allow_to_claim": False},
+                    "daily_stamp_available": False,
+                    "consecutive_days": 7,
+                    "requests": [{"request_type": "daily_gift_bag"}, {"request_type": "daily_gift_bag"}],
+                    "remain": {"battle_heart": 10, "daily_gift_bag": 2},
+                }
+            ).encode("utf-8")
+        )
+        # 3) Hunting House 10 bosses
+        sess.ingest_amf_payload(
+            json.dumps(
+                {
+                    "result": {
+                        "room": [
+                            {"boss": ["enemy460"], "rank": "C", "time": 3, "xp": 20000, "gold": 30000, "rewards": ["item904"]},
+                            {"boss": ["enemy465"], "rank": "A", "time": 0, "xp": 35000, "gold": 49000, "rewards": ["item905"]},
+                        ]
+                    }
+                }
+            ).encode("utf-8")
+        )
+        # 4) Live inventory_update bumps XP & Gold
+        sess.ingest_amf_payload(
+            json.dumps({"update_inventory": {"xp": 10715000, "pet_xp": 2125000, "gold": 3855000}}).encode("utf-8")
+        )
+
+        snap = sess.get_amf_snapshot()
+        self.assertIsNotNone(snap.player_stats)
+        assert snap.player_stats is not None
+        self.assertEqual((snap.player_stats.xp, snap.player_stats.gold), (10715000, 3855000))
+        self.assertEqual(snap.skill_loadout.pet_name, "Easa")
+        self.assertEqual(snap.skill_loadout.pet_xp, 2125000)
+        self.assertEqual(snap.skill_loadout.profiles["pve"], ("179", "228", "167", "127", "180", "168", "125", "901"))
+        self.assertEqual(len(snap.hunting_bosses), 2)
+        self.assertEqual((snap.hunting_bosses[0].remaining, snap.hunting_bosses[1].remaining), (3, 0))
+        self.assertTrue(snap.daily_status.daily_roulette_ready)
+        self.assertTrue(snap.daily_status.wishing_tree_ready)
+        self.assertEqual(snap.daily_status.pending_gift_requests, 2)
+
+        # Recruit cooldown helper
+        self.assertTrue(is_friend_on_recruit_cooldown(AmfFriendInfo("Wyz", 54, recruit_last_time=1000000500), now_ts=1000001000))
+        self.assertFalse(is_friend_on_recruit_cooldown(AmfFriendInfo("emdiphi", 57, recruit_last_time=None), now_ts=1000001000))
+
+        # Discord !daily command renders complete report
+        report = format_daily_and_amf_report(snap)
+        rbot = DiscordRemoteBot(
+            BotConfig(),
+            MacroController(start_active=False),
+            capture_frame_fn=lambda: None,
+            get_status_fn=lambda: {"runs": 0, "refills": 0, "last_action": "idle", "snap": None},
+            reload_browser_fn=lambda: True,
+            on_config_changed=lambda: None,
+            get_daily_report_fn=lambda: report,
+        )
+        res = rbot.handle_command("!daily")
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertIn("Roulette", res.description)
+        self.assertIn("Hunting House", res.description)
+        self.assertIn("Easa", res.description)
+
+    def test_custom_mission_store_generic_forest_walk_and_hunting_house_exhausted_stop(self) -> None:
+        from bot.amf_reader import AmfHuntingBoss, AmfLiveSnapshot
+        from bot.custom_missions import (
+            CustomMissionSpec,
+            delete_custom_mission,
+            load_custom_missions,
+            make_custom_mission_key,
+            save_custom_mission,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            spec = CustomMissionSpec(
+                key=make_custom_mission_key("Grade A (Lv 65) - Boss Baru"),
+                label="Grade A (Lv 65) - Boss Baru",
+                category="grade_a",
+                page=2,
+                row=3,
+                has_forest_walk=True,
+                combat_script_file="Level 60 Ala Edgar.md",
+            )
+            save_custom_mission(app_dir, spec)
+            loaded_specs = load_custom_missions(app_dir)
+            self.assertEqual(len(loaded_specs), 1)
+            self.assertEqual(loaded_specs[0].page, 2)
+            self.assertEqual(loaded_specs[0].row, 3)
+
+            # Custom mission runs generic right-side forest walk cleanly on empty forest canvas
+            cfg = BotConfig(
+                mission_mode=spec.key,
+                mission_name=spec.label,
+                auto_recruit_friends=False,
+                auto_login_enabled=False,
+                poll_interval_seconds=0.01,
+                click_delay_range=(0.0, 0.0),
+                post_action_wait_seconds=0.01,
+            )
+            clk = FakeClock()
+            forest_frame = np.full((360, 640, 3), 24, dtype=np.uint8)
+            runner = BossMissionRunner(cfg, {}, FakeScreenBackend([forest_frame]), FakeInputBackend(clk), clock=clk, base_dir=app_dir)
+            out_walk = runner.step()
+            self.assertEqual(out_walk.action, "generic_forest_walk")
+            self.assertIsNotNone(out_walk.click_point)
+            assert out_walk.click_point is not None
+            self.assertGreater(out_walk.click_point[0], 400)
+
+            delete_custom_mission(app_dir, spec.key)
+            self.assertEqual(load_custom_missions(app_dir), [])
+
+            # hunting_house stops cleanly via MAX_RUNS_REACHED when AMF says all bosses have 0x left
+            class ExhaustedAmfScreen(FakeScreenBackend):
+                def get_amf_snapshot(self) -> AmfLiveSnapshot:
+                    return AmfLiveSnapshot(
+                        hunting_bosses=[
+                            AmfHuntingBoss(index=1, boss_ids=("enemy460",), rank="C", remaining=0, xp=20000, gold=30000),
+                            AmfHuntingBoss(index=2, boss_ids=("enemy461",), rank="C", remaining=0, xp=23000, gold=35000),
+                        ]
+                    )
+
+            cfg_hh = BotConfig(
+                mission_mode="hunting_house",
+                mission_name=MISSION_MODE_LABELS["hunting_house"],
+                auto_recruit_friends=False,
+                auto_login_enabled=False,
+            )
+            runner_hh = BossMissionRunner(cfg_hh, {}, ExhaustedAmfScreen([forest_frame]), FakeInputBackend(clk), clock=clk, base_dir=app_dir)
+            out_hh = runner_hh.step()
+            self.assertEqual(out_hh.stop_reason, StopReason.MAX_RUNS_REACHED)
+
+    def test_hud_initializes_with_fit_and_custom_mission_dialog_without_name_errors(self) -> None:
+        import tkinter as tk
+        from bot.hotkeys import MacroController
+        from bot.overlay import MacroToggleHUD
+
+        cfg = load_config(PROJECT_DIR / "config.json") if (PROJECT_DIR / "config.json").is_file() else BotConfig()
+        ctrl = MacroController(start_active=False)
+        try:
+            hud = MacroToggleHUD(
+                ctrl,
+                mission_name=cfg.mission_name,
+                max_runs=cfg.max_runs,
+                max_refills=cfg.max_token_refills,
+                allow_token_refill=cfg.allow_token_refill,
+                mission_mode=cfg.mission_mode,
+                custom_missions=[],
+                on_create_custom_mission=lambda _spec: None,
+                on_fit_browser=lambda: "ok",
+            )
+        except tk.TclError as exc:
+            self.skipTest(f"Tkinter display tidak tersedia: {exc}")
+            return
+        try:
+            hud.root.withdraw()
+            hud.root.update_idletasks()
+            hud._open_create_mission_dialog()
+            hud.root.update_idletasks()
+            self.assertEqual(hud.mission_mode, cfg.mission_mode)
+        finally:
+            hud.root.destroy()
 
 
 if __name__ == "__main__":

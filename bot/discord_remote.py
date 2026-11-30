@@ -228,8 +228,10 @@ _MISSION_ALIASES: dict[str, str] = {
     "labu": "turkey_pumpkin",
     "eudemon": "eudemon_garden",
     "eudemon_garden": "eudemon_garden",
-    "hunting": "eudemon_garden",
-    "hh": "eudemon_garden",
+    "hunting": "hunting_house",
+    "hunting_house": "hunting_house",
+    "hh": "hunting_house",
+    "sweep": "hunting_house",
 }
 
 
@@ -252,6 +254,7 @@ class DiscordRemoteBot:
         on_reset_runs: Callable[[], None] | None = None,
         get_recent_logs_fn: Callable[[], list[str]] | None = None,
         get_brain_report_fn: Callable[[], str] | None = None,
+        get_daily_report_fn: Callable[[], str] | None = None,
         poll_interval_seconds: float = 2.2,
     ) -> None:
         self.config = config
@@ -267,6 +270,7 @@ class DiscordRemoteBot:
         self.on_reset_runs = on_reset_runs
         self.get_recent_logs_fn = get_recent_logs_fn
         self.get_brain_report_fn = get_brain_report_fn
+        self.get_daily_report_fn = get_daily_report_fn
         self.base_dir = Path(__file__).resolve().parent.parent
         self.poll_interval_seconds = max(1.2, float(poll_interval_seconds))
         self._panel_tab: str = "utama"
@@ -887,9 +891,10 @@ class DiscordRemoteBot:
                     "`!status` — Lihat Level, XP, XP/jam, Gold/jam, ETA & setting\n"
                     "`!roi` — Bandingkan ROI XP/jam & Gold/jam per misi/script\n"
                     "`!brain` — Lihat hasil Self-Learning (Skill, Duet Teman, Latency, Offset)\n"
+                    "`!daily` — Radar Daily (Roulette, Wishing Tree, Gift Bag, Hunting House & Skill AMF)\n"
                     "`!on` / `!off` — Nyalakan atau jeda macro\n"
                     "`!refresh` — Refresh tab browser game via CDP\n"
-                    "`!mission <blacksmith|assassins|rock|cats|turkey|eudemon>` — Ganti misi\n"
+                    "`!mission <blacksmith|assassins|rock|cats|turkey|eudemon|hunting>` — Ganti misi\n"
                     "`!recruit <on|off|smart|manual>` — Atur Auto-Recruit\n"
                     "`!attack <script|universal|manual|8 4 attack>` — Atur Attack\n"
                     "`!target <level|off>` — Set Target Level auto-stop\n"
@@ -964,6 +969,16 @@ class DiscordRemoteBot:
                 title="🧠 NSHUB Self-Learning Brain",
                 description=report or "Belum ada data pembelajaran.",
                 color=0xA855F7,
+            )
+
+        if cmd in ("!daily", "!amf", "!hunting", "!skills"):
+            report = ""
+            if callable(self.get_daily_report_fn):
+                report = str(self.get_daily_report_fn() or "").strip()
+            return RemoteCommandResult(
+                title="📡 NSHUB Live AMF Radar (Daily, Hunting & Skill)",
+                description=report or "Belum ada data AMF tertangkap (refresh/buka menu game dulu).",
+                color=0x06B6D4,
             )
 
         if cmd in ("!on", "!start", "!resume"):

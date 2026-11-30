@@ -36,6 +36,7 @@ from bot.config import (
     normalize_priority_skill,
     normalize_thanksgiving_enemy,
 )
+from bot.custom_missions import CustomMissionSpec, make_custom_mission_key
 from bot.git_sync import GitSyncResult, UpdateCheckResult
 from bot.progress import (
     FriendCard,
@@ -81,6 +82,8 @@ class MacroToggleHUD:
         on_scan_friends: Callable[[], tuple[int | None, list[FriendCard]]] | None = None,
         mission_mode: str = "turkey_pumpkin",
         on_toggle_mission: Callable[[str], None] | None = None,
+        custom_missions: list[CustomMissionSpec] | None = None,
+        on_create_custom_mission: Callable[[CustomMissionSpec], None] | None = None,
         thanksgiving_enemy: str = "pumpkin",
         eudemon_monster: str = "kamaitachi",
         on_select_thanksgiving_enemy: Callable[[str], None] | None = None,
@@ -91,6 +94,7 @@ class MacroToggleHUD:
         selected_monitor_index: int = 0,
         browser_maximized: bool = False,
         on_select_monitor: Callable[[int, bool], None] | None = None,
+        on_fit_browser: Callable[[], str] | None = None,
         character_slot: int = 1,
         on_select_character_slot: Callable[[int], None] | None = None,
         target_level: int | None = None,
@@ -157,6 +161,8 @@ class MacroToggleHUD:
         self.on_scan_friends = on_scan_friends
         self.mission_mode = mission_mode
         self.on_toggle_mission = on_toggle_mission
+        self._custom_missions: list[CustomMissionSpec] = list(custom_missions or ())
+        self.on_create_custom_mission = on_create_custom_mission
         self.thanksgiving_enemy = normalize_thanksgiving_enemy(thanksgiving_enemy)
         self.eudemon_monster = normalize_eudemon_monster(eudemon_monster)
         self.on_select_thanksgiving_enemy = on_select_thanksgiving_enemy
@@ -167,6 +173,7 @@ class MacroToggleHUD:
         self._selected_monitor_index = max(0, min(int(selected_monitor_index), len(self._monitor_choices) - 1))
         self._browser_maximized = bool(browser_maximized)
         self.on_select_monitor = on_select_monitor
+        self.on_fit_browser = on_fit_browser
         self._character_slot = min(6, max(1, int(character_slot)))
         self.on_select_character_slot = on_select_character_slot
         self.target_level = target_level
@@ -502,19 +509,39 @@ class MacroToggleHUD:
         tk.Label(
             row_mission, text="Misi:", bg=_BG_CARD, fg=_FG_CYAN, font=("Segoe UI", 8, "bold"), width=8, anchor=tk.W
         ).pack(side=tk.LEFT)
-        self._mode_label_to_key = {MISSION_MODE_LABELS[k]: k for k in MISSION_MODES}
+        self._mode_label_to_key: dict[str, str] = {MISSION_MODE_LABELS[k]: k for k in MISSION_MODES}
+        self._mode_key_to_label: dict[str, str] = {k: MISSION_MODE_LABELS[k] for k in MISSION_MODES}
+        for spec in self._custom_missions:
+            self._mode_label_to_key[spec.label] = spec.key
+            self._mode_key_to_label[spec.key] = spec.label
+        mission_values = [MISSION_MODE_LABELS[k] for k in MISSION_MODES] + [s.label for s in self._custom_missions]
         self.mission_var = tk.StringVar(
-            value=MISSION_MODE_LABELS.get(mission_mode, MISSION_MODE_LABELS["turkey_pumpkin"])
+            value=self._mode_key_to_label.get(mission_mode, MISSION_MODE_LABELS["turkey_pumpkin"])
         )
         self.mission_combo = ttk.Combobox(
             row_mission,
             textvariable=self.mission_var,
-            values=[MISSION_MODE_LABELS[k] for k in MISSION_MODES],
+            values=mission_values,
             state="readonly",
-            width=30,
+            width=25,
         )
         self.mission_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.mission_combo.bind("<<ComboboxSelected>>", self._on_mission_selected)
+        if self.on_create_custom_mission is not None:
+            tk.Button(
+                row_mission,
+                text="+ Misi",
+                command=self._open_create_mission_dialog,
+                bg="#16A34A",
+                activebackground="#15803D",
+                fg="#FFFFFF",
+                activeforeground="#FFFFFF",
+                relief=tk.FLAT,
+                font=("Segoe UI", 7, "bold"),
+                padx=5,
+                pady=1,
+                cursor="hand2",
+            ).pack(side=tk.LEFT, padx=(4, 0))
 
         # 1b. Contextual Sub-Target (Thanksgiving 5 bosses OR Eudemon 10 monsters)
         self.row_subtarget = tk.Frame(tab_main, bg=_BG_CARD)
@@ -843,6 +870,21 @@ class MacroToggleHUD:
             font=("Segoe UI", 8, "bold"),
             cursor="hand2",
         ).pack(side=tk.RIGHT)
+        if self.on_fit_browser is not None:
+            tk.Button(
+                row_mon,
+                text="Fit",
+                command=self._on_fit_browser_clicked,
+                bg="#2563EB",
+                fg="#FFFFFF",
+                activebackground="#1D4ED8",
+                activeforeground="#FFFFFF",
+                relief=tk.FLAT,
+                font=("Segoe UI", 7, "bold"),
+                padx=5,
+                pady=1,
+                cursor="hand2",
+            ).pack(side=tk.RIGHT, padx=(0, 3))
 
         # ==================== TAB 2: AKUN & OTOMASI ====================
         # Auto-Login + Riwayat + Show/Hide Password + Simpan
@@ -1227,6 +1269,21 @@ class MacroToggleHUD:
         if self.on_select_monitor is not None:
             self.on_select_monitor(idx, self._browser_maximized)
         self._refresh_ui()
+
+    def _on_fit_browser_clicked(self) -> None:
+        if self.on_fit_browser is None:
+            return
+        self.append_log("Menyesuaikan zoom & ukuran game agar Fit ke layar...")
+
+        def _worker() -> None:
+            try:
+                msg = self.on_fit_browser()
+            except Exception as exc:
+                msg = f"Fit gagal: {exc}"
+            if msg:
+                self.append_log(msg)
+
+        threading.Thread(target=_worker, name="FitBrowserThread", daemon=True).start()
 
     def _on_char_slot_selected(self, _event: tk.Event | None = None) -> None:
         slot = self._char_label_to_slot.get(self.char_slot_var.get(), self._character_slot)
@@ -1630,12 +1687,114 @@ class MacroToggleHUD:
         """Thread-safe sync of active mission dropdown when auto-switch triggers."""
         def _apply() -> None:
             self.mission_mode = mode
-            self.mission_var.set(MISSION_MODE_LABELS.get(mode, mode))
+            self.mission_var.set(self._mode_key_to_label.get(mode, MISSION_MODE_LABELS.get(mode, mode)))
             self._refresh_ui()
         try:
             self.root.after(0, _apply)
         except tk.TclError:
             pass
+
+    def _open_create_mission_dialog(self) -> None:
+        """Open compact modal builder to add a new custom mission (+ Misi) cleanly."""
+        if self.on_create_custom_mission is None:
+            return
+        dlg = tk.Toplevel(self.root)
+        dlg.title("NSHUB · Buat Misi Custom (+ Misi)")
+        dlg.configure(bg=_BG_ROOT)
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.grab_set()
+
+        frm = tk.Frame(dlg, bg=_BG_CARD, padx=12, pady=10, highlightthickness=1, highlightbackground=_BORDER_CARD)
+        frm.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        tk.Label(
+            frm,
+            text="Tambah Misi Baru (Tanpa Coding / Tanpa Screenshot NPC)",
+            bg=_BG_CARD,
+            fg=_FG_GOLD,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor=tk.W, pady=(0, 8))
+
+        def _row_lbl(parent: tk.Frame, txt: str) -> None:
+            tk.Label(parent, text=txt, bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold"), width=14, anchor=tk.W).pack(side=tk.LEFT)
+
+        r1 = tk.Frame(frm, bg=_BG_CARD)
+        r1.pack(fill=tk.X, pady=3)
+        _row_lbl(r1, "Nama Misi:")
+        name_var = tk.StringVar(value="Grade A Baru")
+        tk.Entry(r1, textvariable=name_var, bg=_BG_SUB, fg=_FG_PRIMARY, insertbackground="#fff", relief=tk.FLAT, width=28).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        r2 = tk.Frame(frm, bg=_BG_CARD)
+        r2.pack(fill=tk.X, pady=3)
+        _row_lbl(r2, "Kategori:")
+        cat_var = tk.StringVar(value="Grade A Mission")
+        ttk.Combobox(r2, textvariable=cat_var, values=["Grade A Mission", "Hunting House"], state="readonly", width=25).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        r3 = tk.Frame(frm, bg=_BG_CARD)
+        r3.pack(fill=tk.X, pady=3)
+        _row_lbl(r3, "Halaman / Baris:")
+        page_var = tk.IntVar(value=1)
+        row_var = tk.IntVar(value=1)
+        tk.Label(r3, text="Hal:", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 8)).pack(side=tk.LEFT)
+        tk.Spinbox(r3, from_=1, to=15, textvariable=page_var, width=4, bg=_BG_SUB, fg=_FG_PRIMARY, relief=tk.FLAT).pack(side=tk.LEFT, padx=(2, 10))
+        tk.Label(r3, text="Baris (1-6):", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 8)).pack(side=tk.LEFT)
+        tk.Spinbox(r3, from_=1, to=6, textvariable=row_var, width=4, bg=_BG_SUB, fg=_FG_PRIMARY, relief=tk.FLAT).pack(side=tk.LEFT, padx=(2, 0))
+
+        r4 = tk.Frame(frm, bg=_BG_CARD)
+        r4.pack(fill=tk.X, pady=3)
+        walk_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            r4,
+            text="Otomatis jalan ke kanan (hutan) jika belum masuk battle",
+            variable=walk_var,
+            bg=_BG_CARD,
+            fg=_FG_CYAN,
+            selectcolor=_BG_SUB,
+            activebackground=_BG_CARD,
+            activeforeground=_FG_CYAN,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side=tk.LEFT)
+
+        r5 = tk.Frame(frm, bg=_BG_CARD)
+        r5.pack(fill=tk.X, pady=3)
+        _row_lbl(r5, "Script (.md):")
+        scripts = ["(Gunakan Script Aktif)"] + list_combat_scripts(self.combat_scripts_dir)
+        scr_var = tk.StringVar(value=scripts[0])
+        ttk.Combobox(r5, textvariable=scr_var, values=scripts, state="readonly", width=25).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        btns = tk.Frame(frm, bg=_BG_CARD)
+        btns.pack(fill=tk.X, pady=(10, 0))
+
+        def _save_and_close() -> None:
+            raw_lbl = name_var.get().strip()
+            if not raw_lbl:
+                messagebox.showwarning("Nama Kosong", "Isi Nama Misi terlebih dahulu.", parent=dlg)
+                return
+            cat = "hunting_house" if "hunting" in cat_var.get().lower() else "grade_a"
+            chosen_scr = "" if scr_var.get().startswith("(") else scr_var.get().strip()
+            spec = CustomMissionSpec(
+                key=make_custom_mission_key(raw_lbl),
+                label=raw_lbl,
+                category=cat,
+                page=max(1, min(15, int(page_var.get() or 1))),
+                row=max(1, min(6, int(row_var.get() or 1))),
+                has_forest_walk=bool(walk_var.get()),
+                combat_script_file=chosen_scr,
+            )
+            self._custom_missions = [s for s in self._custom_missions if s.key != spec.key] + [spec]
+            self._mode_label_to_key[spec.label] = spec.key
+            self._mode_key_to_label[spec.key] = spec.label
+            self.mission_combo.configure(values=[MISSION_MODE_LABELS[k] for k in MISSION_MODES] + [s.label for s in self._custom_missions])
+            self.mission_mode = spec.key
+            self.mission_var.set(spec.label)
+            assert self.on_create_custom_mission is not None
+            self.on_create_custom_mission(spec)
+            self._refresh_ui()
+            dlg.destroy()
+
+        tk.Button(btns, text="Simpan & Pilih Misi", command=_save_and_close, bg="#16A34A", fg="#fff", font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.LEFT)
+        tk.Button(btns, text="Batal", command=dlg.destroy, bg="#334155", fg="#e2e8f0", font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.RIGHT)
 
     def _on_discord_bot_changed(self, _event: tk.Event | None = None) -> None:
         tok = self.bot_token_var.get().strip()

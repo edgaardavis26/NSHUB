@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import socket
 import struct
@@ -24,9 +25,22 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
+from bot.amf_reader import (
+    AmfDailyStatus,
+    AmfFriendInfo,
+    AmfHuntingBoss,
+    AmfLiveSnapshot,
+    AmfPlayerStats,
+    AmfSkillLoadout,
+    decode_amf_messages,
+    parse_amf_full_payload,
+    parse_amf_network_payload,
+    sanitize_amf_for_schema,
+)
 from bot.config import GameRegion
 from bot.dpi import is_emergency_stop_triggered
 from bot.hotkeys import MacroController
+from bot.progress import _normalize_ocr_fuzzy
 from bot.runner import MacroPausedInterrupt
 
 logger = logging.getLogger("ninjasaga_boss_macro")
@@ -373,6 +387,7 @@ class CdpBrowserSession:
         low_resource_browser_mode: bool = True,
         canonical_stage_width: int = 960,
         normalize_stage_scale: bool = True,
+        enable_amf_listener: bool = False,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -387,9 +402,11 @@ class CdpBrowserSession:
         self.low_resource_browser_mode = bool(low_resource_browser_mode)
         self.canonical_stage_width = max(320, int(canonical_stage_width))
         self.normalize_stage_scale = bool(normalize_stage_scale)
+        self.enable_amf_listener = bool(enable_amf_listener)
 
         self._lock = threading.Lock()
         self._ws: CdpWebSocket | None = None
+        self._active_ws_url: str = ""
         self._msg_id = 0
         self._scale_x = 1.0
         self._scale_y = 1.0
@@ -406,6 +423,14 @@ class CdpBrowserSession:
         self._launched_proc: subprocess.Popen[bytes] | None = None
         self._owns_port: bool = False
         self._auto_scrolled_startup: bool = False
+        self._amf_lock = threading.Lock()
+        self._amf_friends: dict[str, AmfFriendInfo] = {}
+        self._amf_player_stats: AmfPlayerStats | None = None
+        self._amf_hunting_bosses: list[AmfHuntingBoss] = []
+        self._amf_daily_status: AmfDailyStatus = AmfDailyStatus()
+        self._amf_skill_loadout: AmfSkillLoadout = AmfSkillLoadout()
+        self._amf_stop_event = threading.Event()
+        self._amf_thread: threading.Thread | None = None
 
     def _url_hint(self) -> str:
         return extract_url_hint(self.target_url)
@@ -467,6 +492,7 @@ class CdpBrowserSession:
         ws_host, ws_port, ws_path = _parse_ws_url(ws_url)
         ws = CdpWebSocket(ws_host, ws_port, ws_path, timeout=15.0)
         self._ws = ws
+        self._active_ws_url = ws_url
         self.port = probe_port
         self._last_shot_shape = None
         logger.info("Terhubung ke tab browser CDP (port %d): %s", self.port, target.get("url", ws_url))
@@ -474,6 +500,8 @@ class CdpBrowserSession:
             self._call_locked("Emulation.setFocusEmulationEnabled", {"enabled": True})
         except Exception as exc:
             logger.debug("Emulation.setFocusEmulationEnabled dilewati: %s", exc)
+        if self.enable_amf_listener:
+            self._start_amf_listener(ws_url)
         return True
 
     def _launch_browser(self) -> None:
@@ -784,7 +812,7 @@ class CdpBrowserSession:
 
     def _refresh_css_scale(self, img_w: int, img_h: int) -> None:
         now_t = time.monotonic()
-        probe_interval = 15.0 if self._stage_css_width >= 300.0 else 3.0
+        probe_interval = 2.0 if self._stage_css_width >= 300.0 else 1.5
         need_reprobe = (
             self._raw_shot_shape != (img_w, img_h)
             or (self.normalize_stage_scale and (now_t - self._stage_probe_at) >= probe_interval)
@@ -875,6 +903,10 @@ class CdpBrowserSession:
 
     def set_auto_crop(self, enabled: bool) -> None:
         self.auto_crop_game_area = bool(enabled)
+        self.force_recalibrate()
+
+    def force_recalibrate(self) -> None:
+        """Reset cached viewport/stage scale and crop bounds for immediate recalibration."""
         self._cached_crop_css = None
         self._cached_crop_viewport = None
         self._crop_probe_at = 0.0
@@ -882,6 +914,229 @@ class CdpBrowserSession:
         self._raw_shot_shape = None
         self._stage_css_width = 0.0
         self._stage_probe_at = 0.0
+
+    def fit_game_to_viewport(self) -> dict[str, object]:
+        """Auto-zoom & center the Ninja Saga stage inside the current browser viewport cleanly."""
+        js = (
+            "(() => {"
+            " const docEl = document.documentElement;"
+            " if (docEl) docEl.style.zoom = '';"
+            " const vw = window.innerWidth || 0, vh = window.innerHeight || 0;"
+            " if (vw < 100 || vh < 100) return null;"
+            " const els = document.querySelectorAll('canvas, ruffle-player, embed, object, iframe');"
+            " let bestEl = null, bestRect = null, bestArea = 0;"
+            " for (const el of els) {"
+            "  const r = el.getBoundingClientRect();"
+            "  if (r.width >= 300 && r.height >= 200) {"
+            "   const a = r.width * r.height;"
+            "   if (a > bestArea) { bestArea = a; bestEl = el; bestRect = r; }"
+            "  }"
+            " }"
+            " if (!bestEl || !bestRect) return null;"
+            " const zx = (vw - 12) / Math.max(1, bestRect.width);"
+            " const zy = (vh - 12) / Math.max(1, bestRect.height);"
+            " const zoom = Math.max(0.55, Math.min(2.25, Math.min(zx, zy)));"
+            " if (docEl) docEl.style.zoom = zoom.toFixed(3);"
+            " try { bestEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}"
+            " const r2 = bestEl.getBoundingClientRect();"
+            " return [zoom, r2.width, r2.height, vw, vh];"
+            "})()"
+        )
+        try:
+            res = self.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            vals = res.get("result", {}).get("value")
+            if not isinstance(vals, list) or len(vals) < 5:
+                return {"ok": False, "reason": "Kanvas game Ninja Saga belum ditemukan di tab."}
+            zoom_val = float(vals[0])
+            stage_w = float(vals[1])
+            vw = int(round(float(vals[3])))
+            vh = int(round(float(vals[4])))
+            self.force_recalibrate()
+            try:
+                self.capture_frame_with_offset()
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "zoom": zoom_val,
+                "stage_w": stage_w,
+                "viewport": (vw, vh),
+            }
+        except Exception as exc:
+            return {"ok": False, "reason": str(exc)}
+
+    def ingest_amf_payload(self, raw_bytes: bytes) -> None:
+        """Decode one passive AMF response payload and merge live friends/stats/hunting/daily/skills."""
+        full = parse_amf_full_payload(raw_bytes)
+        friends: list[AmfFriendInfo] = full["friends"]
+        stats: AmfPlayerStats | None = full["player_stats"]
+        bosses: list[AmfHuntingBoss] = full["hunting_bosses"]
+        daily: AmfDailyStatus | None = full["daily_status"]
+        loadout: AmfSkillLoadout | None = full["skill_loadout"]
+        inv_upd: dict[str, int] | None = full["inventory_update"]
+
+        with self._amf_lock:
+            if friends:
+                for af in friends:
+                    nk = _normalize_ocr_fuzzy(af.name) or af.name.strip().lower()
+                    if nk:
+                        self._amf_friends[nk] = af
+                logger.debug("AMF reader mencatat %d teman aktif (total cache: %d).", len(friends), len(self._amf_friends))
+            if stats is not None:
+                self._amf_player_stats = stats
+                logger.debug("AMF player stats: %s Lv %s XP %s", stats.name, stats.level, stats.xp)
+            if inv_upd:
+                cur_stats = self._amf_player_stats
+                if cur_stats is not None:
+                    self._amf_player_stats = AmfPlayerStats(
+                        name=cur_stats.name,
+                        level=cur_stats.level,
+                        xp=inv_upd.get("xp", cur_stats.xp),
+                        gold=inv_upd.get("gold", cur_stats.gold),
+                        character_id=cur_stats.character_id,
+                    )
+                if "pet_xp" in inv_upd:
+                    sl = self._amf_skill_loadout
+                    self._amf_skill_loadout = AmfSkillLoadout(
+                        equipped_skill_ids=sl.equipped_skill_ids,
+                        profiles=sl.profiles,
+                        bloodline_skill_ids=sl.bloodline_skill_ids,
+                        senjutsu_skill_ids=sl.senjutsu_skill_ids,
+                        pet_name=sl.pet_name,
+                        pet_level=sl.pet_level,
+                        pet_xp=inv_upd["pet_xp"],
+                    )
+            if bosses:
+                self._amf_hunting_bosses = list(bosses)
+            if daily is not None:
+                cur_d = self._amf_daily_status
+                merged_q = dict(cur_d.remain_quotas)
+                merged_q.update(daily.remain_quotas)
+                self._amf_daily_status = AmfDailyStatus(
+                    daily_roulette_ready=(
+                        daily.daily_roulette_ready if daily.daily_roulette_ready is not None else cur_d.daily_roulette_ready
+                    ),
+                    wishing_tree_ready=(
+                        daily.wishing_tree_ready if daily.wishing_tree_ready is not None else cur_d.wishing_tree_ready
+                    ),
+                    daily_reward_claimable=(
+                        daily.daily_reward_claimable if daily.daily_reward_claimable is not None else cur_d.daily_reward_claimable
+                    ),
+                    daily_stamp_available=(
+                        daily.daily_stamp_available if daily.daily_stamp_available is not None else cur_d.daily_stamp_available
+                    ),
+                    consecutive_days=(
+                        daily.consecutive_days if daily.consecutive_days is not None else cur_d.consecutive_days
+                    ),
+                    pending_gift_requests=(
+                        daily.pending_gift_requests if daily.pending_gift_requests > 0 or daily.remain_quotas else cur_d.pending_gift_requests
+                    ),
+                    remain_quotas=merged_q,
+                )
+            if loadout is not None:
+                cur_s = self._amf_skill_loadout
+                merged_prof = dict(cur_s.profiles)
+                merged_prof.update(loadout.profiles)
+                self._amf_skill_loadout = AmfSkillLoadout(
+                    equipped_skill_ids=loadout.equipped_skill_ids or cur_s.equipped_skill_ids,
+                    profiles=merged_prof,
+                    bloodline_skill_ids=loadout.bloodline_skill_ids or cur_s.bloodline_skill_ids,
+                    senjutsu_skill_ids=loadout.senjutsu_skill_ids or cur_s.senjutsu_skill_ids,
+                    pet_name=loadout.pet_name or cur_s.pet_name,
+                    pet_level=loadout.pet_level if loadout.pet_level is not None else cur_s.pet_level,
+                    pet_xp=loadout.pet_xp if loadout.pet_xp is not None else cur_s.pet_xp,
+                )
+
+    def get_amf_friends(self) -> list[AmfFriendInfo]:
+        with self._amf_lock:
+            items = list(self._amf_friends.values())
+        items.sort(key=lambda item: (item.level if item.level is not None else -1), reverse=True)
+        return items
+
+    def get_amf_player_stats(self) -> AmfPlayerStats | None:
+        with self._amf_lock:
+            return self._amf_player_stats
+
+    def get_amf_snapshot(self) -> AmfLiveSnapshot:
+        with self._amf_lock:
+            friends = list(self._amf_friends.values())
+            friends.sort(key=lambda item: (item.level if item.level is not None else -1), reverse=True)
+            return AmfLiveSnapshot(
+                friends=friends,
+                player_stats=self._amf_player_stats,
+                hunting_bosses=list(self._amf_hunting_bosses),
+                daily_status=self._amf_daily_status,
+                skill_loadout=self._amf_skill_loadout,
+            )
+
+    def _start_amf_listener(self, ws_url: str) -> None:
+        if self._amf_thread is not None and self._amf_thread.is_alive():
+            return
+        self._amf_stop_event.clear()
+
+        def _worker() -> None:
+            ws_host, ws_port, ws_path = _parse_ws_url(ws_url)
+            ws: CdpWebSocket | None = None
+            req_urls: dict[str, str] = {}
+            pending: dict[int, str] = {}
+            msg_id = 1
+            try:
+                ws = CdpWebSocket(ws_host, ws_port, ws_path, timeout=0.6)
+                ws.send_text(json.dumps({"id": msg_id, "method": "Network.enable", "params": {}}))
+                while not self._amf_stop_event.is_set():
+                    try:
+                        raw_msg = ws.recv_text()
+                    except (socket.timeout, TimeoutError):
+                        continue
+                    except (ConnectionError, OSError):
+                        break
+                    try:
+                        msg = json.loads(raw_msg)
+                    except Exception:
+                        continue
+                    if "id" in msg and msg["id"] in pending:
+                        pending.pop(msg["id"], None)
+                        res = msg.get("result") or {}
+                        body_str = str(res.get("body") or "")
+                        if body_str:
+                            try:
+                                raw_b = base64.b64decode(body_str) if res.get("base64Encoded") else body_str.encode("utf-8", errors="replace")
+                            except Exception:
+                                raw_b = body_str.encode("utf-8", errors="replace")
+                            self.ingest_amf_payload(raw_b)
+                        continue
+                    method = msg.get("method")
+                    params = msg.get("params") or {}
+                    if method == "Network.responseReceived":
+                        req_id = str(params.get("requestId") or "")
+                        resp = params.get("response") or {}
+                        mime = str(resp.get("mimeType") or "").lower()
+                        url = str(resp.get("url") or "").lower()
+                        if req_id and ("x-amf" in mime or mime.endswith("/amf")):
+                            req_urls[req_id] = url
+                    elif method == "Network.loadingFinished":
+                        req_id = str(params.get("requestId") or "")
+                        if req_id in req_urls:
+                            req_urls.pop(req_id, None)
+                            msg_id += 1
+                            pending[msg_id] = req_id
+                            ws.send_text(
+                                json.dumps(
+                                    {
+                                        "id": msg_id,
+                                        "method": "Network.getResponseBody",
+                                        "params": {"requestId": req_id},
+                                    }
+                                )
+                            )
+            except Exception as exc:
+                logger.debug("Listener AMF pasif berhenti: %s", exc)
+            finally:
+                if ws is not None:
+                    ws.close()
+
+        self._amf_thread = threading.Thread(target=_worker, name="CdpAmfPassiveReader", daemon=True)
+        self._amf_thread.start()
 
     def reload(self, *, ignore_cache: bool = False) -> bool:
         """Reload the current browser tab cleanly via CDP Page.reload."""
@@ -1067,7 +1322,11 @@ class CdpBrowserSession:
             h, w = frame.shape[:2]
             raw_sx = float(w) / float(cw)
             raw_sy = float(h) / float(ch)
-            norm = (1.0 / raw_sx) if (self.normalize_stage_scale and raw_sx > 1.015) else 1.0
+            if self.normalize_stage_scale and self._stage_css_width >= 300.0:
+                stage_px = self._stage_css_width * max(0.5, raw_sx)
+                norm = max(0.45, min(2.0, float(self.canonical_stage_width) / max(1.0, stage_px)))
+            else:
+                norm = (1.0 / raw_sx) if (self.normalize_stage_scale and raw_sx > 1.015) else 1.0
             if abs(norm - 1.0) <= 0.015:
                 norm = 1.0
             self._norm_x = norm
@@ -1127,6 +1386,7 @@ class CdpBrowserSession:
 
     def close(self) -> None:
         """Close the WebSocket connection cleanly (keeps browser tab open so login persists)."""
+        self._amf_stop_event.set()
         with self._lock:
             if self._ws is not None:
                 self._ws.close()
@@ -1149,6 +1409,15 @@ class CdpScreenBackend:
 
     def try_auto_login(self, username: str, password: str) -> str:
         return self.session.try_web_auto_login(username, password)
+
+    def get_amf_friends(self) -> list[AmfFriendInfo]:
+        return self.session.get_amf_friends()
+
+    def get_amf_player_stats(self) -> AmfPlayerStats | None:
+        return self.session.get_amf_player_stats()
+
+    def get_amf_snapshot(self) -> AmfLiveSnapshot:
+        return self.session.get_amf_snapshot()
 
     def close(self) -> None:
         self.session.close()
@@ -1232,3 +1501,384 @@ class CdpInputBackend:
                 self._controller.sleep_interruptible(min(0.08, remaining))
             else:
                 time.sleep(min(0.08, remaining))
+
+
+_SENSITIVE_TOKEN_RE = re.compile(r"(password|passwd|secret|token|cookie|session|auth)", re.IGNORECASE)
+_SENSITIVE_URL_PARAMS = frozenset({"fb_at", "access_token", "fb_sig", "token", "password", "passwd", "secret", "key", "hash_time"})
+_PRINTABLE_TOKEN_RE = re.compile(rb"[A-Za-z0-9_.\-]{3,40}")
+
+
+def redact_sensitive_url_params(url: str) -> str:
+    """Redact sensitive auth/session query parameter values from captured URLs."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if not parsed.query:
+            return url
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        redacted = [
+            (k, "[REDACTED]" if k.lower() in _SENSITIVE_URL_PARAMS else v)
+            for k, v in pairs
+        ]
+        return urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(redacted)))
+    except Exception:
+        return url
+_STATIC_ASSET_EXTS: tuple[str, ...] = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".css",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".js",
+    ".svg",
+    ".ico",
+    ".mp3",
+    ".ogg",
+    ".wav",
+    ".swf",
+)
+
+
+def extract_printable_amf_tokens(raw_bytes: bytes, *, max_tokens: int = 40) -> list[str]:
+    """Extract readable ASCII tokens from JSON/text/AMF payloads while redacting secrets."""
+    if not raw_bytes:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    redact_next = False
+    for match in _PRINTABLE_TOKEN_RE.finditer(raw_bytes):
+        tok = match.group(0).decode("ascii", errors="ignore").strip()
+        if len(tok) < 3:
+            continue
+        if redact_next:
+            redact_next = False
+            continue
+        if _SENSITIVE_TOKEN_RE.search(tok):
+            redact_next = True
+            if "[REDACTED]" not in seen:
+                seen.add("[REDACTED]")
+                out.append("[REDACTED]")
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+            if len(out) >= max_tokens:
+                break
+    return out
+
+
+def sniff_cdp_network_responses(
+    port: int = 9222,
+    duration_seconds: float = 15.0,
+    url_hint: str = "ninjasaga",
+) -> list[dict[str, object]]:
+    """Attach read-only to Chromium CDP Network events and summarize non-static API payloads."""
+    targets = list_cdp_targets("127.0.0.1", int(port), timeout=1.0)
+    target = select_game_page_target(targets, url_hint=url_hint, require_hint_match=False)
+    if target is None or not target.get("webSocketDebuggerUrl"):
+        raise RuntimeError(f"Tidak menemukan tab browser Ninja Saga di CDP port {port}.")
+
+    host, port_num, ws_path = _parse_ws_url(str(target["webSocketDebuggerUrl"]))
+    ws = CdpWebSocket(host, port_num, ws_path, timeout=0.6)
+    captured: list[dict[str, object]] = []
+    req_meta: dict[str, tuple[str, int, str]] = {}
+    pending_bodies: dict[int, str] = {}
+    msg_id = 1
+
+    try:
+        ws.send_text(json.dumps({"id": msg_id, "method": "Network.enable", "params": {}}))
+        deadline = time.monotonic() + max(1.0, float(duration_seconds))
+        while time.monotonic() < deadline or pending_bodies:
+            if time.monotonic() >= deadline + 1.5:
+                break
+            try:
+                raw_msg = ws.recv_text()
+            except (socket.timeout, TimeoutError):
+                if time.monotonic() >= deadline and not pending_bodies:
+                    break
+                continue
+            except (ConnectionError, OSError):
+                break
+
+            try:
+                msg = json.loads(raw_msg)
+            except Exception:
+                continue
+
+            if "id" in msg and msg["id"] in pending_bodies:
+                req_id = pending_bodies.pop(msg["id"])
+                url, status, mime = req_meta.pop(req_id, ("", 0, ""))
+                res = msg.get("result") or {}
+                body_str = str(res.get("body") or "")
+                is_b64 = bool(res.get("base64Encoded", False))
+                try:
+                    raw_bytes = base64.b64decode(body_str) if is_b64 else body_str.encode("utf-8", errors="replace")
+                except Exception:
+                    raw_bytes = body_str.encode("utf-8", errors="replace")
+
+                stripped = raw_bytes.lstrip()
+                if stripped.startswith((b"{", b"[")):
+                    fmt = "json"
+                elif "amf" in mime.lower() or "amf" in url.lower() or any(b < 9 for b in raw_bytes[:32]):
+                    fmt = "amf/binary"
+                else:
+                    fmt = "text"
+
+                captured.append(
+                    {
+                        "url": redact_sensitive_url_params(url),
+                        "status": status,
+                        "mime": mime,
+                        "size": len(raw_bytes),
+                        "format": fmt,
+                        "sample_tokens": extract_printable_amf_tokens(raw_bytes),
+                    }
+                )
+                continue
+
+            method = msg.get("method")
+            params = msg.get("params") or {}
+            if method == "Network.responseReceived":
+                req_id = str(params.get("requestId") or "")
+                resp = params.get("response") or {}
+                url = str(resp.get("url") or "")
+                clean_path = urllib.parse.urlparse(url).path.lower()
+                if req_id and not clean_path.endswith(_STATIC_ASSET_EXTS):
+                    req_meta[req_id] = (url, int(resp.get("status") or 0), str(resp.get("mimeType") or ""))
+            elif method == "Network.loadingFinished":
+                req_id = str(params.get("requestId") or "")
+                if req_id in req_meta and time.monotonic() < deadline:
+                    msg_id += 1
+                    pending_bodies[msg_id] = req_id
+                    ws.send_text(
+                        json.dumps(
+                            {
+                                "id": msg_id,
+                                "method": "Network.getResponseBody",
+                                "params": {"requestId": req_id},
+                            }
+                        )
+                    )
+    finally:
+        ws.close()
+
+    return captured
+
+
+def _decode_cdp_post_data(req: dict[str, Any]) -> bytes:
+    entries = req.get("postDataEntries")
+    if isinstance(entries, list) and entries:
+        buf = bytearray()
+        for ent in entries:
+            if isinstance(ent, dict) and ent.get("bytes"):
+                try:
+                    buf.extend(base64.b64decode(str(ent["bytes"])))
+                except Exception:
+                    pass
+        if buf:
+            return bytes(buf)
+    raw_pd = req.get("postData")
+    if isinstance(raw_pd, str) and raw_pd:
+        return raw_pd.encode("latin1", errors="replace")
+    return b""
+
+
+def dump_amf_schema_session(
+    port: int = 9222,
+    duration_seconds: float = 120.0,
+    url_hint: str = "ninjasaga",
+    output_path: Path | None = None,
+) -> list[dict[str, object]]:
+    """Listen read-only on CDP Network for AMF/JSON calls, sanitize secrets, and save schema report."""
+    targets = list_cdp_targets("127.0.0.1", int(port), timeout=1.0)
+    target = select_game_page_target(targets, url_hint=url_hint, require_hint_match=False)
+    if target is None or not target.get("webSocketDebuggerUrl"):
+        raise RuntimeError(f"Tidak menemukan tab browser Ninja Saga di CDP port {port}.")
+
+    host, port_num, ws_path = _parse_ws_url(str(target["webSocketDebuggerUrl"]))
+    ws = CdpWebSocket(host, port_num, ws_path, timeout=0.6)
+    captured: list[dict[str, object]] = []
+    req_info: dict[str, dict[str, Any]] = {}
+    pending_bodies: dict[int, str] = {}
+    msg_id = 1
+
+    try:
+        ws.send_text(json.dumps({"id": msg_id, "method": "Network.enable", "params": {}}))
+        deadline = time.monotonic() + max(2.0, float(duration_seconds))
+        while time.monotonic() < deadline or pending_bodies:
+            if time.monotonic() >= deadline + 1.5:
+                break
+            try:
+                raw_msg = ws.recv_text()
+            except (socket.timeout, TimeoutError):
+                if time.monotonic() >= deadline and not pending_bodies:
+                    break
+                continue
+            except (ConnectionError, OSError):
+                break
+
+            try:
+                msg = json.loads(raw_msg)
+            except Exception:
+                continue
+
+            if "id" in msg and msg["id"] in pending_bodies:
+                req_id = pending_bodies.pop(msg["id"])
+                meta = req_info.pop(req_id, {})
+                res = msg.get("result") or {}
+                body_str = str(res.get("body") or "")
+                is_b64 = bool(res.get("base64Encoded", False))
+                try:
+                    raw_bytes = base64.b64decode(body_str) if is_b64 else body_str.encode("utf-8", errors="replace")
+                except Exception:
+                    raw_bytes = body_str.encode("utf-8", errors="replace")
+
+                mime = str(meta.get("mime") or "")
+                url = redact_sensitive_url_params(str(meta.get("url") or ""))
+                svc_method = str(meta.get("service_method") or "")
+                req_sample = meta.get("request_sample")
+
+                resp_schema: Any = None
+                stripped = raw_bytes.lstrip()
+                if stripped.startswith((b"{", b"[")):
+                    try:
+                        resp_schema = sanitize_amf_for_schema(json.loads(stripped.decode("utf-8", errors="replace")))
+                    except Exception:
+                        resp_schema = None
+                else:
+                    msgs = decode_amf_messages(raw_bytes)
+                    if msgs:
+                        if not svc_method:
+                            svc_method = ", ".join(m["target_uri"] for m in msgs if m.get("target_uri"))
+                        bodies = [sanitize_amf_for_schema(m["body"]) for m in msgs]
+                        resp_schema = bodies[0] if len(bodies) == 1 else bodies
+
+                idx = len(captured) + 1
+                entry: dict[str, object] = {
+                    "index": idx,
+                    "url": url,
+                    "service_method": svc_method,
+                    "mime": mime,
+                    "size": len(raw_bytes),
+                    "request_sample": req_sample,
+                    "response_schema": resp_schema,
+                }
+                captured.append(entry)
+                lbl = svc_method or mime
+                print(f"  [+{idx}] {lbl} ({len(raw_bytes)} B) -> {url}")
+                continue
+
+            method = msg.get("method")
+            params = msg.get("params") or {}
+            if method == "Network.requestWillBeSent":
+                req_id = str(params.get("requestId") or "")
+                req = params.get("request") or {}
+                if req_id and str(req.get("method") or "").upper() == "POST":
+                    post_bytes = _decode_cdp_post_data(req)
+                    svc = ""
+                    rsample: Any = None
+                    if post_bytes:
+                        req_msgs = decode_amf_messages(post_bytes)
+                        if req_msgs:
+                            svc = ", ".join(m["target_uri"] for m in req_msgs if m.get("target_uri"))
+                            sb = [sanitize_amf_for_schema(m["body"]) for m in req_msgs]
+                            rsample = sb[0] if len(sb) == 1 else sb
+                    req_info[req_id] = {
+                        "url": str(req.get("url") or ""),
+                        "service_method": svc,
+                        "request_sample": rsample,
+                    }
+            elif method == "Network.responseReceived":
+                req_id = str(params.get("requestId") or "")
+                resp = params.get("response") or {}
+                url = str(resp.get("url") or "")
+                mime = str(resp.get("mimeType") or "").lower()
+                is_amf = "x-amf" in mime or mime.endswith("/amf")
+                is_api_json = "json" in mime and ("b-cdn.net/api" in url.lower() or "ninjasaga.cc/api" in url.lower())
+                if req_id and (is_amf or is_api_json):
+                    info = req_info.setdefault(req_id, {})
+                    info["url"] = url
+                    info["mime"] = mime
+                    info["capture"] = True
+                elif req_id in req_info:
+                    req_info.pop(req_id, None)
+            elif method == "Network.loadingFinished":
+                req_id = str(params.get("requestId") or "")
+                meta = req_info.get(req_id)
+                if meta and meta.get("capture") and time.monotonic() < deadline:
+                    msg_id += 1
+                    pending_bodies[msg_id] = req_id
+                    ws.send_text(
+                        json.dumps(
+                            {
+                                "id": msg_id,
+                                "method": "Network.getResponseBody",
+                                "params": {"requestId": req_id},
+                            }
+                        )
+                    )
+    except KeyboardInterrupt:
+        print("\n[NSHUB CDP] Rekaman dihentikan oleh user (Ctrl+C). Menyimpan hasil...")
+    finally:
+        ws.close()
+
+    if output_path is not None:
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "captured_count": len(captured),
+            "endpoints": captured,
+        }
+        output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return captured
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="NSHUB CDP utility & read-only network sniffer")
+    parser.add_argument("--sniff-network", action="store_true", help="Intip respons non-aset dari tab game Ninja Saga")
+    parser.add_argument(
+        "--dump-amf-schema",
+        action="store_true",
+        help="Rekam skema AMF/JSON secara pasif & sensor rahasia ke file JSON untuk pemetaan game",
+    )
+    parser.add_argument("--out", default="amf_schema_report.json", help="Path output JSON untuk --dump-amf-schema")
+    parser.add_argument("--port", type=int, default=9222, help="Port CDP Chromium (default: 9222)")
+    parser.add_argument("--seconds", type=float, default=None, help="Durasi perekaman detik")
+    args = parser.parse_args(argv)
+
+    if args.dump_amf_schema:
+        dur = float(args.seconds) if args.seconds is not None else 120.0
+        out_path = Path(args.out)
+        print(f"[NSHUB CDP] Merekam skema AMF pasif di port {args.port} maksimal {dur:.0f} detik...")
+        print("-> Silakan keliling menu/desa/skill/misi/battle. Tekan Ctrl+C kapan saja kalau sudah selesai!\n")
+        rows = dump_amf_schema_session(port=args.port, duration_seconds=dur, output_path=out_path)
+        print(f"\n[SELESAI] {len(rows)} respons AMF/API tersimpan aman ke: {out_path.resolve()}")
+        return 0
+
+    if not args.sniff_network:
+        parser.print_help()
+        return 0
+
+    dur = float(args.seconds) if args.seconds is not None else 15.0
+    print(f"[NSHUB CDP] Menyimak Network tab Ninja Saga di port {args.port} selama {dur:.0f} detik...")
+    print("-> Silakan refresh game atau buka layar/menu teman sekarang agar payload friendlist tertangkap.\n")
+    rows = sniff_cdp_network_responses(port=args.port, duration_seconds=dur)
+    if not rows:
+        print("Tidak ada respons XHR/AMF/JSON non-aset yang tertangkap selama periode tersebut.")
+        return 0
+
+    for idx, item in enumerate(rows, start=1):
+        print(f"{idx}. [{item['status']}] ({item['format']}, {item['size']} B, {item['mime']}) {item['url']}")
+        tokens = item.get("sample_tokens") or []
+        if tokens:
+            print("   Token:", ", ".join(str(t) for t in tokens[:24]))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

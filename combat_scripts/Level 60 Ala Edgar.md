@@ -1,7 +1,7 @@
 # Level 60 Ala Edgar
 # Misi Grade A (Lv 60) - Fierce Cats Gone Wild
 
-- Jika CP di bawah 20%, charge dulu
+- Jangan pakai charge
 - Jika kena restriction, attack biasa
 
 ## Lawan Fierce Evil Cat (Singa Biru)
