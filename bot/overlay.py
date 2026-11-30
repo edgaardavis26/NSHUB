@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import queue
+import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, simpledialog, ttk
 from typing import TYPE_CHECKING, Callable
 
 from bot.config import (
@@ -14,6 +15,7 @@ from bot.config import (
     MISSION_MODE_LABELS,
     MISSION_MODES,
 )
+from bot.git_sync import GitSyncResult
 from bot.progress import (
     FriendCard,
     ProgressSnapshot,
@@ -80,6 +82,9 @@ class MacroToggleHUD:
         login_password: str = "",
         login_history: list[dict[str, str]] | None = None,
         on_change_login: Callable[[bool, str, str], None] | None = None,
+        on_git_update: Callable[[], GitSyncResult] | None = None,
+        on_git_upload: Callable[[str], GitSyncResult] | None = None,
+        on_restart_app: Callable[[], None] | None = None,
         require_friend_selection: bool = False,
         position: str = "+24+120",
     ) -> None:
@@ -136,6 +141,10 @@ class MacroToggleHUD:
             if isinstance(item, dict) and str(item.get("username", "")).strip()
         ]
         self.on_change_login = on_change_login
+        self.on_git_update = on_git_update
+        self.on_git_upload = on_git_upload
+        self.on_restart_app = on_restart_app
+        self._git_busy: bool = False
         self.require_friend_selection = require_friend_selection
 
         self.root = tk.Tk()
@@ -726,7 +735,7 @@ class MacroToggleHUD:
 
         tk.Label(
             bottom,
-            text="Hotkey: Alt+X / F8 (ON-OFF) | Ctrl+Alt+Q (Stop)",
+            text="Alt+X / F8 | Ctrl+Alt+Q",
             bg="#0f172a",
             fg="#94a3b8",
             font=("Segoe UI", 8),
@@ -743,9 +752,41 @@ class MacroToggleHUD:
             font=("Segoe UI", 8, "bold"),
             relief=tk.FLAT,
             cursor="hand2",
-            padx=10,
+            padx=8,
             pady=2,
         ).pack(side=tk.RIGHT)
+
+        self.git_upload_btn = tk.Button(
+            bottom,
+            text="⬆ Upload",
+            command=self._on_git_upload_clicked,
+            bg="#4f46e5",
+            activebackground="#4338ca",
+            fg="#ffffff",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=7,
+            pady=2,
+        )
+        self.git_upload_btn.pack(side=tk.RIGHT, padx=(0, 5))
+
+        self.git_update_btn = tk.Button(
+            bottom,
+            text="⬇ Update",
+            command=self._on_git_update_clicked,
+            bg="#0284c7",
+            activebackground="#0369a1",
+            fg="#ffffff",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=7,
+            pady=2,
+        )
+        self.git_update_btn.pack(side=tk.RIGHT, padx=(0, 5))
 
         self.controller.add_listener(lambda _a, _s: self._schedule_refresh())
         self._refresh_ui()
@@ -1035,6 +1076,98 @@ class MacroToggleHUD:
     def _on_stop(self) -> None:
         self.controller.request_stop(source="HUD")
         self.root.after(50, self.close)
+
+    def _set_git_busy(self, busy: bool, notice: str = "") -> None:
+        self._git_busy = busy
+        state = tk.DISABLED if busy else tk.NORMAL
+        try:
+            self.git_update_btn.configure(state=state)
+            self.git_upload_btn.configure(state=state)
+        except tk.TclError:
+            pass
+        if notice:
+            self._error_msg = notice
+            self._schedule_refresh()
+
+    def _on_git_update_clicked(self) -> None:
+        if self._git_busy or self.on_git_update is None:
+            return
+        self._set_git_busy(True, "Mengecek update dari GitHub...")
+
+        def _worker() -> None:
+            try:
+                assert self.on_git_update is not None
+                res = self.on_git_update()
+            except Exception as exc:
+                res = GitSyncResult(ok=False, changed=False, message=f"Error update GitHub: {exc}")
+
+            def _finish() -> None:
+                self._set_git_busy(False)
+                if res.ok and res.changed:
+                    self._error_msg = f"Update selesai ({res.commit_line or 'baru'}). Restart untuk menerapkan."
+                    self._refresh_ui()
+                    ask = messagebox.askyesno(
+                        "Update Berhasil",
+                        f"{res.message}\nCommit: {res.commit_line}\n\nRestart aplikasi sekarang agar perubahan aktif?",
+                        parent=self.root,
+                    )
+                    if ask and self.on_restart_app is not None:
+                        self.on_restart_app()
+                elif res.ok:
+                    self._error_msg = ""
+                    self._refresh_ui()
+                    extra = f"\nCommit: {res.commit_line}" if res.commit_line else ""
+                    messagebox.showinfo("Info Update GitHub", f"{res.message}{extra}", parent=self.root)
+                else:
+                    self._error_msg = "Update GitHub gagal — lihat pesan detail."
+                    self._refresh_ui()
+                    messagebox.showerror("Update GitHub Gagal", res.message, parent=self.root)
+
+            try:
+                self.root.after(0, _finish)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="hud-git-update").start()
+
+    def _on_git_upload_clicked(self) -> None:
+        if self._git_busy or self.on_git_upload is None:
+            return
+        note = simpledialog.askstring(
+            "Upload Update ke GitHub",
+            "Catatan perubahan (Enter = default 'Update macro'):",
+            initialvalue="Update macro",
+            parent=self.root,
+        )
+        if note is None:
+            return
+        self._set_git_busy(True, "Mengupload perubahan ke GitHub...")
+
+        def _worker() -> None:
+            try:
+                assert self.on_git_upload is not None
+                res = self.on_git_upload(note)
+            except Exception as exc:
+                res = GitSyncResult(ok=False, changed=False, message=f"Error upload GitHub: {exc}")
+
+            def _finish() -> None:
+                self._set_git_busy(False)
+                if res.ok:
+                    self._error_msg = f"Upload GitHub sukses ({res.commit_line})." if res.changed else ""
+                    self._refresh_ui()
+                    extra = f"\nCommit: {res.commit_line}" if res.commit_line else ""
+                    messagebox.showinfo("Upload GitHub", f"{res.message}{extra}", parent=self.root)
+                else:
+                    self._error_msg = "Upload GitHub gagal — lihat pesan detail."
+                    self._refresh_ui()
+                    messagebox.showerror("Upload GitHub Gagal", res.message, parent=self.root)
+
+            try:
+                self.root.after(0, _finish)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="hud-git-upload").start()
 
     def update_progress(
         self,

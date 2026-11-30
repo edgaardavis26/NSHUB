@@ -2773,6 +2773,87 @@ class LongSessionAutomationTests(unittest.TestCase):
         self.assertTrue(example_cfg.manual_attack_override)
         self.assertEqual(example_cfg.recruit_mode, "smart")
 
+    def test_git_sync_first_push_pull_and_second_clone_update(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        import bot.git_sync as gs
+        from bot.git_sync import pull_latest_from_github, push_changes_to_github
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo_a = tmp_path / "repo_a"
+
+            subprocess.run(["git", "init", "-b", "main", str(repo_a)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_a), "config", "user.name", "Tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_a), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo_a), "remote", "add", "origin", "https://github.com/u/repo.git"], check=True)
+
+            (repo_a / ".gitignore").write_text("config.json\n", encoding="utf-8")
+            (repo_a / "config.example.json").write_text('{"login_username": ""}\n', encoding="utf-8")
+            (repo_a / "config.json").write_text('{"login_password": "my_secret_local_pw"}\n', encoding="utf-8")
+            (repo_a / "app.py").write_text("VERSION = 1\n", encoding="utf-8")
+
+            real_run_cmd = gs._run_cmd
+            recorded_cmds: list[list[str]] = []
+            remote_state = {"has_branch": False, "ahead": "1", "pull_updates_head": False}
+
+            def fake_run_cmd(args: list[str], cwd: Path, timeout: float = 60.0):
+                recorded_cmds.append(list(args))
+                if args[:3] == ["git", "ls-remote", "--heads"]:
+                    out = f"abc123\trefs/heads/{args[-1]}\n" if remote_state["has_branch"] else ""
+                    return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+                if args[:2] == ["git", "pull"]:
+                    if remote_state["pull_updates_head"]:
+                        # Simulate receiving teammate commit without touching local gitignored config.json
+                        (cwd / "app.py").write_text("VERSION = 2\n", encoding="utf-8")
+                        real_run_cmd(["git", "add", "app.py"], cwd)
+                        real_run_cmd(["git", "commit", "-m", "friend edit"], cwd)
+                        remote_state["pull_updates_head"] = False
+                    return subprocess.CompletedProcess(args, 0, stdout="Already up to date.\n", stderr="")
+                if args[:2] == ["git", "rev-list"]:
+                    return subprocess.CompletedProcess(args, 0, stdout=f"{remote_state['ahead']}\n", stderr="")
+                if args[:2] == ["git", "push"]:
+                    remote_state["has_branch"] = True
+                    return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+                if args[:2] == ["git", "branch"] and any(a.startswith("--set-upstream-to=") for a in args):
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                return real_run_cmd(args, cwd, timeout=timeout)
+
+            with patch.object(gs, "_run_cmd", side_effect=fake_run_cmd):
+                # 1. First push to empty remote succeeds without calling git pull, and commits code (not config.json)
+                r_first = push_changes_to_github(repo_a, "first push")
+                self.assertTrue(r_first.ok, r_first.message)
+                self.assertTrue(r_first.changed)
+                self.assertFalse(any(c[:2] == ["git", "pull"] for c in recorded_cmds))
+
+                tracked = real_run_cmd(["git", "ls-files"], repo_a).stdout.splitlines()
+                self.assertIn("app.py", tracked)
+                self.assertNotIn("config.json", tracked)
+
+                # 2. Push again when synced with remote (ahead == 0) reports up-to-date after pull sync
+                recorded_cmds.clear()
+                remote_state["ahead"] = "0"
+                r_noop = push_changes_to_github(repo_a, "noop")
+                self.assertTrue(r_noop.ok, r_noop.message)
+                self.assertFalse(r_noop.changed)
+                self.assertTrue(any(c[:2] == ["git", "pull"] for c in recorded_cmds))
+
+                # 3. Pull receives teammate edit while preserving local secret config.json
+                remote_state["pull_updates_head"] = True
+                r_pull = pull_latest_from_github(repo_a, install_requirements=False)
+                self.assertTrue(r_pull.ok, r_pull.message)
+                self.assertTrue(r_pull.changed)
+                self.assertEqual((repo_a / "app.py").read_text(encoding="utf-8"), "VERSION = 2\n")
+                self.assertIn("my_secret_local_pw", (repo_a / "config.json").read_text(encoding="utf-8"))
+
+                # 4. Pull also initializes config.json from config.example.json only if missing
+                (repo_a / "config.json").unlink()
+                r_pull2 = pull_latest_from_github(repo_a, install_requirements=False)
+                self.assertTrue(r_pull2.ok, r_pull2.message)
+                self.assertFalse(r_pull2.changed)
+                self.assertTrue((repo_a / "config.json").exists())
+                self.assertIn("login_username", (repo_a / "config.json").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
