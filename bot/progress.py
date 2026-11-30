@@ -40,6 +40,7 @@ DEFAULT_MISSION_XP: dict[str, int] = {
     "assassins_plot": 17329,
     "blacksmith_trouble": 11630,
     "rock_village": 6880,
+    "fierce_cats": 18950,
     "turkey_pumpkin": 15000,
     "eudemon_garden": 0,
 }
@@ -48,6 +49,7 @@ DEFAULT_MISSION_GOLD: dict[str, int] = {
     "assassins_plot": 2400,
     "blacksmith_trouble": 2200,
     "rock_village": 1400,
+    "fierce_cats": 3000,
     "turkey_pumpkin": 0,
     "eudemon_garden": 0,
 }

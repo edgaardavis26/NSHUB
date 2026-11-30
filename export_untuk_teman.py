@@ -33,7 +33,7 @@ ROOT_EXPORT_FILES: tuple[str, ...] = (
     "requirements.txt",
     "README.md",
     "Install.bat",
-    "NinjaSagaMacro.bat",
+    "NSHUB.bat",
     "config.example.json",
     "tools/1_setup_dan_rekam.bat",
     "tools/2_test_dry_run.bat",
@@ -44,7 +44,8 @@ ROOT_EXPORT_FILES: tuple[str, ...] = (
 )
 
 CARA_PAKAI_TEMAN_TEXT = """============================================================
-  Ninja Saga Smart Macro - Panduan Cepat (Plug & Play)
+  NSHUB - Panduan Cepat (Plug & Play)
+  Credits: edgaar, emdiphi & Wyz23
 ============================================================
 
 1. PERSYARATAN (Cukup Sekali)
@@ -57,11 +58,11 @@ CARA_PAKAI_TEMAN_TEXT = """=====================================================
    - Tunggu sampai muncul tulisan "SELESAI! Macro siap digunakan."
 
 3. CARA MENJALANKAN (Tanpa Mengganggu Kursor)
-   - Klik 2x file: NinjaSagaMacro.bat
-     (Browser game + jendela kontrol HUD Macro akan terbuka otomatis,
+   - Klik 2x file: NSHUB.bat
+     (Browser game + jendela kontrol NSHUB akan terbuka otomatis,
       otomatis menyesuaikan skala 960px / 1.0x di laptop maupun PC!).
    - Login ke akun Ninja Saga kamu di browser, ATAU isi User & Pass
-     di tab "Akun & Otomasi" pada HUD Macro lalu klik "Simpan".
+     di tab "Akun & Otomasi" pada HUD NSHUB lalu klik "Simpan".
    - Pilih Misi, Slot Karakter, dan atur Combat Script / Universal Skill
      atau Attack Manual (Slot 1-8) sesuai selera, lalu klik tombol "ON".
 
@@ -188,11 +189,11 @@ def build_sanitized_friend_config_dict() -> dict[str, object]:
 
 
 def build_friend_zip(base_dir: Path, output_zip: Path) -> tuple[Path, int]:
-    """Package a sanitized NinjaSagaMacro_UntukTeman.zip and return (path, file_count)."""
+    """Package a sanitized NSHUB_UntukTeman.zip and return (path, file_count)."""
     base_dir = Path(base_dir)
     output_zip = Path(output_zip)
     output_zip.parent.mkdir(parents=True, exist_ok=True)
-    prefix = "NinjaSagaMacro"
+    prefix = "NSHUB"
     count = 0
 
     with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -234,7 +235,7 @@ def build_friend_zip(base_dir: Path, output_zip: Path) -> tuple[Path, int]:
 
 def main() -> None:
     base_dir = Path(__file__).resolve().parent
-    out_zip, count = build_friend_zip(base_dir, base_dir / "NinjaSagaMacro_UntukTeman.zip")
+    out_zip, count = build_friend_zip(base_dir, base_dir / "NSHUB_UntukTeman.zip")
     size_kb = out_zip.stat().st_size / 1024.0
     print(f"Paket bersih berhasil dibuat: {out_zip} ({count} file, {size_kb:.1f} KB)")
 

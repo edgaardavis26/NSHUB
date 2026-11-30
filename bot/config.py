@@ -617,6 +617,34 @@ TEMPLATE_CATALOG: tuple[TemplateCatalogItem, ...] = (
         default_brightness_tolerance=0.40,
         default_check_color=True,
     ),
+    # --- Grade A Mission: Fierce Cats Gone Wild ---
+    TemplateCatalogItem(
+        name="mission_fierce_cats",
+        title="D1. Misi 'Fierce Cats Gone Wild' (Halaman 4)",
+        required=False,
+        instruction="Baris misi 'Fierce Cats Gone Wild' pada halaman 4/7 Grade A Mission.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.30,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
+        name="npc_cat_blue",
+        title="D2. Musuh Kucing Biru (Fierce Cats Gone Wild)",
+        required=False,
+        instruction="Musuh kucing biru di map hutan malam misi Fierce Cats Gone Wild.",
+        default_threshold=0.72,
+        default_brightness_tolerance=0.40,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="npc_cat_orange",
+        title="D3. Musuh Kucing Oranye (Fierce Cats Gone Wild)",
+        required=False,
+        instruction="Musuh kucing oranye di map hutan malam misi Fierce Cats Gone Wild.",
+        default_threshold=0.72,
+        default_brightness_tolerance=0.40,
+        default_check_color=True,
+    ),
     TemplateCatalogItem(
         name="enemy_turkey",
         title="4-alt1. Kartu Musuh Turkey (Event Thanksgiving)",
@@ -826,6 +854,7 @@ MISSION_MODES: tuple[str, ...] = (
     "assassins_plot",
     "blacksmith_trouble",
     "rock_village",
+    "fierce_cats",
 )
 
 MISSION_MODE_LABELS: dict[str, str] = {
@@ -834,6 +863,7 @@ MISSION_MODE_LABELS: dict[str, str] = {
     "assassins_plot": "Grade A (Lv 54) - The Assassins' Plot",
     "blacksmith_trouble": "Grade A (Lv 52) - Blacksmith's Trouble",
     "rock_village": "Grade A (Lv 44) - Request from the Rock Village",
+    "fierce_cats": "Grade A (Lv 60) - Fierce Cats Gone Wild",
 }
 
 THANKSGIVING_ENEMIES: tuple[tuple[str, str, str, int], ...] = (

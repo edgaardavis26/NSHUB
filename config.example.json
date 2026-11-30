@@ -13,10 +13,7 @@
   "max_token_refills": null,
   "auto_recruit_friends": true,
   "recruit_mode": "smart",
-  "recruit_friends": [
-    "Wyz",
-    "emdiphi"
-  ],
+  "recruit_friends": [],
   "low_cp_charge_ratio": 0.095,
   "combat_priority": [
     "jutsu_purple",
@@ -483,6 +480,24 @@
     },
     "npc_rock_brown": {
       "filename": "npc_rock_brown.png",
+      "threshold": 0.72,
+      "brightness_tolerance": 0.4,
+      "check_color": true
+    },
+    "mission_fierce_cats": {
+      "filename": "mission_fierce_cats.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.3,
+      "check_color": false
+    },
+    "npc_cat_blue": {
+      "filename": "npc_cat_blue.png",
+      "threshold": 0.72,
+      "brightness_tolerance": 0.4,
+      "check_color": true
+    },
+    "npc_cat_orange": {
+      "filename": "npc_cat_orange.png",
       "threshold": 0.72,
       "brightness_tolerance": 0.4,
       "check_color": true

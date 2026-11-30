@@ -36,7 +36,7 @@ from bot.config import (
     normalize_priority_skill,
     normalize_thanksgiving_enemy,
 )
-from bot.git_sync import GitSyncResult
+from bot.git_sync import GitSyncResult, UpdateCheckResult
 from bot.progress import (
     FriendCard,
     ProgressSnapshot,
@@ -139,6 +139,7 @@ class MacroToggleHUD:
         on_change_login: Callable[[bool, str, str], None] | None = None,
         on_git_update: Callable[[], GitSyncResult] | None = None,
         on_git_upload: Callable[[str], GitSyncResult] | None = None,
+        on_check_update: Callable[[], UpdateCheckResult] | None = None,
         on_restart_app: Callable[[], None] | None = None,
         require_friend_selection: bool = False,
         position: str = "+24+120",
@@ -239,13 +240,18 @@ class MacroToggleHUD:
         self.on_change_login = on_change_login
         self.on_git_update = on_git_update
         self.on_git_upload = on_git_upload
+        self.on_check_update = on_check_update
         self.on_restart_app = on_restart_app
         self._git_busy: bool = False
+        self._update_available: bool = False
+        self._update_behind_count: int = 0
+        self._update_latest_commit: str = ""
+        self._update_check_running: bool = False
         self._password_visible: bool = False
         self.require_friend_selection = require_friend_selection
 
         self.root = tk.Tk()
-        self.root.title("NSHUB · Ninja Saga Unified Smart Macro")
+        self.root.title("NSHUB")
         self.root.attributes("-topmost", True)
         self.root.resizable(False, True)
         self.root.geometry(position)
@@ -270,7 +276,7 @@ class MacroToggleHUD:
         header_row.pack(fill=tk.X, padx=10, pady=(6, 2))
         tk.Label(
             header_row,
-            text="NSHUB · SMART MACRO",
+            text="NSHUB  ·  by edgaar, emdiphi & Wyz23",
             bg=_BG_ROOT,
             fg=_FG_GOLD,
             font=("Segoe UI", 8, "bold"),
@@ -297,6 +303,21 @@ class MacroToggleHUD:
             anchor=tk.W,
         )
         self.header_lbl.pack(fill=tk.X)
+
+        self.update_banner_btn = tk.Button(
+            self.root,
+            text="",
+            command=self._on_git_update_clicked,
+            bg="#78350f",
+            activebackground="#92400e",
+            fg="#fde68a",
+            activeforeground="#fef3c7",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=8,
+            pady=3,
+        )
 
         self.toggle_btn = tk.Button(
             self.root,
@@ -1753,6 +1774,7 @@ class MacroToggleHUD:
             def _finish() -> None:
                 self._set_git_busy(False)
                 if res.ok and res.changed:
+                    self._apply_update_status(UpdateCheckResult(available=False))
                     self._error_msg = f"Update selesai ({res.commit_line or 'baru'}). Restart untuk menerapkan."
                     self._refresh_ui()
                     ask = messagebox.askyesno(
@@ -1763,6 +1785,7 @@ class MacroToggleHUD:
                     if ask and self.on_restart_app is not None:
                         self.on_restart_app()
                 elif res.ok:
+                    self._apply_update_status(UpdateCheckResult(available=False))
                     self._error_msg = ""
                     self._refresh_ui()
                     extra = f"\nCommit: {res.commit_line}" if res.commit_line else ""
@@ -1817,6 +1840,71 @@ class MacroToggleHUD:
                 pass
 
         threading.Thread(target=_worker, daemon=True, name="hud-git-upload").start()
+
+    def _apply_update_status(self, res: UpdateCheckResult) -> None:
+        self._update_available = bool(res.available)
+        self._update_behind_count = max(0, int(res.behind_count))
+        self._update_latest_commit = res.latest_commit or ""
+        try:
+            if self._update_available:
+                cnt = max(1, self._update_behind_count)
+                commit_hint = ""
+                if self._update_latest_commit:
+                    short_msg = self._update_latest_commit[:34]
+                    commit_hint = f" ({short_msg})"
+                self.update_banner_btn.configure(
+                    text=f"🔔 Update Available (+{cnt}){commit_hint} — Klik untuk Update"
+                )
+                if not self.update_banner_btn.winfo_ismapped():
+                    self.update_banner_btn.pack(before=self.toggle_btn, fill=tk.X, padx=10, pady=(2, 2))
+                self.git_update_btn.configure(
+                    text=f"● Update (+{cnt})",
+                    bg="#d97706",
+                    activebackground="#b45309",
+                )
+            else:
+                if self.update_banner_btn.winfo_ismapped():
+                    self.update_banner_btn.pack_forget()
+                self.git_update_btn.configure(
+                    text="⬇ Update",
+                    bg="#0284c7",
+                    activebackground="#0369a1",
+                )
+        except tk.TclError:
+            pass
+
+    def _trigger_update_check_async(self) -> None:
+        if self.on_check_update is None or self._update_check_running or self._git_busy:
+            return
+        self._update_check_running = True
+
+        def _worker() -> None:
+            try:
+                assert self.on_check_update is not None
+                res = self.on_check_update()
+            except Exception as exc:
+                res = UpdateCheckResult(available=False, error=str(exc))
+
+            def _done() -> None:
+                self._update_check_running = False
+                if not res.error:
+                    self._apply_update_status(res)
+
+            try:
+                self.root.after(0, _done)
+            except tk.TclError:
+                self._update_check_running = False
+
+        threading.Thread(target=_worker, daemon=True, name="hud-git-check-update").start()
+
+    def _schedule_periodic_update_check(self) -> None:
+        if self.controller.stop_requested:
+            return
+        self._trigger_update_check_async()
+        try:
+            self.root.after(600_000, self._schedule_periodic_update_check)
+        except tk.TclError:
+            pass
 
     def update_progress(
         self,
@@ -2084,6 +2172,8 @@ class MacroToggleHUD:
 
     def run(self) -> None:
         self.root.after(200, self._poll_loop)
+        if self.on_check_update is not None:
+            self.root.after(2000, self._schedule_periodic_update_check)
         self.root.mainloop()
 
     def close(self) -> None:

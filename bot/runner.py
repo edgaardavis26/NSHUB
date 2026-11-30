@@ -82,7 +82,7 @@ ACTION_DEFINITIONS: dict[str, tuple[str, str, str]] = {
 SLOT_DX_FROM_ATTACK: tuple[int, ...] = (-217, -164, -111, -58, 114, 167, 221, 274)
 SLOT_DY_FROM_ATTACK: int = 35
 SLOT_DY_FROM_CHARGE: int = -21
-GRADE_A_MISSION_MODES: tuple[str, ...] = ("assassins_plot", "blacksmith_trouble", "rock_village")
+GRADE_A_MISSION_MODES: tuple[str, ...] = ("assassins_plot", "blacksmith_trouble", "rock_village", "fierce_cats")
 
 
 class StopReason(str, Enum):
@@ -1654,7 +1654,7 @@ class BossMissionRunner:
         if not (cont and cont.matched):
             return None
         self.unknown_since = None
-        fast_story = self.config.mission_mode in ("blacksmith_trouble", "rock_village")
+        fast_story = self.config.mission_mode in ("blacksmith_trouble", "rock_village", "fierce_cats")
         cont_debounce = 0.02 if fast_story else 0.04
         if self.last_nav_click_name == "banner_click_continue" and (now - self.last_nav_click_at) < cont_debounce:
             self.inputs.sleep(self.config.poll_interval_seconds)
@@ -2134,6 +2134,7 @@ class BossMissionRunner:
         if self.config.mission_mode in GRADE_A_MISSION_MODES:
             is_blacksmith = self.config.mission_mode == "blacksmith_trouble"
             is_rock_village = self.config.mission_mode == "rock_village"
+            is_fierce_cats = self.config.mission_mode == "fierce_cats"
 
             # 4a. Story cutscene ('click anywhere to continue') — fallback when in_battle was True
             if not checked_story_early:
@@ -2164,6 +2165,16 @@ class BossMissionRunner:
                     )
                     if rock_outcome is not None:
                         return rock_outcome
+            elif is_fierce_cats:
+                for cat_tmpl, cat_desc, cat_act in (
+                    ("npc_cat_blue", "jalan mendekati kucing biru (Fierce Cats Gone Wild)", "click_npc_cat_blue"),
+                    ("npc_cat_orange", "jalan mendekati kucing oranye (Fierce Cats Gone Wild)", "click_npc_cat_orange"),
+                ):
+                    cat_outcome = self._handle_forest_walk_right(
+                        now, frame, ox, oy, cat_tmpl, cat_desc, cat_act
+                    )
+                    if cat_outcome is not None:
+                        return cat_outcome
             else:
                 npc_outcome = self._handle_forest_walk_right(
                     now,
@@ -2180,8 +2191,13 @@ class BossMissionRunner:
 
             # 4c. Mission Detail confirmation popup -> click green checkmark OK
             confirm_ready = False
-            target_row_tmpl = "mission_rock_village" if is_rock_village else "mission_blacksmith_trouble"
-            if not is_blacksmith and not is_rock_village:
+            row_tmpl_map = {
+                "rock_village": "mission_rock_village",
+                "fierce_cats": "mission_fierce_cats",
+                "blacksmith_trouble": "mission_blacksmith_trouble",
+            }
+            target_row_tmpl = row_tmpl_map.get(self.config.mission_mode, "mission_assassins_plot")
+            if self.config.mission_mode == "assassins_plot":
                 confirm_txt = self._inspect("mission_assassins_confirm", frame, ox, oy)
                 confirm_ready = bool(confirm_txt and confirm_txt.matched)
             elif not self.in_battle:
@@ -2204,6 +2220,7 @@ class BossMissionRunner:
                 confirm_meta = {
                     "blacksmith_trouble": ("mulai misi 'Blacksmith's Trouble' (centang hijau)", "confirm_blacksmith_trouble"),
                     "rock_village": ("mulai misi 'Request from the Rock Village' (centang hijau)", "confirm_rock_village"),
+                    "fierce_cats": ("mulai misi 'Fierce Cats Gone Wild' (centang hijau)", "confirm_fierce_cats"),
                     "assassins_plot": ("mulai misi 'The Assassins' Plot' (centang hijau)", "confirm_assassins_plot"),
                 }
                 confirm_desc, confirm_action = confirm_meta[self.config.mission_mode]
@@ -2228,6 +2245,7 @@ class BossMissionRunner:
             target_mission_map = {
                 "blacksmith_trouble": ("mission_blacksmith_trouble", "pilih misi 'Blacksmith's Trouble'", "select_blacksmith_trouble"),
                 "rock_village": ("mission_rock_village", "pilih misi 'Request from the Rock Village'", "select_rock_village"),
+                "fierce_cats": ("mission_fierce_cats", "pilih misi 'Fierce Cats Gone Wild'", "select_fierce_cats"),
                 "assassins_plot": ("mission_assassins_plot", "pilih misi 'The Assassins' Plot'", "select_assassins_plot"),
             }
             nav_entries: list[tuple[str, str, str]] = [target_mission_map[self.config.mission_mode]]
@@ -2284,7 +2302,13 @@ class BossMissionRunner:
                     self.run_counted_this_cycle = False
                     if self.current_run_started_at is None:
                         self.current_run_started_at = now
-                if nav_name in ("btn_grade_a_mission", "mission_assassins_plot", "mission_blacksmith_trouble", "mission_rock_village"):
+                if nav_name in (
+                    "btn_grade_a_mission",
+                    "mission_assassins_plot",
+                    "mission_blacksmith_trouble",
+                    "mission_rock_village",
+                    "mission_fierce_cats",
+                ):
                     self.recruit_done_this_round = True
                     self.left_main_menu = True
                 if nav_name == "btn_char_play":

@@ -1,7 +1,8 @@
 @echo off
 cd /d "%~dp0"
 echo ============================================================
-echo   Ninja Saga Smart Macro - Installer Otomatis (Sekali Pakai)
+echo   NSHUB - Installer Otomatis (Sekali Pakai)
+echo   Credits: edgaar, emdiphi ^& Wyz23
 echo ============================================================
 echo.
 
@@ -62,7 +63,7 @@ echo   SELESAI! Macro siap digunakan.
 echo ============================================================
 echo   Langkah berikutnya:
 echo     1. Pastikan Google Chrome / Edge sudah terinstall.
-echo     2. Jalankan: NinjaSagaMacro.bat
+echo     2. Jalankan: NSHUB.bat
 echo     3. Atur Misi, Attack/Combat Script ^& Login di HUD lalu klik ON.
 echo ============================================================
 echo.

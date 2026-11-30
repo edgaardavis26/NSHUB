@@ -216,6 +216,11 @@ _MISSION_ALIASES: dict[str, str] = {
     "rock_village": "rock_village",
     "rockvillage": "rock_village",
     "rv": "rock_village",
+    "cats": "fierce_cats",
+    "cat": "fierce_cats",
+    "fierce": "fierce_cats",
+    "fierce_cats": "fierce_cats",
+    "fc": "fierce_cats",
     "turkey": "turkey_pumpkin",
     "turkey_pumpkin": "turkey_pumpkin",
     "pumpkin": "turkey_pumpkin",
@@ -712,21 +717,22 @@ class DiscordRemoteBot:
 
         if cmd in ("!help", "!menu", "!commands"):
             return RemoteCommandResult(
-                title="🤖 Perintah Remote Discord — Ninja Saga Macro",
+                title="🤖 Perintah Remote Discord — NSHUB",
                 description=(
                     "`!panel` / `!hud` — **Buka tampilan interaktif NSHUB di Discord**\n"
                     "`!ss` / `!screenshot` — Ambil screenshot layar game live\n"
                     "`!status` — Lihat Level, XP, XP/jam, Gold/jam, ETA & setting\n"
                     "`!on` / `!off` — Nyalakan atau jeda macro\n"
                     "`!refresh` — Refresh tab browser game via CDP\n"
-                    "`!mission <blacksmith|assassins|rock|turkey|eudemon>` — Ganti misi\n"
+                    "`!mission <blacksmith|assassins|rock|cats|turkey|eudemon>` — Ganti misi\n"
                     "`!recruit <on|off|smart|manual>` — Atur Auto-Recruit\n"
                     "`!attack <script|universal|manual|8 4 attack>` — Atur Attack\n"
                     "`!target <level|off>` — Set Target Level auto-stop\n"
                     "`!shutdown <on|off|batal|now>` — Atur/batalkan Shutdown PC\n"
                     "`!login [user pass]` — Login otomatis / simpan akun baru\n"
                     "`!akun [user]` — Lihat riwayat akun atau ganti akun tersimpan\n"
-                    "`!stop` — Hentikan program macro total"
+                    "`!stop` — Hentikan program macro total\n\n"
+                    "_Credits: edgaar, emdiphi & Wyz23_"
                 ),
                 color=0x38BDF8,
             )
@@ -790,14 +796,14 @@ class DiscordRemoteBot:
             if not args:
                 return RemoteCommandResult(
                     title="ℹ️ Pilih Misi",
-                    description="Contoh: `!mission blacksmith`, `!mission assassins`, `!mission rock`, `!mission turkey`, atau `!mission eudemon`.",
+                    description="Contoh: `!mission blacksmith`, `!mission assassins`, `!mission rock`, `!mission cats`, `!mission turkey`, atau `!mission eudemon`.",
                     color=0x38BDF8,
                 )
             key = _MISSION_ALIASES.get(args[0].lower())
             if not key:
                 return RemoteCommandResult(
                     title="❌ Nama Misi Tidak Dikenal",
-                    description="Pilihan valid: `blacksmith`, `assassins`, `rock`, `turkey`, `eudemon`.",
+                    description="Pilihan valid: `blacksmith`, `assassins`, `rock`, `cats`, `turkey`, `eudemon`.",
                     color=0xEF4444,
                 )
             self.config.mission_mode = key

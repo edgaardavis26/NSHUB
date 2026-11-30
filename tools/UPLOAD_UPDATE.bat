@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 cd /d "%~dp0.."
 echo ============================================================
-echo   Ninja Saga Macro - Upload Update ke GitHub ^(Git Push^)
+echo   NSHUB - Upload Update ke GitHub ^(Git Push^)
 echo ============================================================
 echo.
 

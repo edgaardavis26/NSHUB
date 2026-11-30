@@ -2753,20 +2753,20 @@ class LongSessionAutomationTests(unittest.TestCase):
         # 2. Verify build_friend_zip creates a sanitized, credential-free ZIP
         repo_root = Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as tmp:
-            out_zip = Path(tmp) / "NinjaSagaMacro_UntukTeman.zip"
+            out_zip = Path(tmp) / "NSHUB_UntukTeman.zip"
             built_path, count = build_friend_zip(repo_root, out_zip)
             self.assertTrue(built_path.exists())
             self.assertGreater(count, 20)
 
             with zipfile.ZipFile(built_path, "r") as zf:
                 names = set(zf.namelist())
-                self.assertIn("NinjaSagaMacro/config.json", names)
-                self.assertIn("NinjaSagaMacro/Install.bat", names)
-                self.assertIn("NinjaSagaMacro/NinjaSagaMacro.bat", names)
-                self.assertIn("NinjaSagaMacro/tools/UPDATE_TERBARU.bat", names)
-                self.assertIn("NinjaSagaMacro/CARA_PAKAI_TEMAN.txt", names)
-                self.assertIn("NinjaSagaMacro/templates/char_slot_level.png", names)
-                self.assertIn("NinjaSagaMacro/templates/mission_rock_village.png", names)
+                self.assertIn("NSHUB/config.json", names)
+                self.assertIn("NSHUB/Install.bat", names)
+                self.assertIn("NSHUB/NSHUB.bat", names)
+                self.assertIn("NSHUB/tools/UPDATE_TERBARU.bat", names)
+                self.assertIn("NSHUB/CARA_PAKAI_TEMAN.txt", names)
+                self.assertIn("NSHUB/templates/char_slot_level.png", names)
+                self.assertIn("NSHUB/templates/mission_rock_village.png", names)
 
                 for forbidden_part in (
                     "browser_profile",
@@ -2782,7 +2782,7 @@ class LongSessionAutomationTests(unittest.TestCase):
                         f"File sensitif/pribadi '{forbidden_part}' tidak boleh masuk ZIP!",
                     )
 
-                exported_cfg = json.loads(zf.read("NinjaSagaMacro/config.json").decode("utf-8"))
+                exported_cfg = json.loads(zf.read("NSHUB/config.json").decode("utf-8"))
                 self.assertEqual(exported_cfg["login_username"], "")
                 self.assertEqual(exported_cfg["login_password"], "")
                 self.assertEqual(exported_cfg["login_history"], [])
@@ -3671,6 +3671,204 @@ class CombatScriptEngineTests(unittest.TestCase):
         self.assertEqual(_normalize_ocr_fuzzy("Anqel1c War"), _normalize_ocr_fuzzy("Angelic War"))
         self.assertEqual(_pick_best_ocr_name("", "x", "hfsif"), "hfsif")
         self.assertEqual(_pick_best_ocr_name("opang67", "opang67", "siim"), "opang67")
+
+    def test_fierce_cats_mission_flow_page4_next_page_and_discord_alias(self) -> None:
+        from bot.config import MISSION_MODES, MISSION_MODE_LABELS, TEMPLATE_CATALOG
+        from bot.discord_remote import DiscordRemoteBot
+        from bot.progress import DEFAULT_MISSION_GOLD, DEFAULT_MISSION_XP
+
+        self.assertIn("fierce_cats", MISSION_MODES)
+        self.assertIn("fierce_cats", MISSION_MODE_LABELS)
+        self.assertIn("Lv 60", MISSION_MODE_LABELS["fierce_cats"])
+        self.assertEqual(DEFAULT_MISSION_XP["fierce_cats"], 18950)
+        self.assertEqual(DEFAULT_MISSION_GOLD["fierce_cats"], 3000)
+        cat_names = {item.name for item in TEMPLATE_CATALOG}
+        self.assertTrue({"mission_fierce_cats", "npc_cat_blue", "npc_cat_orange"}.issubset(cat_names))
+
+        patches = {
+            "btn_mission_room": make_distinct_patch(36, 72, (70, 120, 180), (240, 230, 120), "box"),
+            "btn_grade_a_mission": make_distinct_patch(36, 90, (30, 110, 200), (255, 255, 255), "circle"),
+            "btn_mission_next_page": make_distinct_patch(36, 42, (110, 110, 110), (235, 235, 235), "triangle"),
+            "mission_fierce_cats": make_distinct_patch(29, 140, (102, 117, 138), (255, 255, 255), "cross"),
+            "btn_mission_confirm_ok": make_distinct_patch(40, 40, (25, 165, 40), (255, 255, 255), "circle"),
+            "banner_click_continue": make_distinct_patch(28, 130, (20, 20, 20), (255, 220, 180), "cross"),
+            "npc_cat_blue": make_distinct_patch(64, 84, (195, 95, 50), (230, 230, 255), "box"),
+            "npc_cat_orange": make_distinct_patch(64, 84, (20, 90, 220), (255, 200, 120), "triangle"),
+            "btn_attack": make_distinct_patch(38, 38, (40, 80, 210), (255, 240, 100), "triangle"),
+            "btn_charge": make_distinct_patch(38, 38, (210, 120, 40), (140, 240, 255), "circle"),
+            "mission_victory_banner": make_distinct_patch(36, 120, (55, 40, 30), (255, 215, 70), "box"),
+            "btn_mission_victory_ok": make_distinct_patch(40, 40, (30, 180, 45), (255, 255, 255), "triangle"),
+            "mission_success_banner": make_distinct_patch(38, 140, (50, 50, 50), (255, 200, 60), "box"),
+            "btn_mission_success_ok": make_distinct_patch(42, 42, (20, 175, 35), (255, 255, 255), "cross"),
+        }
+        loaded = {
+            k: load_template_from_array(
+                TemplateSpec(name=k, filename=f"{k}.png", threshold=0.80, check_color=False),
+                v,
+            )
+            for k, v in patches.items()
+        }
+
+        def make_frame(*keys: str) -> np.ndarray:
+            canvas = np.full((520, 760, 3), 24, dtype=np.uint8)
+            slots = [
+                (40, 40),
+                (40, 220),
+                (40, 420),
+                (260, 40),
+                (260, 280),
+                (260, 480),
+                (410, 120),
+            ]
+            for idx, k in enumerate(keys):
+                patch = patches[k]
+                h, w = patch.shape[:2]
+                y, x = slots[idx % len(slots)]
+                canvas[y : y + h, x : x + w] = patch
+            return canvas
+
+        frames = [
+            make_frame("btn_mission_room"),
+            make_frame("btn_grade_a_mission"),
+            make_frame("btn_mission_next_page"),  # Page 1 -> Next
+            make_frame("btn_mission_next_page"),  # Page 2 -> Next
+            make_frame("btn_mission_next_page"),  # Page 3 -> Next
+            make_frame("mission_fierce_cats", "btn_mission_next_page"),  # Page 4
+            make_frame("btn_mission_confirm_ok"),
+            make_frame("banner_click_continue"),
+            make_frame("npc_cat_blue", "npc_cat_orange"),
+            make_frame("btn_attack", "btn_charge"),
+            make_frame("mission_victory_banner", "btn_mission_victory_ok"),
+            make_frame("npc_cat_orange"),
+            make_frame("banner_click_continue"),
+            make_frame("mission_success_banner", "btn_mission_success_ok"),
+        ]
+
+        cfg = BotConfig(
+            mission_mode="fierce_cats",
+            mission_name=MISSION_MODE_LABELS["fierce_cats"],
+            auto_recruit_friends=False,
+            manual_attack_override=False,
+            combat_skill_mode="classic",
+            combat_script_file="",
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+            auto_refresh_minutes=0.0,
+        )
+        clock = FakeClock()
+        scr = FakeScreenBackend(frames)
+        runner = BossMissionRunner(cfg, loaded, scr, FakeInputBackend(clock), clock=clock, rng=random.Random(0))
+
+        actions: list[str] = []
+        for _ in range(len(frames)):
+            actions.append(runner.step().action)
+            clock.advance(0.7)
+
+        self.assertEqual(
+            actions,
+            [
+                "click_mission_room",
+                "click_grade_a_mission",
+                "mission_next_page",
+                "mission_next_page",
+                "mission_next_page",
+                "select_fierce_cats",
+                "confirm_fierce_cats",
+                "click_story_continue",
+                "click_npc_cat_blue",
+                "basic_attack",
+                "click_mission_victory_ok",
+                "click_npc_cat_orange",
+                "click_story_continue",
+                "click_mission_success_ok",
+            ],
+        )
+        self.assertEqual(runner.runs_completed, 1)
+        self.assertEqual(runner.progress.total_xp_gained, 18950)
+        self.assertEqual(runner.progress.total_gold_gained, 3000)
+
+        ctrl = MacroController(start_active=False)
+        bot = DiscordRemoteBot(
+            cfg,
+            ctrl,
+            capture_frame_fn=lambda: frames[0],
+            get_status_fn=lambda: {"snap": None, "runs": 0, "refills": 0, "last_action": "-"},
+            reload_browser_fn=lambda: True,
+            on_config_changed=lambda: None,
+        )
+        cfg.mission_mode = "blacksmith_trouble"
+        res_cmd = bot.handle_command("!mission cats")
+        assert res_cmd is not None
+        self.assertEqual(cfg.mission_mode, "fierce_cats")
+        self.assertIn("Fierce Cats", res_cmd.description)
+
+    def test_check_update_available_and_hud_update_badge(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        import bot.git_sync as gs
+        from bot.git_sync import UpdateCheckResult, check_update_available
+        from bot.hotkeys import MacroController
+        from bot.overlay import MacroToggleHUD
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".git").mkdir()
+
+            def make_fake_cmd(behind_out: str, fetch_rc: int = 0):
+                def _runner(args, cwd, timeout=60.0):
+                    if args[:2] == ["git", "--version"]:
+                        return subprocess.CompletedProcess(args, 0, stdout="git version 2.50", stderr="")
+                    if args[:3] == ["git", "remote", "get-url"]:
+                        return subprocess.CompletedProcess(args, 0, stdout="https://github.com/u/r.git\n", stderr="")
+                    if args[:2] == ["git", "symbolic-ref"]:
+                        return subprocess.CompletedProcess(args, 0, stdout="main\n", stderr="")
+                    if args[:2] == ["git", "fetch"]:
+                        return subprocess.CompletedProcess(args, fetch_rc, stdout="", stderr="offline" if fetch_rc else "")
+                    if args[:2] == ["git", "rev-list"]:
+                        return subprocess.CompletedProcess(args, 0, stdout=behind_out, stderr="")
+                    if args[:2] == ["git", "log"]:
+                        return subprocess.CompletedProcess(args, 0, stdout="def456 tambah misi\n", stderr="")
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                return _runner
+
+            with patch.object(gs, "_run_cmd", side_effect=make_fake_cmd("2\n")):
+                res_avail = check_update_available(repo_dir)
+            self.assertTrue(res_avail.available)
+            self.assertEqual(res_avail.behind_count, 2)
+            self.assertEqual(res_avail.latest_commit, "def456 tambah misi")
+
+            with patch.object(gs, "_run_cmd", side_effect=make_fake_cmd("0\n")):
+                res_up = check_update_available(repo_dir)
+            self.assertFalse(res_up.available)
+            self.assertEqual(res_up.behind_count, 0)
+
+            with patch.object(gs, "_run_cmd", side_effect=make_fake_cmd("0\n", fetch_rc=1)):
+                res_err = check_update_available(repo_dir)
+            self.assertFalse(res_err.available)
+            self.assertTrue(bool(res_err.error))
+
+        ctrl = MacroController(start_active=False)
+        hud = MacroToggleHUD(ctrl, mission_name="NSHUB", max_runs=None, max_refills=None, allow_token_refill=True)
+        try:
+            hud.root.update_idletasks()
+            self.assertFalse(bool(hud.update_banner_btn.winfo_manager()))
+            self.assertEqual(hud.git_update_btn.cget("text"), "⬇ Update")
+
+            hud._apply_update_status(
+                UpdateCheckResult(available=True, behind_count=2, latest_commit="def456 tambah misi")
+            )
+            hud.root.update_idletasks()
+            self.assertEqual(hud.update_banner_btn.winfo_manager(), "pack")
+            self.assertIn("Update Available (+2)", hud.update_banner_btn.cget("text"))
+            self.assertEqual(hud.git_update_btn.cget("text"), "● Update (+2)")
+
+            hud._apply_update_status(UpdateCheckResult(available=False))
+            hud.root.update_idletasks()
+            self.assertFalse(bool(hud.update_banner_btn.winfo_manager()))
+            self.assertEqual(hud.git_update_btn.cget("text"), "⬇ Update")
+        finally:
+            hud.close()
 
 
 if __name__ == "__main__":

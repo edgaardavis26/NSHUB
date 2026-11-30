@@ -20,6 +20,16 @@ class GitSyncResult:
     commit_line: str = ""
 
 
+@dataclass(frozen=True)
+class UpdateCheckResult:
+    """Result of checking whether newer commits exist on the remote GitHub branch."""
+
+    available: bool
+    behind_count: int = 0
+    latest_commit: str = ""
+    error: str = ""
+
+
 def _resolve_git_binary() -> str:
     found = shutil.which("git")
     if found:
@@ -107,6 +117,36 @@ def _ensure_local_config(base_dir: Path) -> None:
     example = base_dir / "config.example.json"
     if not cfg.exists() and example.is_file():
         shutil.copy2(example, cfg)
+
+
+def check_update_available(base_dir: Path) -> UpdateCheckResult:
+    """Non-destructively fetch remote metadata and report if origin is ahead of HEAD."""
+    base_dir = Path(base_dir)
+    err = _ensure_git_ready(base_dir)
+    if err is not None:
+        return UpdateCheckResult(available=False, error=err)
+
+    branch = _current_branch(base_dir)
+    try:
+        fetch_res = _run_cmd(["git", "fetch", "origin", branch, "--quiet"], base_dir, timeout=15.0)
+    except Exception as exc:
+        return UpdateCheckResult(available=False, error=str(exc))
+    if fetch_res.returncode != 0:
+        detail = (fetch_res.stderr or fetch_res.stdout).strip()
+        return UpdateCheckResult(available=False, error=detail)
+
+    count_res = _run_cmd(["git", "rev-list", "--count", f"HEAD..origin/{branch}"], base_dir, timeout=10.0)
+    if count_res.returncode != 0:
+        return UpdateCheckResult(available=False, error=(count_res.stderr or "").strip())
+
+    raw_cnt = count_res.stdout.strip()
+    behind = int(raw_cnt) if raw_cnt.isdigit() else 0
+    if behind > 0:
+        log_res = _run_cmd(["git", "log", "-1", "--oneline", f"origin/{branch}"], base_dir, timeout=10.0)
+        latest = log_res.stdout.strip() if log_res.returncode == 0 else ""
+        return UpdateCheckResult(available=True, behind_count=behind, latest_commit=latest)
+
+    return UpdateCheckResult(available=False, behind_count=0, latest_commit=_latest_commit_line(base_dir))
 
 
 def pull_latest_from_github(base_dir: Path, *, install_requirements: bool = True) -> GitSyncResult:
