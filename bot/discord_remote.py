@@ -251,6 +251,7 @@ class DiscordRemoteBot:
         on_restart_app: Callable[[], None] | None = None,
         on_reset_runs: Callable[[], None] | None = None,
         get_recent_logs_fn: Callable[[], list[str]] | None = None,
+        get_brain_report_fn: Callable[[], str] | None = None,
         poll_interval_seconds: float = 2.2,
     ) -> None:
         self.config = config
@@ -265,6 +266,7 @@ class DiscordRemoteBot:
         self.on_restart_app = on_restart_app
         self.on_reset_runs = on_reset_runs
         self.get_recent_logs_fn = get_recent_logs_fn
+        self.get_brain_report_fn = get_brain_report_fn
         self.base_dir = Path(__file__).resolve().parent.parent
         self.poll_interval_seconds = max(1.2, float(poll_interval_seconds))
         self._panel_tab: str = "utama"
@@ -884,6 +886,7 @@ class DiscordRemoteBot:
                     "`!ss` / `!screenshot` — Ambil screenshot layar game live\n"
                     "`!status` — Lihat Level, XP, XP/jam, Gold/jam, ETA & setting\n"
                     "`!roi` — Bandingkan ROI XP/jam & Gold/jam per misi/script\n"
+                    "`!brain` — Lihat hasil Self-Learning (Skill, Duet Teman, Latency, Offset)\n"
                     "`!on` / `!off` — Nyalakan atau jeda macro\n"
                     "`!refresh` — Refresh tab browser game via CDP\n"
                     "`!mission <blacksmith|assassins|rock|cats|turkey|eudemon>` — Ganti misi\n"
@@ -928,7 +931,7 @@ class DiscordRemoteBot:
 
         if cmd in ("!roi", "!benchmark", "!bench"):
             st = self.get_status_fn()
-            rows = st.get("roi_summary") or []
+            rows = st.get("roi_summary") or st.get("all_time_roi_summary") or []
             if not rows:
                 return RemoteCommandResult(
                     title="📈 Benchmark ROI (XP/jam & Gold/jam)",
@@ -947,6 +950,20 @@ class DiscordRemoteBot:
                 title="📈 Perbandingan ROI Per Misi / Script",
                 description="\n".join(lines),
                 color=0x22C55E,
+            )
+
+        if cmd in ("!brain", "!learn", "!ai"):
+            report = ""
+            if callable(self.get_brain_report_fn):
+                report = str(self.get_brain_report_fn() or "").strip()
+            if not report:
+                from bot.self_learning import SelfLearningBrain
+
+                report = SelfLearningBrain(self.base_dir, persist=False).format_brain_report()
+            return RemoteCommandResult(
+                title="🧠 NSHUB Self-Learning Brain",
+                description=report or "Belum ada data pembelajaran.",
+                color=0xA855F7,
             )
 
         if cmd in ("!on", "!start", "!resume"):

@@ -23,6 +23,7 @@ class LoadedTemplate:
     mean_gray: float
     mean_sat: float
     channel_ratio: np.ndarray
+    full_gray: np.ndarray | None = None
     coarse_gray: np.ndarray | None = None
     coarse_pad_x: int = 0
     coarse_pad_y: int = 0
@@ -77,6 +78,7 @@ def load_template_from_array(spec: TemplateSpec, image: np.ndarray) -> LoadedTem
 
     height, width = bgr.shape[:2]
     mean_gray, mean_sat, channel_ratio = _compute_image_stats(bgr, mask_bool)
+    full_gray = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
 
     coarse_gray: np.ndarray | None = None
     coarse_pad_x = 0
@@ -84,14 +86,13 @@ def load_template_from_array(spec: TemplateSpec, image: np.ndarray) -> LoadedTem
     if min(width, height) >= 28:
         if mask is not None:
             coarse_pad_x, coarse_pad_y = 4, 4
-            src_bgr = bgr[coarse_pad_y:-coarse_pad_y, coarse_pad_x:-coarse_pad_x]
+            src_gray = full_gray[coarse_pad_y:-coarse_pad_y, coarse_pad_x:-coarse_pad_x]
         else:
-            src_bgr = bgr
-        tgray = cv2.cvtColor(src_bgr, cv2.COLOR_BGR2GRAY)
-        if float(tgray.std()) >= 14.0:
-            tw = max(10, tgray.shape[1] // 2)
-            th = max(10, tgray.shape[0] // 2)
-            coarse_gray = np.ascontiguousarray(cv2.resize(tgray, (tw, th), interpolation=cv2.INTER_AREA))
+            src_gray = full_gray
+        if float(src_gray.std()) >= 14.0:
+            tw = max(10, src_gray.shape[1] // 2)
+            th = max(10, src_gray.shape[0] // 2)
+            coarse_gray = np.ascontiguousarray(cv2.resize(src_gray, (tw, th), interpolation=cv2.INTER_AREA))
 
     return LoadedTemplate(
         spec=spec,
@@ -102,6 +103,7 @@ def load_template_from_array(spec: TemplateSpec, image: np.ndarray) -> LoadedTem
         mean_gray=mean_gray,
         mean_sat=mean_sat,
         channel_ratio=channel_ratio,
+        full_gray=full_gray,
         coarse_gray=coarse_gray,
         coarse_pad_x=coarse_pad_x,
         coarse_pad_y=coarse_pad_y,
@@ -109,11 +111,15 @@ def load_template_from_array(spec: TemplateSpec, image: np.ndarray) -> LoadedTem
 
 
 def load_templates(config: BotConfig, base_dir: Path) -> dict[str, LoadedTemplate]:
-    """Load all existing template files configured in BotConfig."""
+    """Load all existing template files configured in BotConfig (preferring templates_local/)."""
     templates_dir = config.resolve_templates_dir(base_dir)
+    local_dir = Path(base_dir) / "templates_local"
     loaded: dict[str, LoadedTemplate] = {}
     for name, spec in config.templates.items():
-        path = templates_dir / spec.filename
+        local_path = local_dir / spec.filename
+        if not local_path.is_file():
+            local_path = local_dir / f"{name}.png"
+        path = local_path if local_path.is_file() else (templates_dir / spec.filename)
         if not path.exists():
             continue
         raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)

@@ -31,48 +31,44 @@ FRIEND_EXCLUDED_TEMPLATES: frozenset[str] = frozenset(
 
 ROOT_EXPORT_FILES: tuple[str, ...] = (
     "run_bot.py",
-    "setup_wizard.py",
     "requirements.txt",
     "README.md",
     "Install.bat",
     "NSHUB.bat",
     "config.example.json",
-    "tools/1_setup_dan_rekam.bat",
-    "tools/2_test_dry_run.bat",
-    "tools/3_run_smart_macro.bat",
-    "tools/4_rekam_gerakan.bat",
     "tools/UPDATE_TERBARU.bat",
     "tools/UPLOAD_UPDATE.bat",
 )
 
 CARA_PAKAI_TEMAN_TEXT = """============================================================
-  NSHUB - Panduan Cepat (Plug & Play)
+  NSHUB - Panduan Cepat (Ringan & Portable)
   Credits: edgaar, emdiphi & Wyz23
 ============================================================
 
-1. PERSYARATAN (Cukup Sekali)
+1. INSTALL OTOMATIS (Cukup Sekali)
    - Pastikan Google Chrome atau Microsoft Edge sudah terinstall.
-   - Install Python 3.10+ dari https://www.python.org/downloads/
-     (PENTING: centang "Add Python to PATH" saat menginstall!).
-
-2. INSTALL OTOMATIS (Cukup Sekali)
    - Klik 2x file: Install.bat
+     (Otomatis install Python via WinGet jika belum terpasang, lalu
+      menyiapkan library ringan di folder .venv lokal).
    - Tunggu sampai muncul tulisan "SELESAI! Macro siap digunakan."
 
-3. CARA MENJALANKAN (Tanpa Mengganggu Kursor)
+2. CARA MENJALANKAN (Tanpa Mengganggu Kursor)
    - Klik 2x file: NSHUB.bat
-     (Browser game + jendela kontrol NSHUB akan terbuka otomatis,
-      otomatis menyesuaikan skala 960px / 1.0x di laptop maupun PC!).
+     (Browser game + jendela kontrol NSHUB terbuka otomatis dengan mode
+      hemat RAM/CPU & skala otomatis 960px / 1.0x di semua layar).
    - Login ke akun Ninja Saga kamu di browser, ATAU isi User & Pass
      di tab "Akun & Otomasi" pada HUD NSHUB lalu klik "Simpan".
-   - Pilih Misi, Slot Karakter, dan atur Combat Script / Universal Skill
-     atau Attack Manual (Slot 1-8) sesuai selera, lalu klik tombol "ON".
+   - Pilih Misi, Slot Karakter, dan Combat Script / Mode Manual
+     lalu klik tombol "ON".
+   - Di Discord, ketik !panel untuk kontrol visual atau !brain untuk
+     melihat hasil belajar AI (Smart Self-Learning).
 
-4. KOLABORASI UPDATE GITHUB
-   - Di dalam HUD bagian bawah ada tombol "⬇ Update" & "⬆ Upload"
-     (atau lewat tools\\UPDATE_TERBARU.bat & tools\\UPLOAD_UPDATE.bat).
-   - File config.json dan login milikmu TIDAK akan pernah ikut ter-upload
-     atau tertimpa saat menarik update terbaru.
+3. UPDATE OTOMATIS TANPA INSTALL GIT
+   - Di HUD bagian bawah ada tombol "⬇ Update" (atau jalankan
+     tools\\UPDATE_TERBARU.bat).
+   - Update langsung diunduh dari GitHub publik tanpa perlu install Git!
+   - File config.json, nshub_brain.json, dan templates_local milikmu
+     TIDAK akan pernah tertimpa saat update.
 """
 
 
@@ -97,7 +93,7 @@ def build_sanitized_friend_config_dict() -> dict[str, object]:
         auto_refresh_minutes=120.0,
         auto_recover_stuck_seconds=150.0,
         auto_crop_game_area=False,
-        low_resource_browser_mode=False,
+        low_resource_browser_mode=True,
         auto_switch_mission_enabled=False,
         target_level=None,
         auto_shutdown_on_complete=False,

@@ -18,6 +18,27 @@ if %errorlevel%==0 (
 )
 
 if "%PY_CMD%"=="" (
+    winget --version >nul 2>&1
+    if %errorlevel%==0 (
+        echo [INFO] Python belum terpasang. Mencoba install otomatis Python 3.12 via WinGet...
+        winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements
+        py -3 --version >nul 2>&1
+        if %errorlevel%==0 (
+            set "PY_CMD=py -3"
+        ) else (
+            python --version >nul 2>&1
+            if %errorlevel%==0 (
+                set "PY_CMD=python"
+            ) else (
+                for /d %%D in ("%LocalAppData%\Programs\Python\Python3*") do (
+                    if exist "%%~fD\python.exe" set "PY_CMD=%%~fD\python.exe"
+                )
+            )
+        )
+    )
+)
+
+if "%PY_CMD%"=="" (
     echo [GAGAL] Python 3.10+ belum terinstall atau belum masuk PATH.
     echo.
     echo Langkah install Python:
@@ -39,7 +60,10 @@ if not exist "config.json" (
 
 echo [1/2] Menyiapkan environment Python (.venv) memakai %PY_CMD%...
 if not exist ".venv\Scripts\python.exe" (
-    %PY_CMD% -m venv .venv
+    "%PY_CMD%" -m venv .venv
+    if errorlevel 1 (
+        %PY_CMD% -m venv .venv
+    )
     if errorlevel 1 (
         echo [GAGAL] Tidak bisa membuat .venv.
         pause
@@ -48,8 +72,8 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo [2/2] Menginstall library yang dibutuhkan (requirements.txt)...
-".venv\Scripts\python.exe" -m pip install --upgrade pip
-".venv\Scripts\python.exe" -m pip install -r requirements.txt
+".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade pip
+".venv\Scripts\python.exe" -m pip install --no-cache-dir -r requirements.txt
 if errorlevel 1 (
     echo.
     echo [GAGAL] Install library gagal. Pastikan koneksi internet aktif.

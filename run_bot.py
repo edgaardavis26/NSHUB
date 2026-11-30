@@ -20,7 +20,6 @@ from bot.browser_cdp import (
     list_monitor_choices,
     pick_target_monitor,
 )
-from bot.cloud_web import CloudWebServer
 from bot.combat_script import ensure_default_combat_scripts
 from bot.config import (
     DEFAULT_COMBAT_PRIORITY,
@@ -48,7 +47,6 @@ from bot.progress import (
     read_hud_xp_and_level,
     scan_friendlist_cards,
 )
-from bot.recorder import MacroReplayer, MouseMacroRecorder, RecordedMacro
 from bot.runner import (
     BossMissionRunner,
     MssScreenBackend,
@@ -189,6 +187,8 @@ def _run_record(args: argparse.Namespace) -> int:
     print("=" * 64)
     _countdown(args.countdown, "arahkan ke jendela browser Ninja Saga")
 
+    from bot.recorder import MouseMacroRecorder
+
     screen = MssScreenBackend()
     recorder = MouseMacroRecorder(screen, rec_dir, game_region=config.game_region)
 
@@ -220,6 +220,8 @@ def _run_replay(args: argparse.Namespace) -> int:
         print(f"\n[!] File rekaman tidak ditemukan: {macro_path}")
         print("Rekam dulu dengan: .venv\\Scripts\\python.exe run_bot.py --mode record\n")
         return 1
+
+    from bot.recorder import MacroReplayer, RecordedMacro
 
     macro = RecordedMacro.load(macro_path)
     runs = args.runs or config.max_runs
@@ -943,12 +945,19 @@ def main(argv: list[str] | None = None) -> int:
         on_restart_app=_on_restart_app,
         on_reset_runs=_on_reset_runs,
         get_recent_logs_fn=lambda: list(recent_logs),
+        get_brain_report_fn=(
+            lambda: active_runner_box["runner"].brain.format_brain_report()
+            if active_runner_box.get("runner") is not None
+            else ""
+        ),
     )
     if config.discord_bot_token:
         remote_bot.start()
 
-    web_server: CloudWebServer | None = None
+    web_server = None
     if args.web_port is not None:
+        from bot.cloud_web import CloudWebServer
+
         web_server = CloudWebServer(controller, config, host="127.0.0.1", port=args.web_port)
         web_server.start()
         if use_cdp and cdp_session is not None:
@@ -971,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
             latest_progress_box["snap"] = progress
         if active_runner_box.get("runner") is not None:
             latest_progress_box["roi_summary"] = active_runner_box["runner"].progress.get_roi_summary()
+            latest_progress_box["all_time_roi_summary"] = active_runner_box["runner"].brain.get_all_time_roi_summary()
         if hud is not None:
             hud.update_progress(runs, refills, action_label, progress=progress)
         if web_server is not None:
@@ -1013,6 +1023,7 @@ def main(argv: list[str] | None = None) -> int:
             inputs,
             dry_run=args.dry_run,
             debug_dir=debug_dir,
+            base_dir=BASE_DIR,
             controller=controller,
             on_step=_on_step,
             on_mission_switched=(lambda mode, _name: hud.sync_mission_mode(mode) if hud is not None else None),

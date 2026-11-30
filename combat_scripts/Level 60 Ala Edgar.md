@@ -5,13 +5,10 @@
 - Jika kena restriction, attack biasa
 
 ## Lawan Fierce Evil Cat (Singa Biru)
-- Gunakan slot 4 (Hell Fire) dulu
-- Sisanya pakai slot 1-7 secara acak
-- Terakhir pakai slot 8
+- Gunakan slot 6, lalu slot 1, lalu slot 2, lalu slot 3
 
 ## Lawan Fierce Cat (Singa Merah)
-- Gunakan slot 8 dulu, lalu slot 4
-- Sisanya pakai slot 1-7 secara acak
+- Gunakan slot 6, lalu slot 4, lalu slot 1, lalu slot 2, lalu slot 3
 
 ## Fallback
 - Kalau semua cooldown, attack biasa

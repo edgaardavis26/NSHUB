@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import random
 import time
@@ -57,6 +58,7 @@ from bot.progress import (
     read_hud_xp_and_level,
     scan_friendlist_cards,
 )
+from bot.self_learning import SelfLearningBrain, estimate_enemy_hp_ratio
 from bot.vision import LoadedTemplate, MatchResult, TemplateMatcher, save_debug_frame
 
 logger = logging.getLogger("ninjasaga_boss_macro")
@@ -230,6 +232,7 @@ class BossMissionRunner:
         on_step: Callable[[StepOutcome, int, int], None] | None = None,
         on_mission_switched: Callable[[str, str], None] | None = None,
         base_dir: Path | None = None,
+        brain: SelfLearningBrain | None = None,
     ) -> None:
         self.config = config
         self.base_dir = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parent.parent
@@ -245,6 +248,11 @@ class BossMissionRunner:
         self.on_step = on_step
         self.on_mission_switched = on_mission_switched
         self.matcher = TemplateMatcher()
+        self.brain = (
+            brain
+            if brain is not None
+            else SelfLearningBrain(self.base_dir, persist=(base_dir is not None and not dry_run))
+        )
 
         self.runs_completed: int = 0
         self.token_refills_used: int = 0
@@ -324,6 +332,12 @@ class BossMissionRunner:
         self._cached_combat_script: tuple[str, float, ParsedCombatScript] | None = None
         self._last_page_flip_thumb: np.ndarray | None = None
         self._consecutive_idle_steps: int = 0
+        self._last_forest_npc_and_offset: tuple[str, int] | None = None
+        self._pending_latency_kind: str | None = None
+        self._pending_latency_at: float = 0.0
+        self._last_marginal_match: tuple[str, np.ndarray, float] | None = None
+        self._last_frame_ctx: tuple[np.ndarray, int, int] | None = None
+        self._last_battle_cp_ratio: float | None = None
 
         self.stop_reason: StopReason | None = None
 
@@ -376,6 +390,32 @@ class BossMissionRunner:
             self.inputs.move(px, park_y, duration=0.0)
         now_clicked = self.clock()
         self._consecutive_idle_steps = 0
+        if self._pending_latency_kind is not None and match.name != self.last_nav_click_name:
+            self.brain.record_transition_latency(self._pending_latency_kind, now_clicked - self._pending_latency_at)
+            self._pending_latency_kind = None
+        if self._last_marginal_match is not None and match.name != self._last_marginal_match[0]:
+            m_name, m_crop, m_score = self._last_marginal_match
+            m_tmpl = self.templates.get(m_name)
+            m_thr = m_tmpl.spec.threshold if m_tmpl is not None else 0.80
+            healed = self.brain.record_marginal_template_match(m_name, m_crop, m_score, threshold=m_thr)
+            if healed is not None:
+                logger.info("Self-Healing Template disimpan lokal untuk '%s': %s", m_name, healed.name)
+            self._last_marginal_match = None
+        tmpl = self.templates.get(match.name)
+        if (
+            tmpl is not None
+            and match.box is not None
+            and self._last_frame_ctx is not None
+            and tmpl.spec.threshold <= match.score < min(0.92, tmpl.spec.threshold + 0.08)
+        ):
+            ctx_frame, ctx_ox, ctx_oy = self._last_frame_ctx
+            bx, by, bw, bh = match.box
+            lx0 = max(0, bx - ctx_ox)
+            ly0 = max(0, by - ctx_oy)
+            lx1 = min(ctx_frame.shape[1], lx0 + bw)
+            ly1 = min(ctx_frame.shape[0], ly0 + bh)
+            if (lx1 - lx0) >= 8 and (ly1 - ly0) >= 8:
+                self._last_marginal_match = (match.name, ctx_frame[ly0:ly1, lx0:lx1].copy(), float(match.score))
         self.last_activity_at = now_clicked
         self.last_activity_desc = f"{match.name} ({description})"
         self.last_discord_alert_at = 0.0
@@ -395,6 +435,11 @@ class BossMissionRunner:
             self.left_main_menu = True
             self.run_counted_this_cycle = False
             self._consecutive_idle_steps = 0
+            self._pending_latency_kind = None
+            if self._last_forest_npc_and_offset is not None:
+                npc_nm, off_idx = self._last_forest_npc_and_offset
+                self.brain.record_forest_offset_success(npc_nm, off_idx)
+                self._last_forest_npc_and_offset = None
             self._forest_walk_attempts = 0
             self._repeat_click_name = None
             self._repeat_click_count = 0
@@ -432,6 +477,28 @@ class BossMissionRunner:
         else:
             atk = self.config.combat_script_file or "default.md"
         return f"{self.config.mission_name} | {atk}"
+
+    def _on_mission_cycle_completed(self, dur: float | None) -> None:
+        """Record completed mission progress, all-time ROI, friend combo speed & run GC."""
+        prof = self._active_roi_profile_label()
+        self.progress.record_mission_completed(
+            self.config.mission_mode,
+            dur,
+            profile_label=prof,
+        )
+        xp_gain = self.progress.xp_gains[-1] if self.progress.xp_gains else 0
+        from bot.progress import DEFAULT_MISSION_GOLD, DEFAULT_MISSION_XP
+
+        eff_xp = xp_gain if xp_gain > 0 else int(DEFAULT_MISSION_XP.get(self.config.mission_mode, 15000))
+        eff_gold = int(DEFAULT_MISSION_GOLD.get(self.config.mission_mode, 0))
+        self.brain.finalize_battle_outcome(enemy_defeated=True)
+        self.brain.record_roi_run(self.config.mission_mode, prof, dur, eff_xp, eff_gold)
+        friends_used = sorted(self.recruited_friends_this_round) or list(getattr(self, "_last_round_recruited_friends", ()))
+        if friends_used:
+            self.brain.record_friend_combo_run(friends_used, dur, eff_xp)
+        self._last_round_recruited_friends: list[str] = []
+        self._last_hud_scan_at = 0.0
+        gc.collect()
 
     def notify_external_reload(self) -> None:
         """Reset refresh/stuck state after an external reload (e.g. Discord !refresh)."""
@@ -482,6 +549,8 @@ class BossMissionRunner:
         self.run_counted_this_cycle = False
 
     def _reset_recruit_state(self) -> None:
+        if self.recruited_friends_this_round:
+            self._last_round_recruited_friends = sorted(self.recruited_friends_this_round)
         self.recruit_done_this_round = False
         self.recruited_friends_this_round.clear()
         self.recruit_attempts_this_round.clear()
@@ -835,6 +904,12 @@ class BossMissionRunner:
                     self.last_turn_action_kind,
                 )
                 self.blocked_actions_this_turn.add(self.last_turn_action_kind)
+                if (
+                    not self.restriction_seen_this_turn
+                    and self.last_turn_action_kind not in ("attack", "charge")
+                    and self._last_battle_cp_ratio is not None
+                ):
+                    self.brain.record_cp_skill_outcome(self._last_battle_cp_ratio, succeeded=False)
             self.action_taken_this_turn = False
 
         jutsu_menu = _get("btn_jutsu_menu")
@@ -868,6 +943,7 @@ class BossMissionRunner:
             )
 
         # Natural-Language Markdown Script Engine ('Attack: SESUAI SCRIPT' when .md preset exists)
+        enemy_hp_ratio = estimate_enemy_hp_ratio(frame)
         if (
             self.config.combat_skill_mode != "universal"
             and not self.config.manual_attack_override
@@ -877,6 +953,8 @@ class BossMissionRunner:
             if script is not None and script.rules:
                 hud = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
                 if hud is not None:
+                    self._last_battle_cp_ratio = hud.cp_ratio
+                    self.brain.observe_turn_hud(hud, max(1, self.battle_turn_count), enemy_hp_ratio=enemy_hp_ratio)
                     active_enemies = self._detect_battle_enemies(frame, ox, oy, script)
                     decision = evaluate_combat_script(
                         script,
@@ -888,6 +966,12 @@ class BossMissionRunner:
                         rng=self.rng,
                     )
                     if decision is not None:
+                        self.brain.record_skill_cast(
+                            decision.action_key,
+                            max(1, self.battle_turn_count),
+                            enemy_hp_ratio,
+                            hud.cp_ratio,
+                        )
                         return self._execute_hud_decision(
                             decision,
                             action_prefix="script",
@@ -902,6 +986,26 @@ class BossMissionRunner:
         ):
             hud = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
             if hud is not None:
+                self._last_battle_cp_ratio = hud.cp_ratio
+                self.brain.observe_turn_hud(hud, max(1, self.battle_turn_count), enemy_hp_ratio=enemy_hp_ratio)
+                if (
+                    self.brain.should_use_low_hp_finisher(enemy_hp_ratio)
+                    and hud.attack_slot.status == "ready"
+                    and "attack" not in self.blocked_actions_this_turn
+                ):
+                    fin_dec = CombatDecision(
+                        action_key="attack",
+                        slot=hud.attack_slot,
+                        reason=f"low_enemy_hp_finisher({enemy_hp_ratio:.0%})",
+                        skill_kind="attack",
+                    )
+                    self.brain.record_skill_cast("attack", max(1, self.battle_turn_count), enemy_hp_ratio, hud.cp_ratio)
+                    return self._execute_hud_decision(
+                        fin_dec,
+                        action_prefix="universal",
+                        log_label=f"Finisher attack (HP musuh {enemy_hp_ratio:.0%})",
+                    )
+                eff_low_cp = self.brain.get_effective_low_cp_threshold(self.config.low_cp_threshold)
                 decision = choose_combat_action(
                     hud,
                     priority_skills=self.config.priority_skills,
@@ -912,7 +1016,7 @@ class BossMissionRunner:
                     remaining_skills_random=self.config.remaining_skills_random,
                     interleave_talent_basic=self.config.interleave_talent_basic,
                     smart_hp_cp_awareness=self.config.smart_hp_cp_awareness,
-                    low_cp_threshold=self.config.low_cp_threshold,
+                    low_cp_threshold=eff_low_cp,
                     low_hp_threshold=self.config.low_hp_threshold,
                     restriction_active=self.restriction_seen_this_turn,
                     blocked_actions=self.blocked_actions_this_turn,
@@ -920,6 +1024,12 @@ class BossMissionRunner:
                     rng=self.rng,
                 )
                 if decision is not None:
+                    self.brain.record_skill_cast(
+                        decision.action_key,
+                        max(1, self.battle_turn_count),
+                        enemy_hp_ratio,
+                        hud.cp_ratio,
+                    )
                     return self._execute_hud_decision(
                         decision,
                         action_prefix="universal",
@@ -929,6 +1039,7 @@ class BossMissionRunner:
         # Auto-Charge when blue Mana/CP bar is nearly empty (< ~200 CP / low_cp_charge_ratio)
         if not early_attack_only and self.config.low_cp_charge_ratio > 0.0:
             cp_ratio = self._estimate_cp_fill_ratio(frame, ox, oy)
+            self._last_battle_cp_ratio = cp_ratio
             if cp_ratio is not None and cp_ratio < self.config.low_cp_charge_ratio:
                 logger.info(
                     "Mana/CP rendah (%.0f%% < %.0f%%) — pilih Charge dulu pada turn ini.",
@@ -936,6 +1047,14 @@ class BossMissionRunner:
                     self.config.low_cp_charge_ratio * 100.0,
                 )
                 effective_priority = ("charge", "attack")
+
+        if (
+            self.battle_turn_count >= 2
+            and not self.config.manual_attack_override
+            and self.brain.should_use_low_hp_finisher(enemy_hp_ratio)
+            and "attack" not in self.blocked_actions_this_turn
+        ):
+            effective_priority = ("attack", "charge")
 
         for action_kind in effective_priority:
             if action_kind in self.blocked_actions_this_turn:
@@ -972,6 +1091,12 @@ class BossMissionRunner:
                 self.last_turn_action_kind = action_kind
                 self.last_turn_action_at = self.clock()
                 self.last_battle_activity_at = self.last_turn_action_at
+                self.brain.record_skill_cast(
+                    action_kind,
+                    max(1, self.battle_turn_count),
+                    enemy_hp_ratio,
+                    self._last_battle_cp_ratio,
+                )
                 self.inputs.sleep(self.config.post_action_wait_seconds * 0.6)
                 return StepOutcome(
                     action=outcome_action,
@@ -1307,13 +1432,14 @@ class BossMissionRunner:
             )
             if (joined and joined.matched) or team_increased:
                 fname = self.pending_recruit_friend
+                self.brain.record_transition_latency("recruit", now - self.pending_recruit_at)
                 self.recruited_friends_this_round.add(fname)
                 self._mark_recruit_box_clicked(self._pending_recruit_box)
                 self.pending_recruit_friend = None
                 self._pending_recruit_box = None
                 self._team_count_before_recruit = None
                 logger.info("Teman '%s' berhasil di-recruit.", fname)
-            elif (now - self.pending_recruit_at) < 1.15:
+            elif (now - self.pending_recruit_at) < self.brain.get_tuned_debounce("recruit", 1.15, 0.70, 1.50):
                 self.unknown_since = None
                 self.inputs.sleep(self.config.poll_interval_seconds)
                 return StepOutcome(action="wait_recruit_confirm")
@@ -1347,7 +1473,10 @@ class BossMissionRunner:
                     my_level = hud_stats.level
 
             cards = scan_friendlist_cards(frame, ox, oy, btn_tmpl, self.templates, read_names=False)
-            eligible = pick_smart_recruit_cards(cards, my_level, limit=max(2, len(cards)))
+            eligible = self.brain.rank_friends_by_performance(
+                pick_smart_recruit_cards(cards, my_level, limit=max(2, len(cards))),
+                my_level,
+            )
             ordered_smart = sorted(
                 enumerate(eligible),
                 key=lambda item: (
@@ -1532,16 +1661,18 @@ class BossMissionRunner:
         cx, cy = npc.center
         attempt = self._forest_walk_attempts % 3
         self._forest_walk_attempts += 1
-        if attempt == 0:
+        offset_idx = self.brain.get_preferred_forest_offset_order(tmpl_name)[attempt]
+        if offset_idx == 0:
             # Click directly on the enemy/dog first (works even if character is to its right/bottom-right)
             walk_x = cx
             walk_y = cy + 4
-        elif attempt == 1:
+        elif offset_idx == 1:
             walk_x = min(ox + frame.shape[1] - 60, cx + 65)
             walk_y = cy + 4
         else:
             walk_x = max(ox + 60, cx - 65)
             walk_y = cy + 4
+        self._last_forest_npc_and_offset = (tmpl_name, offset_idx)
         walk_y = max(oy + 80, min(oy + frame.shape[0] - 90, walk_y))
         walk_target = MatchResult(
             name=npc.name,
@@ -1749,7 +1880,7 @@ class BossMissionRunner:
                         self.run_counted_this_cycle = True
                         dur = now - self.current_run_started_at
                         self.current_run_started_at = None
-                        self.progress.record_mission_completed(self.config.mission_mode, dur, profile_label=self._active_roi_profile_label())
+                        self._on_mission_cycle_completed(dur)
                         self._last_hud_scan_at = 0.0
                         logger.info("Misi #%d selesai (kembali ke desa).", self.runs_completed)
                 if (
@@ -1834,7 +1965,7 @@ class BossMissionRunner:
         return np.ascontiguousarray(cv2.resize(gray, (48, 36), interpolation=cv2.INTER_AREA))
 
     def _page_flip_debounce_seconds(self, frame: np.ndarray) -> float:
-        """Use ultra-short debounce when scroll content changed, else guard against Flash lag."""
+        """Use ultra-short debounce when scroll content changed, else self-tuned lag guard."""
         cur = self._capture_page_flip_thumb(frame)
         if (
             cur is not None
@@ -1843,8 +1974,10 @@ class BossMissionRunner:
         ):
             diff = float(np.mean(np.abs(cur.astype(np.int16) - self._last_page_flip_thumb.astype(np.int16))))
             if diff >= 3.5:
+                if self.last_nav_click_name == "btn_mission_next_page" and self.last_nav_click_at > 0.0:
+                    self.brain.record_transition_latency("page_flip", self.clock() - self.last_nav_click_at)
                 return 0.025
-        return 0.15
+        return self.brain.get_tuned_debounce("page_flip", 0.15, 0.08, 0.22)
 
     def _handle_grade_a_confirm(
         self,
@@ -2078,6 +2211,7 @@ class BossMissionRunner:
             return StepOutcome(action="stop", stop_reason=self.stop_reason)
 
         frame, ox, oy = self.screen.grab(self.config.game_region)
+        self._last_frame_ctx = (frame, ox, oy)
 
         # 0. Periodic HUD Level/XP scan + Auto-Switch Mission + Auto-Stop at Target Level
         self.progress.mission_mode = self.config.mission_mode
@@ -2361,7 +2495,7 @@ class BossMissionRunner:
                         self.run_counted_this_cycle = True
                         dur = (now - self.current_run_started_at) if self.current_run_started_at is not None else None
                         self.current_run_started_at = None
-                        self.progress.record_mission_completed(self.config.mission_mode, dur, profile_label=self._active_roi_profile_label())
+                        self._on_mission_cycle_completed(dur)
                         self._last_hud_scan_at = 0.0
                         logger.info(
                             "Misi #%d selesai (%s).",
@@ -2446,7 +2580,7 @@ class BossMissionRunner:
                     self.run_counted_this_cycle = True
                     dur = (now - self.current_run_started_at) if self.current_run_started_at is not None else None
                     self.current_run_started_at = None
-                    self.progress.record_mission_completed(self.config.mission_mode, dur, profile_label=self._active_roi_profile_label())
+                    self._on_mission_cycle_completed(dur)
                     self._last_hud_scan_at = 0.0
                     logger.info(
                         "Misi #%d selesai (%s).",
@@ -2576,7 +2710,7 @@ class BossMissionRunner:
                             self.run_counted_this_cycle = True
                             dur = now - self.current_run_started_at
                             self.current_run_started_at = None
-                            self.progress.record_mission_completed(self.config.mission_mode, dur, profile_label=self._active_roi_profile_label())
+                            self._on_mission_cycle_completed(dur)
                             self._last_hud_scan_at = 0.0
                             logger.info("Misi #%d selesai (kembali ke desa).", self.runs_completed)
                     if (
@@ -2661,7 +2795,7 @@ class BossMissionRunner:
                             self.run_counted_this_cycle = True
                             dur = (now - self.current_run_started_at) if self.current_run_started_at is not None else None
                             self.current_run_started_at = None
-                            self.progress.record_mission_completed(self.config.mission_mode, dur, profile_label=self._active_roi_profile_label())
+                            self._on_mission_cycle_completed(dur)
                             self._last_hud_scan_at = 0.0
                             logger.info(
                                 "Misi #%d selesai (%s).",
@@ -2775,7 +2909,7 @@ class BossMissionRunner:
                             self.run_counted_this_cycle = True
                             dur = now - self.current_run_started_at
                             self.current_run_started_at = None
-                            self.progress.record_mission_completed(self.config.mission_mode, dur, profile_label=self._active_roi_profile_label())
+                            self._on_mission_cycle_completed(dur)
                             self._last_hud_scan_at = 0.0
                             logger.info("Misi #%d selesai (kembali ke desa).", self.runs_completed)
                     if (

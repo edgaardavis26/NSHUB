@@ -4153,7 +4153,7 @@ class CombatScriptEngineTests(unittest.TestCase):
             self.assertEqual(runner._detect_battle_enemies(f_evil, 0, 0, parsed), {"fierce_evil_cat"})
             self.assertEqual(runner._detect_battle_enemies(f_cat, 0, 0, parsed), {"fierce_cat"})
 
-        # Fierce Evil Cat (blue lion): Slot 4 (Hell Fire) first -> random Slot 1-7 -> Slot 8 LAST -> attack fallback
+        # Fierce Evil Cat (blue lion): Slot 6 -> Slot 1 -> Slot 2 -> Slot 3 -> attack fallback
         d_e1 = evaluate_combat_script(
             parsed,
             self._make_sample_hud(cp_ratio=0.80),
@@ -4162,41 +4162,49 @@ class CombatScriptEngineTests(unittest.TestCase):
         )
         self.assertIsNotNone(d_e1)
         assert d_e1 is not None
-        self.assertEqual(d_e1.action_key, "B4")
+        self.assertEqual(d_e1.action_key, "B6")
 
-        for seed in range(10):
-            d_e2 = evaluate_combat_script(
-                parsed,
-                self._make_sample_hud(ready_basic=("B1", "B2", "B3", "B5", "B6", "B7", "B8"), cp_ratio=0.80),
-                active_enemies=("fierce_evil_cat",),
-                rng=random.Random(seed),
-            )
-            self.assertIsNotNone(d_e2)
-            assert d_e2 is not None
-            self.assertIn(d_e2.action_key, {"B1", "B2", "B3", "B5", "B6", "B7"})
-            self.assertNotEqual(d_e2.action_key, "B8")
+        d_e2 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=("B1", "B2", "B3", "B4", "B7", "B8"), cp_ratio=0.80),
+            active_enemies=("fierce_evil_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_e2)
+        assert d_e2 is not None
+        self.assertEqual(d_e2.action_key, "B1")
 
         d_e3 = evaluate_combat_script(
             parsed,
-            self._make_sample_hud(ready_basic=("B8",), cp_ratio=0.80),
+            self._make_sample_hud(ready_basic=("B2", "B3", "B4", "B7", "B8"), cp_ratio=0.80),
             active_enemies=("fierce_evil_cat",),
             rng=random.Random(1),
         )
         self.assertIsNotNone(d_e3)
         assert d_e3 is not None
-        self.assertEqual(d_e3.action_key, "B8")
+        self.assertEqual(d_e3.action_key, "B2")
 
         d_e4 = evaluate_combat_script(
             parsed,
-            self._make_sample_hud(ready_basic=(), cp_ratio=0.80),
+            self._make_sample_hud(ready_basic=("B3", "B4", "B7", "B8"), cp_ratio=0.80),
             active_enemies=("fierce_evil_cat",),
             rng=random.Random(1),
         )
         self.assertIsNotNone(d_e4)
         assert d_e4 is not None
-        self.assertEqual(d_e4.action_key, "attack")
+        self.assertEqual(d_e4.action_key, "B3")
 
-        # Fierce Cat (red lion): Slot 8 FIRST -> Slot 4 SECOND -> random Slot 1-7
+        d_e5 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=("B4", "B7", "B8"), cp_ratio=0.80),
+            active_enemies=("fierce_evil_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_e5)
+        assert d_e5 is not None
+        self.assertEqual(d_e5.action_key, "attack")
+
+        # Fierce Cat (red lion): Slot 6 -> Slot 4 -> Slot 1 -> Slot 2 -> Slot 3 -> attack fallback
         d_c1 = evaluate_combat_script(
             parsed,
             self._make_sample_hud(cp_ratio=0.80),
@@ -4205,11 +4213,11 @@ class CombatScriptEngineTests(unittest.TestCase):
         )
         self.assertIsNotNone(d_c1)
         assert d_c1 is not None
-        self.assertEqual(d_c1.action_key, "B8")
+        self.assertEqual(d_c1.action_key, "B6")
 
         d_c2 = evaluate_combat_script(
             parsed,
-            self._make_sample_hud(ready_basic=("B1", "B2", "B3", "B4", "B5", "B6", "B7"), cp_ratio=0.80),
+            self._make_sample_hud(ready_basic=("B1", "B2", "B3", "B4", "B7", "B8"), cp_ratio=0.80),
             active_enemies=("fierce_cat",),
             rng=random.Random(1),
         )
@@ -4219,13 +4227,43 @@ class CombatScriptEngineTests(unittest.TestCase):
 
         d_c3 = evaluate_combat_script(
             parsed,
-            self._make_sample_hud(ready_basic=("B1", "B2", "B3", "B5", "B6", "B7"), cp_ratio=0.80),
+            self._make_sample_hud(ready_basic=("B1", "B2", "B3", "B7", "B8"), cp_ratio=0.80),
             active_enemies=("fierce_cat",),
             rng=random.Random(1),
         )
         self.assertIsNotNone(d_c3)
         assert d_c3 is not None
-        self.assertIn(d_c3.action_key, {"B1", "B2", "B3", "B5", "B6", "B7"})
+        self.assertEqual(d_c3.action_key, "B1")
+
+        d_c4 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=("B2", "B3", "B7", "B8"), cp_ratio=0.80),
+            active_enemies=("fierce_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_c4)
+        assert d_c4 is not None
+        self.assertEqual(d_c4.action_key, "B2")
+
+        d_c5 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=("B3", "B7", "B8"), cp_ratio=0.80),
+            active_enemies=("fierce_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_c5)
+        assert d_c5 is not None
+        self.assertEqual(d_c5.action_key, "B3")
+
+        d_c6 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=("B7", "B8"), cp_ratio=0.80),
+            active_enemies=("fierce_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_c6)
+        assert d_c6 is not None
+        self.assertEqual(d_c6.action_key, "attack")
 
     def test_zero_git_http_updater_checks_and_extracts_safely_without_touching_config(self) -> None:
         import io
@@ -4392,6 +4430,186 @@ class CombatScriptEngineTests(unittest.TestCase):
         sleeps.clear()
         self.assertEqual(runner.step().action, "wait_animation_or_load")
         self.assertAlmostEqual(sleeps[0], 0.015, places=4)
+
+    def test_self_learning_brain_all_7_capabilities_and_persistence(self) -> None:
+        from bot.discord_remote import DiscordRemoteBot
+        from bot.hotkeys import MacroController
+        from bot.progress import FriendCard
+        from bot.self_learning import SelfLearningBrain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            brain = SelfLearningBrain(app_dir, persist=True, save_interval_seconds=0.0)
+
+            # 1. Skill impact & low-HP finisher
+            hud_t1 = self._make_sample_hud(ready_basic=("B1", "B2", "B4", "B8"), cp_ratio=0.75)
+            brain.observe_turn_hud(hud_t1, 1, enemy_hp_ratio=1.0)
+            brain.record_skill_cast("B4", 1, 1.0, 0.75)
+            brain.observe_turn_hud(hud_t1, 2, enemy_hp_ratio=0.60)
+            brain.record_skill_cast("attack", 2, 0.20, 0.75)
+            brain.observe_turn_hud(hud_t1, 3, enemy_hp_ratio=0.05)
+            brain.record_skill_cast("attack", 3, 0.05, 0.75)
+            brain.finalize_battle_outcome(enemy_defeated=True)
+            self.assertEqual(brain.rank_skills_by_impact(("B1", "B4", "B8"))[0], "B4")
+            self.assertTrue(brain.should_use_low_hp_finisher(0.10))
+
+            # 2. Smart friend combo ranker (same level -> prefers faster historical friend)
+            for _ in range(3):
+                brain.record_friend_combo_run(("FastAlly", "TankAlly"), 45.0, xp_gain=18000)
+                brain.record_friend_combo_run(("SlowAlly",), 110.0, xp_gain=18000)
+            cards = (
+                FriendCard(name="SlowAlly", level=60, recruit_box=(0, 0, 50, 20)),
+                FriendCard(name="FastAlly", level=60, recruit_box=(60, 0, 50, 20)),
+            )
+            ranked = brain.rank_friends_by_performance(cards, my_level=65)
+            self.assertEqual([c.name for c in ranked], ["FastAlly", "SlowAlly"])
+
+            # 3. Self-tuning latency EMA & debounce
+            for _ in range(4):
+                brain.record_transition_latency("page_flip", 0.09)
+            tuned = brain.get_tuned_debounce("page_flip", 0.16, 0.08, 0.30)
+            self.assertLess(tuned, 0.14)
+
+            # 4. Self-healing marginal template -> templates_local/ + load_templates override
+            tmpl_dir = app_dir / "templates"
+            tmpl_dir.mkdir(parents=True, exist_ok=True)
+            orig_patch = make_distinct_patch(20, 40, (60, 80, 100), (140, 140, 140), "grid")
+            healed_patch = make_distinct_patch(20, 40, (210, 190, 90), (20, 40, 60), "bars")
+            cv2.imwrite(str(tmpl_dir / "btn_mission_room.png"), orig_patch)
+            self.assertIsNone(
+                brain.record_marginal_template_match("btn_mission_room", healed_patch, 0.81, threshold=0.80)
+            )
+            saved_local = brain.record_marginal_template_match(
+                "btn_mission_room", healed_patch, 0.82, threshold=0.80
+            )
+            self.assertIsNotNone(saved_local)
+            assert saved_local is not None
+            self.assertTrue(saved_local.is_file())
+            cfg_load = BotConfig(templates_dir="templates", templates={"btn_mission_room": default_templates_dict()["btn_mission_room"]})
+            loaded_tmpls = load_templates(cfg_load, app_dir)
+            self.assertTrue(np.array_equal(loaded_tmpls["btn_mission_room"].bgr, healed_patch))
+
+            # 5. Auto-CP threshold adjustment upward after low-CP failure
+            brain.record_cp_skill_outcome(0.22, succeeded=False)
+            self.assertGreater(brain.get_effective_low_cp_threshold(0.18), 0.18)
+
+            # 6. Forest click-offset memory prefers historically successful offset
+            brain.record_forest_offset_success("npc_cat_orange", 2)
+            brain.record_forest_offset_success("npc_cat_orange", 2)
+            self.assertEqual(brain.get_preferred_forest_offset_order("npc_cat_orange")[0], 2)
+
+            # 7. Persistent ROI leaderboard + JSON reload + Discord !brain
+            brain.record_roi_run("fierce_cats", "Fierce Cats | Level 60 Ala Edgar.md", 60.0, 18950, 3000)
+            brain.save(force=True)
+
+            reloaded = SelfLearningBrain(app_dir, persist=True)
+            self.assertEqual(reloaded.get_best_profile_for_mission("fierce_cats"), "Fierce Cats | Level 60 Ala Edgar.md")
+            self.assertEqual(reloaded.get_preferred_forest_offset_order("npc_cat_orange")[0], 2)
+            report = reloaded.format_brain_report()
+            self.assertIn("Best ROI", report)
+            self.assertIn("fastally+tankally", report)
+
+            rbot = DiscordRemoteBot(
+                cfg_load,
+                MacroController(start_active=False),
+                capture_frame_fn=lambda: None,
+                get_status_fn=lambda: {"runs": 1, "refills": 0, "last_action": "idle", "snap": None},
+                reload_browser_fn=lambda: True,
+                on_config_changed=lambda: None,
+                get_brain_report_fn=reloaded.format_brain_report,
+            )
+            brain_res = rbot.handle_command("!brain")
+            self.assertIsNotNone(brain_res)
+            assert brain_res is not None
+            self.assertIn("Level 60 Ala Edgar.md", brain_res.description)
+
+    def test_runner_integrates_forest_offset_memory_and_self_learning_on_battle(self) -> None:
+        cfg = BotConfig(
+            mission_mode="fierce_cats",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        cat = make_distinct_patch(36, 40, (40, 130, 230), (20, 40, 80), "bars")
+        atk = make_distinct_patch(34, 34, (60, 60, 220), (240, 240, 240), "grid")
+        loaded = {
+            "npc_cat_orange": load_template_from_array(TemplateSpec(name="npc_cat_orange", filename="npc_cat_orange.png", threshold=0.80), cat),
+            "btn_attack": load_template_from_array(TemplateSpec(name="btn_attack", filename="btn_attack.png", threshold=0.80), atk),
+        }
+        walk_frame = np.full((360, 520, 3), 25, dtype=np.uint8)
+        walk_frame[150 : 150 + cat.shape[0], 240 : 240 + cat.shape[1]] = cat
+        battle_frame = np.full((360, 520, 3), 25, dtype=np.uint8)
+        battle_frame[250 : 250 + atk.shape[0], 240 : 240 + atk.shape[1]] = atk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            clk = FakeClock()
+            # Pre-seed offset #1 (to the right of NPC) as preferred in runner.brain, then also simulate entering battle
+            runner = BossMissionRunner(
+                cfg,
+                loaded,
+                FakeScreenBackend([walk_frame, battle_frame]),
+                FakeInputBackend(clk),
+                clock=clk,
+                base_dir=app_dir,
+            )
+            runner.brain.record_forest_offset_success("npc_cat_orange", 1)
+            runner.brain.record_forest_offset_success("npc_cat_orange", 1)
+
+            out_walk = runner.step()
+            self.assertEqual(out_walk.clicked_template, "npc_cat_orange")
+            assert out_walk.click_point is not None
+            cat_cx = 240 + cat.shape[1] // 2
+            self.assertGreater(out_walk.click_point[0], cat_cx)  # offset #1 adds +65px right!
+
+            # Next step detects btn_attack -> _mark_in_battle() reinforces offset #1 (+1 sample)
+            out_battle = runner.step()
+            self.assertTrue(runner.in_battle)
+            self.assertEqual(out_battle.clicked_template, "btn_attack")
+            self.assertEqual(runner.brain.forest_offsets["npc_cat_orange"]["1"], 3)
+
+    def test_zero_git_pull_succeeds_even_when_github_api_is_rate_limited(self) -> None:
+        import io
+        import urllib.error
+        import zipfile
+        from unittest.mock import patch
+        import bot.git_sync as gs
+        from bot.git_sync import pull_latest_from_github
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            personal_cfg = app_dir / "config.json"
+            personal_cfg.write_text('{"login_username": "teman1"}\n', encoding="utf-8")
+            brain_file = app_dir / "nshub_brain.json"
+            brain_file.write_text('{"forest_offsets": {"npc_cat_orange": {"1": 5}}}\n', encoding="utf-8")
+            (app_dir / "run_bot.py").write_text("# old v1\n", encoding="utf-8")
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("NSHUB-main/run_bot.py", "# new v2 from zip fallback\n")
+                zf.writestr("NSHUB-main/config.json", '{"login_username": "WIPED"}\n')
+                zf.writestr("NSHUB-main/nshub_brain.json", '{"forest_offsets": {}}\n')
+            zip_bytes = buf.getvalue()
+
+            err_403 = urllib.error.HTTPError(
+                url="https://api.github.com/repos/edgaardavis26/NSHUB/commits/main",
+                code=403,
+                msg="rate limit exceeded",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=None,
+            )
+            with patch.object(gs, "_ensure_git_ready", return_value="Folder ini belum terhubung ke repository GitHub (.git tidak ditemukan)."):
+                with patch.object(gs, "_fetch_remote_head_http", side_effect=err_403):
+                    with patch.object(gs, "_download_repo_zip_http", return_value=zip_bytes):
+                        res = pull_latest_from_github(app_dir, install_requirements=False)
+
+            self.assertTrue(res.ok)
+            self.assertTrue(res.changed)
+            self.assertEqual((app_dir / "run_bot.py").read_text(encoding="utf-8"), "# new v2 from zip fallback\n")
+            self.assertIn("teman1", personal_cfg.read_text(encoding="utf-8"))
+            self.assertIn('"1": 5', brain_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

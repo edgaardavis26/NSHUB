@@ -14,3 +14,6 @@ templates/friend_*.png
 templates/popup_wyz_joined.png
 templates/popup_emdiphi_joined.png
 templates/btn_recruit_candidate_*.png
+nshub_brain.json
+templates_local/
+.nshub_version.json

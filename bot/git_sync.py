@@ -20,6 +20,9 @@ DEFAULT_GITHUB_BRANCH = "main"
 VERSION_FILE_NAME = ".nshub_version.json"
 HTTP_PROTECTED_PREFIXES: tuple[str, ...] = (
     "config.json",
+    "nshub_brain.json",
+    "templates_local",
+    "debug",
     "browser_profile",
     ".venv",
     "logs",
@@ -260,17 +263,17 @@ def _pull_latest_http(
     branch: str = DEFAULT_GITHUB_BRANCH,
 ) -> GitSyncResult:
     base_dir = Path(base_dir)
+    sha = ""
+    commit_line = ""
     try:
         sha, commit_line = _fetch_remote_head_http(repo=repo, branch=branch)
-    except Exception as exc:
-        return GitSyncResult(
-            ok=False,
-            changed=False,
-            message=f"Gagal mengecek update langsung dari GitHub:\n{exc}",
-        )
+    except Exception:
+        # GitHub API (api.github.com) has a 60/hr unauthenticated rate limit per IP;
+        # fall through directly to codeload ZIP download (main.zip) which has no API quota!
+        sha, commit_line = "", ""
 
     local_sha = str(_read_local_version(base_dir).get("sha") or "").strip()
-    if local_sha == sha and (base_dir / "run_bot.py").is_file():
+    if sha and local_sha == sha and (base_dir / "run_bot.py").is_file():
         return GitSyncResult(
             ok=True,
             changed=False,
@@ -289,10 +292,15 @@ def _pull_latest_http(
         )
 
     _ensure_local_config(base_dir)
-    _write_local_version(base_dir, sha, commit_line)
+    if sha:
+        _write_local_version(base_dir, sha, commit_line)
 
     if install_requirements and req_changed and (base_dir / "requirements.txt").is_file():
-        _run_cmd([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"], base_dir, timeout=180.0)
+        _run_cmd(
+            [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "-r", "requirements.txt"],
+            base_dir,
+            timeout=180.0,
+        )
 
     return GitSyncResult(
         ok=True,

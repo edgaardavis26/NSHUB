@@ -60,7 +60,7 @@
   "auto_recover_stuck_seconds": 150.0,
   "max_session_minutes": null,
   "auto_crop_game_area": false,
-  "low_resource_browser_mode": false,
+  "low_resource_browser_mode": true,
   "auto_switch_mission_enabled": false,
   "auto_switch_at_level": 56,
   "auto_switch_to_mission": "assassins_plot",

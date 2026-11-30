@@ -253,8 +253,16 @@ def locate_battle_anchor_with_scale(
     y_off = fh // 3 if fh >= 440 else 0
     gray_frame = gray_full[y_off:]
     sub_h = gray_frame.shape[0]
-    gray_atk = cv2.cvtColor(t_atk.bgr, cv2.COLOR_BGR2GRAY) if (t_atk and t_atk.width >= 36) else None
-    gray_chg = cv2.cvtColor(t_chg.bgr, cv2.COLOR_BGR2GRAY) if (t_chg and t_chg.width >= 36) else None
+    gray_atk = (
+        (t_atk.full_gray if t_atk.full_gray is not None else cv2.cvtColor(t_atk.bgr, cv2.COLOR_BGR2GRAY))
+        if (t_atk and t_atk.width >= 36)
+        else None
+    )
+    gray_chg = (
+        (t_chg.full_gray if t_chg.full_gray is not None else cv2.cvtColor(t_chg.bgr, cv2.COLOR_BGR2GRAY))
+        if (t_chg and t_chg.width >= 36)
+        else None
+    )
 
     half_bot: np.ndarray | None = None
     hy_off = 0
@@ -1224,7 +1232,7 @@ def locate_team_badge(
     fh, fw = frame_bgr.shape[:2]
     if fw < t_badge.width or fh < t_badge.height:
         return None
-    g_tmpl = cv2.cvtColor(t_badge.bgr, cv2.COLOR_BGR2GRAY)
+    g_tmpl = t_badge.full_gray if t_badge.full_gray is not None else cv2.cvtColor(t_badge.bgr, cv2.COLOR_BGR2GRAY)
 
     # 1. Prioritized top-left HUD zone right next to HP/CP/EXP bar
     if fw >= 480 and fh >= 180:
@@ -1259,7 +1267,7 @@ def locate_team_badge(
         if res_cp.matched and res_cp.box is not None:
             cp_box = res_cp.box
         else:
-            g_cp_tmpl = cv2.cvtColor(t_cp.bgr, cv2.COLOR_BGR2GRAY)
+            g_cp_tmpl = t_cp.full_gray if t_cp.full_gray is not None else cv2.cvtColor(t_cp.bgr, cv2.COLOR_BGR2GRAY)
             _, cp_sc, _, cp_loc = cv2.minMaxLoc(cv2.matchTemplate(g_frame, g_cp_tmpl, cv2.TM_CCOEFF_NORMED))
             if cp_sc >= 0.72:
                 cp_box = (int(cp_loc[0]), int(cp_loc[1]), t_cp.width, t_cp.height)
@@ -1301,7 +1309,8 @@ def _classify_team_counter_by_templates(
     g_roi = cv2.cvtColor(frame_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
     scored: list[tuple[float, float, int]] = []
     for cnt, tname in keys:
-        g_ref = cv2.cvtColor(templates[tname].bgr, cv2.COLOR_BGR2GRAY)
+        t_cnt = templates[tname]
+        g_ref = t_cnt.full_gray if t_cnt.full_gray is not None else cv2.cvtColor(t_cnt.bgr, cv2.COLOR_BGR2GRAY)
         if abs(s - 1.0) > 0.04:
             nw = max(8, int(round(g_ref.shape[1] * s)))
             nh = max(6, int(round(g_ref.shape[0] * s)))
@@ -1712,7 +1721,7 @@ def is_eudemon_battle_disabled(
             return True
         if frame_bgr.shape[0] >= t_btn.height and frame_bgr.shape[1] >= t_btn.width:
             g_frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-            g_tmpl = cv2.cvtColor(t_btn.bgr, cv2.COLOR_BGR2GRAY)
+            g_tmpl = t_btn.full_gray if t_btn.full_gray is not None else cv2.cvtColor(t_btn.bgr, cv2.COLOR_BGR2GRAY)
             _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(g_frame, g_tmpl, cv2.TM_CCOEFF_NORMED))
             if score >= 0.78:
                 bx, by = int(loc[0]), int(loc[1])
