@@ -915,6 +915,7 @@ class MissionProgressTracker:
         self._last_recorded_level: int | None = None
         self._last_recorded_xp: int | None = None
         self._last_recorded_max_xp: int | None = None
+        self.roi_profiles: dict[str, dict[str, float]] = {}
 
     def update_hud_stats(self, stats: HudStats) -> None:
         if self.start_level is None:
@@ -943,14 +944,51 @@ class MissionProgressTracker:
         self,
         mission_mode: str | None = None,
         duration_seconds: float | None = None,
+        *,
+        profile_label: str | None = None,
     ) -> None:
         mode = mission_mode or self.mission_mode
         self.runs_completed += 1
         xp_gain = self.xp_gains[-1] if self.xp_gains else int(DEFAULT_MISSION_XP.get(mode, 15000))
+        gold_gain = int(DEFAULT_MISSION_GOLD.get(mode, 0))
         self.total_xp_gained += max(0, int(xp_gain))
-        self.total_gold_gained += int(DEFAULT_MISSION_GOLD.get(mode, 0))
+        self.total_gold_gained += gold_gain
         if duration_seconds is not None:
             self.record_run_duration(duration_seconds)
+
+        prof = (profile_label or mode or "mission").strip()
+        bucket = self.roi_profiles.setdefault(
+            prof,
+            {"runs": 0.0, "total_xp": 0.0, "total_gold": 0.0, "total_seconds": 0.0},
+        )
+        bucket["runs"] += 1.0
+        bucket["total_xp"] += float(max(0, int(xp_gain)))
+        bucket["total_gold"] += float(gold_gain)
+        if duration_seconds is not None and duration_seconds >= 1.0:
+            bucket["total_seconds"] += float(duration_seconds)
+
+    def get_roi_summary(self) -> list[dict[str, object]]:
+        """Return per-profile ROI benchmark sorted by estimated XP/hour descending."""
+        rows: list[dict[str, object]] = []
+        for prof, stats in self.roi_profiles.items():
+            runs = int(stats.get("runs", 0.0))
+            tot_sec = float(stats.get("total_seconds", 0.0))
+            tot_xp = float(stats.get("total_xp", 0.0))
+            tot_gold = float(stats.get("total_gold", 0.0))
+            avg_sec = (tot_sec / runs) if (runs > 0 and tot_sec > 0.0) else None
+            xp_hr = (tot_xp / tot_sec) * 3600.0 if tot_sec > 0.0 else 0.0
+            gold_hr = (tot_gold / tot_sec) * 3600.0 if tot_sec > 0.0 else 0.0
+            rows.append(
+                {
+                    "profile": prof,
+                    "runs": runs,
+                    "avg_seconds": avg_sec,
+                    "xp_per_hour": xp_hr,
+                    "gold_per_hour": gold_hr,
+                }
+            )
+        rows.sort(key=lambda item: float(item["xp_per_hour"]), reverse=True)
+        return rows
 
     def snapshot(self, now: float | None = None) -> ProgressSnapshot:
         elapsed = max(0.0, (float(self._clock()) if now is None else float(now)) - self.session_started_at)

@@ -784,9 +784,10 @@ class CdpBrowserSession:
 
     def _refresh_css_scale(self, img_w: int, img_h: int) -> None:
         now_t = time.monotonic()
+        probe_interval = 15.0 if self._stage_css_width >= 300.0 else 3.0
         need_reprobe = (
             self._raw_shot_shape != (img_w, img_h)
-            or (self.normalize_stage_scale and (now_t - self._stage_probe_at) >= 3.0)
+            or (self.normalize_stage_scale and (now_t - self._stage_probe_at) >= probe_interval)
         )
         if not need_reprobe:
             return
@@ -1053,7 +1054,7 @@ class CdpBrowserSession:
                 "Page.captureScreenshot",
                 {
                     "format": "jpeg",
-                    "quality": 92,
+                    "quality": 85,
                     "fromSurface": True,
                     "clip": {"x": cx, "y": cy, "width": cw, "height": ch, "scale": 1},
                 },
@@ -1082,7 +1083,7 @@ class CdpBrowserSession:
                 int(round(cy * self._scale_y)),
             )
 
-        shot = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 92, "fromSurface": True})
+        shot = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 85, "fromSurface": True})
         raw = base64.b64decode(shot["data"])
         arr = np.frombuffer(raw, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -1181,6 +1182,8 @@ class CdpInputBackend:
 
     def move(self, x: int, y: int, duration: float = 0.0) -> None:
         self._check_control()
+        if duration <= 0.004 and self._last_xy == (x, y):
+            return
         start_x, start_y = self._last_xy if self._last_xy is not None else (x, y)
         steps = 2 if duration > 0.004 else 1
         for i in range(1, steps + 1):
@@ -1204,7 +1207,7 @@ class CdpInputBackend:
             buttons=1,
             click_count=1,
         )
-        self.sleep(self._rng.uniform(0.005, 0.012))
+        self.sleep(self._rng.uniform(0.002, 0.005))
         self.session.dispatch_mouse(
             "mouseReleased",
             x,

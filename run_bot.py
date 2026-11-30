@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import logging
 import os
 import subprocess
@@ -452,7 +453,22 @@ def main(argv: list[str] | None = None) -> int:
         "runs": 0,
         "refills": 0,
         "last_action": "-",
+        "roi_summary": [],
     }
+    recent_logs: deque[str] = deque(maxlen=8)
+
+    class _RecentLogBufferHandler(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S"))
+
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                recent_logs.append(self.format(record))
+            except Exception:
+                pass
+
+    logging.getLogger().addHandler(_RecentLogBufferHandler())
 
     def _on_change_webhook(url: str, minutes: float) -> None:
         config.discord_webhook_url = url
@@ -923,6 +939,10 @@ def main(argv: list[str] | None = None) -> int:
         on_config_changed=_on_remote_config_changed,
         on_shutdown_changed=(lambda pending: hud.set_shutdown_pending(pending) if hud is not None else None),
         try_login_fn=_try_remote_login,
+        on_update_app=(lambda: pull_latest_from_github(BASE_DIR, install_requirements=True)),
+        on_restart_app=_on_restart_app,
+        on_reset_runs=_on_reset_runs,
+        get_recent_logs_fn=lambda: list(recent_logs),
     )
     if config.discord_bot_token:
         remote_bot.start()
@@ -949,6 +969,8 @@ def main(argv: list[str] | None = None) -> int:
         latest_progress_box["last_action"] = action_label
         if progress is not None:
             latest_progress_box["snap"] = progress
+        if active_runner_box.get("runner") is not None:
+            latest_progress_box["roi_summary"] = active_runner_box["runner"].progress.get_roi_summary()
         if hud is not None:
             hud.update_progress(runs, refills, action_label, progress=progress)
         if web_server is not None:

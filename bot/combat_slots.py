@@ -1216,23 +1216,118 @@ def locate_team_badge(
     matcher: TemplateMatcher,
     templates: Mapping[str, LoadedTemplate],
 ) -> tuple[int, int, int, int] | None:
-    """Locate the top-left 'Team X/2' badge using team_badge template with gray NCC fallback."""
+    """Locate the top-left 'Team X/2' badge right of the HP/CP/EXP HUD (works even dimmed)."""
     t_badge = templates.get("team_badge")
     if t_badge is None:
         return None
-    res = matcher.inspect(frame_bgr, t_badge, offset_x=0, offset_y=0)
-    if res.matched and res.box is not None:
-        return res.box
 
     fh, fw = frame_bgr.shape[:2]
     if fw < t_badge.width or fh < t_badge.height:
         return None
-    g_frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
     g_tmpl = cv2.cvtColor(t_badge.bgr, cv2.COLOR_BGR2GRAY)
+
+    # 1. Prioritized top-left HUD zone right next to HP/CP/EXP bar
+    if fw >= 480 and fh >= 180:
+        hx1 = min(fw, 480)
+        hy1 = min(fh, 150)
+        hud_roi = frame_bgr[0:hy1, 0:hx1]
+        if hud_roi.shape[0] >= t_badge.height and hud_roi.shape[1] >= t_badge.width:
+            res_hud = matcher.inspect(hud_roi, t_badge, offset_x=0, offset_y=0)
+            if res_hud.matched and res_hud.box is not None:
+                return res_hud.box
+            g_hud = cv2.cvtColor(hud_roi, cv2.COLOR_BGR2GRAY)
+            _, h_score, _, h_loc = cv2.minMaxLoc(cv2.matchTemplate(g_hud, g_tmpl, cv2.TM_CCOEFF_NORMED))
+            if h_score >= 0.68:
+                return (int(h_loc[0]), int(h_loc[1]), t_badge.width, t_badge.height)
+
+    # 2. Full-frame fallback (synthetic or cropped test frames)
+    res = matcher.inspect(frame_bgr, t_badge, offset_x=0, offset_y=0)
+    if res.matched and res.box is not None:
+        return res.box
+
+    g_frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
     _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(g_frame, g_tmpl, cv2.TM_CCOEFF_NORMED))
     if score >= 0.72:
         bx, by = int(loc[0]), int(loc[1])
         return (bx, by, t_badge.width, t_badge.height)
+
+    # 3. Spatial anchor fallback from hud_cp_icon (verified village delta dx=+196, dy=-37)
+    t_cp = templates.get("hud_cp_icon")
+    if t_cp is not None and fw >= t_cp.width and fh >= t_cp.height:
+        cp_box: tuple[int, int, int, int] | None = None
+        res_cp = matcher.inspect(frame_bgr, t_cp, offset_x=0, offset_y=0)
+        if res_cp.matched and res_cp.box is not None:
+            cp_box = res_cp.box
+        else:
+            g_cp_tmpl = cv2.cvtColor(t_cp.bgr, cv2.COLOR_BGR2GRAY)
+            _, cp_sc, _, cp_loc = cv2.minMaxLoc(cv2.matchTemplate(g_frame, g_cp_tmpl, cv2.TM_CCOEFF_NORMED))
+            if cp_sc >= 0.72:
+                cp_box = (int(cp_loc[0]), int(cp_loc[1]), t_cp.width, t_cp.height)
+        if cp_box is not None:
+            est_x = cp_box[0] + 196
+            est_y = cp_box[1] - 37
+            rx0 = max(0, est_x - 24)
+            ry0 = max(0, est_y - 24)
+            rx1 = min(fw, est_x + t_badge.width + 24)
+            ry1 = min(fh, est_y + t_badge.height + 24)
+            if (rx1 - rx0) >= t_badge.width and (ry1 - ry0) >= t_badge.height:
+                g_sub = g_frame[ry0:ry1, rx0:rx1]
+                _, sub_sc, _, sub_loc = cv2.minMaxLoc(cv2.matchTemplate(g_sub, g_tmpl, cv2.TM_CCOEFF_NORMED))
+                if sub_sc >= 0.58:
+                    return (rx0 + int(sub_loc[0]), ry0 + int(sub_loc[1]), t_badge.width, t_badge.height)
+    return None
+
+
+def _classify_team_counter_by_templates(
+    frame_bgr: np.ndarray,
+    box: tuple[int, int, int, int],
+    templates: Mapping[str, LoadedTemplate],
+) -> int | None:
+    """Distinguish Team 0/2, 1/2, and 2/2 using exact counter templates (left-digit weighted)."""
+    keys = ((0, "team_badge_0_2"), (1, "team_badge_1_2"), (2, "team_badge_2_2"))
+    if not all(k in templates for _, k in keys):
+        return None
+
+    bx, by, bw, _ = box
+    s = bw / 51.0
+    fh, fw = frame_bgr.shape[:2]
+    y0 = max(0, by + int(round(32 * s)))
+    y1 = min(fh, by + int(round(54 * s)))
+    x0 = max(0, bx + int(round(8 * s)))
+    x1 = min(fw, bx + int(round(46 * s)))
+    if (y1 - y0) < 10 or (x1 - x0) < 16:
+        return None
+
+    g_roi = cv2.cvtColor(frame_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    scored: list[tuple[float, float, int]] = []
+    for cnt, tname in keys:
+        g_ref = cv2.cvtColor(templates[tname].bgr, cv2.COLOR_BGR2GRAY)
+        if abs(s - 1.0) > 0.04:
+            nw = max(8, int(round(g_ref.shape[1] * s)))
+            nh = max(6, int(round(g_ref.shape[0] * s)))
+            g_ref = cv2.resize(g_ref, (nw, nh), interpolation=cv2.INTER_AREA if s < 1.0 else cv2.INTER_CUBIC)
+        th, tw = g_ref.shape[:2]
+        if g_roi.shape[0] < th or g_roi.shape[1] < tw:
+            continue
+        res = cv2.matchTemplate(g_roi, g_ref, cv2.TM_CCOEFF_NORMED)
+        _, full_val, _, max_loc = cv2.minMaxLoc(res)
+        full_score = float(full_val) if np.isfinite(full_val) else 0.0
+        mx, my = int(max_loc[0]), int(max_loc[1])
+        tw_l = max(8, int(round(tw * 0.52)))
+        left_patch = g_roi[my : my + th, mx : mx + tw_l].astype(np.float32)
+        left_ref = g_ref[:, :tw_l].astype(np.float32)
+        a_l = left_patch - float(left_patch.mean())
+        b_l = left_ref - float(left_ref.mean())
+        denom = float(np.linalg.norm(a_l)) * float(np.linalg.norm(b_l))
+        left_score = float((a_l * b_l).sum() / denom) if denom > 1e-6 else full_score
+        combined = 0.45 * full_score + 0.55 * left_score
+        scored.append((combined, full_score, cnt))
+
+    if len(scored) < 2:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    if scored[0][1] >= 0.70 and (scored[0][0] - scored[1][0]) >= 0.03:
+        return scored[0][2]
     return None
 
 
@@ -1244,7 +1339,7 @@ def _classify_team_counter_digit(patch_gray: np.ndarray) -> str | None:
     mx = float(patch_gray.max())
     if mx - p15 < 24.0:
         return None
-    fg = patch_gray >= max(80.0, p15 + 0.42 * (mx - p15))
+    fg = patch_gray >= max(45.0, p15 + 0.42 * (mx - p15))
     cols = np.where(fg.sum(axis=0) > 0)[0]
     rows = np.where(fg.sum(axis=1) > 0)[0]
     if not len(cols) or not len(rows):
@@ -1304,6 +1399,12 @@ def detect_team_party_status(
     if box is None:
         return None
     bx, by, bw, _ = box
+    abs_box = (bx + offset_x, by + offset_y, box[2], box[3])
+
+    tmpl_cnt = _classify_team_counter_by_templates(frame_bgr, box, templates)
+    if tmpl_cnt is not None:
+        return TeamPartyStatus(badge_box=abs_box, current_count=tmpl_cnt, max_count=2)
+
     s = bw / 51.0
     fh, fw = frame_bgr.shape[:2]
 
@@ -1319,7 +1420,7 @@ def detect_team_party_status(
     mx = float(band.max())
     if mx - p15 < 24.0:
         return None
-    fg = (band >= max(80.0, p15 + 0.42 * (mx - p15))).astype(np.uint8)
+    fg = (band >= max(45.0, p15 + 0.42 * (mx - p15))).astype(np.uint8)
     num_labels, _labels, stats, centroids = cv2.connectedComponentsWithStats(fg, connectivity=8)
 
     comps: list[list[int | float]] = []

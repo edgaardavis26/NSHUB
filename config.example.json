@@ -33,13 +33,13 @@
     "slot_4",
     "attack"
   ],
-  "poll_interval_seconds": 0.025,
+  "poll_interval_seconds": 0.015,
   "click_delay_range": [
-    0.005,
-    0.015
+    0.002,
+    0.006
   ],
-  "post_action_wait_seconds": 0.04,
-  "turn_action_retry_seconds": 0.55,
+  "post_action_wait_seconds": 0.02,
+  "turn_action_retry_seconds": 0.38,
   "max_battle_seconds": 600.0,
   "max_unknown_seconds": 180.0,
   "target_select_mode": "auto",
@@ -183,6 +183,24 @@
       "threshold": 0.76,
       "brightness_tolerance": 0.28,
       "check_color": true
+    },
+    "team_badge_0_2": {
+      "filename": "team_badge_0_2.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.4,
+      "check_color": false
+    },
+    "team_badge_1_2": {
+      "filename": "team_badge_1_2.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.4,
+      "check_color": false
+    },
+    "team_badge_2_2": {
+      "filename": "team_badge_2_2.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.4,
+      "check_color": false
     },
     "btn_event_turkey": {
       "filename": "btn_event_turkey.png",
@@ -501,6 +519,18 @@
       "threshold": 0.72,
       "brightness_tolerance": 0.4,
       "check_color": true
+    },
+    "enemy_fierce_evil_cat": {
+      "filename": "enemy_fierce_evil_cat.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "enemy_fierce_cat": {
+      "filename": "enemy_fierce_cat.png",
+      "threshold": 0.86,
+      "brightness_tolerance": 0.35,
+      "check_color": false
     },
     "enemy_turkey": {
       "filename": "enemy_turkey.png",

@@ -748,9 +748,10 @@ class BossMissionRunnerTests(unittest.TestCase):
         cfg = BotConfig()
         self.assertIsNone(cfg.max_runs)
         self.assertIsNone(cfg.max_token_refills)
-        self.assertEqual(cfg.poll_interval_seconds, 0.025)
-        self.assertEqual(cfg.click_delay_range, (0.005, 0.015))
-        self.assertEqual(cfg.post_action_wait_seconds, 0.04)
+        self.assertEqual(cfg.poll_interval_seconds, 0.015)
+        self.assertEqual(cfg.click_delay_range, (0.002, 0.006))
+        self.assertEqual(cfg.post_action_wait_seconds, 0.02)
+        self.assertEqual(cfg.turn_action_retry_seconds, 0.38)
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.json"
@@ -3869,6 +3870,528 @@ class CombatScriptEngineTests(unittest.TestCase):
             self.assertEqual(hud.git_update_btn.cget("text"), "⬇ Update")
         finally:
             hud.close()
+
+    def test_grade_a_menu_fast_path_skips_heavy_scans_and_flips_pages_rapidly(self) -> None:
+        patches = {
+            "btn_grade_a_mission": make_distinct_patch(34, 110, (220, 120, 20), (140, 60, 10), "bars"),
+            "btn_mission_next_page": make_distinct_patch(30, 34, (140, 120, 100), (40, 40, 40), "triangle"),
+            "mission_fierce_cats": make_distinct_patch(30, 150, (90, 130, 175), (255, 220, 100), "plus"),
+            "btn_mission_confirm_ok": make_distinct_patch(36, 36, (40, 200, 50), (20, 110, 25), "circle"),
+            "btn_attack": make_distinct_patch(36, 36, (30, 50, 210), (180, 180, 180), "plus"),
+            "btn_jutsu_2": make_distinct_patch(36, 36, (20, 90, 240), (10, 40, 150), "cross"),
+            "popup_cannot_recruit": make_distinct_patch(34, 140, (20, 20, 180), (240, 240, 240), "box"),
+        }
+        loaded = {
+            name: load_template_from_array(
+                TemplateSpec(name=name, filename=f"{name}.png", threshold=0.80, check_color=False),
+                img,
+            )
+            for name, img in patches.items()
+        }
+
+        def make_page(fill_val: int, *items: tuple[str, int, int]) -> np.ndarray:
+            canvas = np.full((420, 620, 3), 24, dtype=np.uint8)
+            canvas[80:300, 120:480] = fill_val
+            for key, x, y in items:
+                im = patches[key]
+                canvas[y : y + im.shape[0], x : x + im.shape[1]] = im
+            return canvas
+
+        f_grade_a = make_page(30, ("btn_grade_a_mission", 240, 140))
+        f_p1 = make_page(45, ("btn_mission_next_page", 440, 320))
+        f_p2 = make_page(115, ("btn_mission_next_page", 440, 320))  # Visually different page
+        f_p2_lag = f_p2.copy()  # Identical repeated frame -> guard against double click
+        f_p3 = make_page(185, ("btn_mission_next_page", 440, 320))
+        f_p4 = make_page(235, ("mission_fierce_cats", 180, 140), ("btn_mission_next_page", 440, 320))
+        f_confirm = make_page(60, ("btn_mission_confirm_ok", 320, 320))
+
+        cfg = BotConfig(
+            mission_mode="fierce_cats",
+            mission_name=MISSION_MODE_LABELS["fierce_cats"],
+            auto_recruit_friends=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            cfg,
+            loaded,
+            FakeScreenBackend([f_grade_a, f_p1, f_p2, f_p2_lag, f_p2_lag, f_p3, f_p4, f_confirm]),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(0),
+        )
+
+        inspected_names: list[str] = []
+        orig_inspect = runner._inspect
+
+        def spy_inspect(name: str, frame: np.ndarray, ox: int, oy: int):
+            inspected_names.append(name)
+            return orig_inspect(name, frame, ox, oy)
+
+        runner._inspect = spy_inspect  # type: ignore[method-assign]
+
+        out0 = runner.step()
+        self.assertEqual(out0.action, "click_grade_a_mission")
+
+        inspected_names.clear()
+        clock.advance(0.05)
+        out1 = runner.step()
+        self.assertEqual(out1.action, "mission_next_page")
+        self.assertFalse(
+            any(n in ("btn_attack", "btn_jutsu_2", "popup_cannot_recruit") for n in inspected_names),
+            msg=f"Fast path should skip combat/popup scans, saw {inspected_names}",
+        )
+
+        # Page changed visually (45 -> 115): flips immediately after just 0.03s (< old 0.18s)
+        inspected_names.clear()
+        clock.advance(0.03)
+        out2 = runner.step()
+        self.assertEqual(out2.action, "mission_next_page")
+        self.assertFalse(
+            any(n in ("btn_attack", "btn_jutsu_2", "popup_cannot_recruit") for n in inspected_names)
+        )
+
+        # Same identical frame after 0.05s -> safely debounces so Flash won't double-skip a page
+        clock.advance(0.05)
+        out_lag = runner.step()
+        self.assertEqual(out_lag.action, "debounce_nav")
+
+        # After safety debounce (>= 0.15s total), flips even on identical frame
+        clock.advance(0.11)
+        out3 = runner.step()
+        self.assertEqual(out3.action, "mission_next_page")
+
+        # Page 3 visually different: flips at 0.03s
+        clock.advance(0.03)
+        out4 = runner.step()
+        self.assertEqual(out4.action, "mission_next_page")
+
+        # Page 4 has both mission_fierce_cats and btn_mission_next_page -> MUST pick mission_fierce_cats first!
+        clock.advance(0.03)
+        out5 = runner.step()
+        self.assertEqual(out5.action, "select_fierce_cats")
+
+        # Confirm OK also handled directly in Grade A fast path
+        inspected_names.clear()
+        clock.advance(0.03)
+        out6 = runner.step()
+        self.assertEqual(out6.action, "confirm_fierce_cats")
+        self.assertFalse(any(n in ("btn_attack", "btn_jutsu_2") for n in inspected_names))
+
+    def test_team_badge_distinguishes_0_1_2_on_village_and_dimmed_modal(self) -> None:
+        from bot.combat_slots import detect_team_party_status
+
+        base = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded"
+        )
+        village_path = base / "media_1796045748138_6395e009.jpg"
+        samples = [
+            (0, base / "media_1796045715523_c88e1c07.png", 4),
+            (1, base / "media_1796045662826_ef5ffa2d.png", 8),
+            (2, base / "media_1796045686715_e58bd858.png", 8),
+        ]
+        if not village_path.exists() or any(not p.exists() for _, p, _ in samples):
+            self.skipTest("User village/team badge sample images not present")
+
+        tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
+        for k in ("team_badge", "team_badge_0_2", "team_badge_1_2", "team_badge_2_2"):
+            self.assertIn(k, tmpls)
+
+        village = cv2.imread(str(village_path))
+        assert village is not None
+        matcher = TemplateMatcher()
+
+        st_village = detect_team_party_status(village, matcher, tmpls)
+        self.assertIsNotNone(st_village)
+        assert st_village is not None
+        self.assertEqual(st_village.current_count, 0)
+        self.assertEqual(st_village.max_count, 2)
+
+        for expected_count, img_path, paste_y in samples:
+            badge_img = cv2.imread(str(img_path))
+            assert badge_img is not None
+            frame = village.copy()
+            frame[paste_y : paste_y + badge_img.shape[0], 264 : 264 + badge_img.shape[1]] = badge_img
+
+            st_norm = detect_team_party_status(frame, matcher, tmpls)
+            self.assertIsNotNone(st_norm, msg=f"Failed normal detection for {expected_count}/2")
+            assert st_norm is not None
+            self.assertEqual(st_norm.current_count, expected_count)
+            self.assertEqual(st_norm.max_count, 2)
+
+            frame_dim = (frame.astype(np.float32) * 0.55).astype(np.uint8)
+            st_dim = detect_team_party_status(frame_dim, matcher, tmpls)
+            self.assertIsNotNone(st_dim, msg=f"Failed dimmed detection for {expected_count}/2")
+            assert st_dim is not None
+            self.assertEqual(st_dim.current_count, expected_count)
+            self.assertEqual(st_dim.max_count, 2)
+
+    def test_manual_recruit_never_double_clicks_same_friend_and_recovers_after_cannot_recruit_popup(self) -> None:
+        from unittest.mock import patch
+        from bot.combat_slots import TeamPartyStatus
+
+        tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
+        for req in ("btn_mission_room", "btn_recruit", "friend_wyz", "friend_emdiphi", "popup_cannot_recruit", "btn_recruit_error_ok"):
+            self.assertIn(req, tmpls)
+
+        def build_menu() -> np.ndarray:
+            f = np.full((560, 960, 3), 24, dtype=np.uint8)
+            place_patch(f, tmpls["btn_mission_room"].bgr, 60, 180)
+            place_patch(f, tmpls["friend_wyz"].bgr, 240, 430)
+            place_patch(f, tmpls["btn_recruit"].bgr, 240, 465)
+            place_patch(f, tmpls["friend_emdiphi"].bgr, 360, 430)
+            place_patch(f, tmpls["btn_recruit"].bgr, 360, 465)
+            return f
+
+        f_menu = build_menu()
+        f_popup = np.full((560, 960, 3), 24, dtype=np.uint8)
+        place_patch(f_popup, tmpls["popup_cannot_recruit"].bgr, 190, 140)
+        place_patch(f_popup, tmpls["btn_recruit_error_ok"].bgr, 430, 310)
+
+        cfg = BotConfig(
+            mission_mode="fierce_cats",
+            auto_recruit_friends=True,
+            recruit_mode="manual",
+            recruit_friends=("wyz", "emdiphi"),
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        clk = FakeClock()
+        scr = FakeScreenBackend([f_menu, f_menu, f_popup, f_menu, f_menu, f_menu])
+        runner = BossMissionRunner(cfg, tmpls, scr, FakeInputBackend(clk), clock=clk, rng=random.Random(0))
+
+        t0 = TeamPartyStatus(badge_box=(267, 6, 51, 35), current_count=0, max_count=2)
+        t1 = TeamPartyStatus(badge_box=(267, 6, 51, 35), current_count=1, max_count=2)
+        t2 = TeamPartyStatus(badge_box=(267, 6, 51, 35), current_count=2, max_count=2)
+
+        # 1. Clicks first friend 'wyz' at Team 0/2
+        with patch("bot.runner.detect_team_party_status", return_value=t0):
+            out1 = runner.step()
+        self.assertEqual(out1.action, "recruit_wyz")
+
+        # 2. Even after pending_recruit_friend expires (1.25s) without banner_joined_party,
+        # round-robin attempts NEVER double-click 'wyz' while 'emdiphi' has 0 attempts!
+        clk.advance(1.25)
+        with patch("bot.runner.detect_team_party_status", return_value=t1):
+            out2 = runner.step()
+        self.assertEqual(out2.action, "recruit_emdiphi")
+
+        # 3. Simulate late 'popup_cannot_recruit' appearing AFTER pending_recruit_friend cleared, with Team 1/2
+        runner.pending_recruit_friend = None
+        clk.advance(1.30)
+        # Rewind to simulate popup triggered right after wyz while only 1/2 in team
+        runner2 = BossMissionRunner(
+            cfg,
+            tmpls,
+            FakeScreenBackend([f_menu, f_popup, f_menu, f_menu]),
+            FakeInputBackend(clk),
+            clock=clk,
+            rng=random.Random(0),
+        )
+        with patch("bot.runner.detect_team_party_status", return_value=t1):
+            r_a = runner2.step()
+            self.assertEqual(r_a.action, "recruit_wyz")
+            clk.advance(1.25)
+            runner2.pending_recruit_friend = None
+            # Cannot-recruit popup shows up (even with Team 1/2): clicks OK & MUST NOT mark recruit_done!
+            r_pop = runner2.step()
+            self.assertEqual(r_pop.action, "dismiss_cannot_recruit")
+            self.assertEqual(r_pop.clicked_template, "btn_recruit_error_ok")
+            self.assertFalse(runner2.recruit_done_this_round)
+            self.assertIn("wyz", runner2.recruited_friends_this_round)
+
+            # Next step immediately recruits the OTHER friend 'emdiphi' (not mission room, not wyz!)
+            r_b = runner2.step()
+            self.assertEqual(r_b.action, "recruit_emdiphi")
+
+        # Once Team reaches 2/2, enters Mission Room immediately
+        with patch("bot.runner.detect_team_party_status", return_value=t2):
+            runner2.pending_recruit_friend = None
+            r_go = runner2.step()
+        self.assertEqual(r_go.action, "click_mission_room")
+        self.assertTrue(runner2.recruit_done_this_round)
+
+    def test_level_60_ala_edgar_script_differentiates_fierce_evil_cat_and_fierce_cat(self) -> None:
+        from bot.combat_script import evaluate_combat_script, load_combat_script_file, sanitize_script_filename
+
+        self.assertEqual(sanitize_script_filename("Level 60 Ala Edgar"), "Level 60 Ala Edgar.md")
+        parsed = load_combat_script_file(PROJECT_DIR / "combat_scripts", "Level 60 Ala Edgar.md")
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.warnings, ())
+
+        # Verify real uploaded enemy crops are recognized distinctly via BossMissionRunner._detect_battle_enemies
+        tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
+        self.assertIn("enemy_fierce_evil_cat", tmpls)
+        self.assertIn("enemy_fierce_cat", tmpls)
+
+        base = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded"
+        )
+        evil_path = base / "media_1796046606398_e6151239.png"
+        cat_path = base / "media_1796046619602_13cebd93.png"
+        if evil_path.exists() and cat_path.exists():
+            evil_crop = cv2.imread(str(evil_path))
+            cat_crop = cv2.imread(str(cat_path))
+            assert evil_crop is not None and cat_crop is not None
+            f_evil = np.full((560, 960, 3), 24, dtype=np.uint8)
+            place_patch(f_evil, evil_crop, 680, 200)
+            f_cat = np.full((560, 960, 3), 24, dtype=np.uint8)
+            place_patch(f_cat, cat_crop, 680, 320)
+
+            cfg = BotConfig(
+                mission_mode="fierce_cats",
+                auto_recruit_friends=False,
+                auto_login_enabled=False,
+            )
+            clk = FakeClock()
+            runner = BossMissionRunner(cfg, tmpls, FakeScreenBackend([f_evil]), FakeInputBackend(clk), clock=clk)
+            self.assertEqual(runner._detect_battle_enemies(f_evil, 0, 0, parsed), {"fierce_evil_cat"})
+            self.assertEqual(runner._detect_battle_enemies(f_cat, 0, 0, parsed), {"fierce_cat"})
+
+        # Fierce Evil Cat (blue lion): Slot 4 (Hell Fire) first -> random Slot 1-7 -> Slot 8 LAST -> attack fallback
+        d_e1 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(cp_ratio=0.80),
+            active_enemies=("fierce_evil_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_e1)
+        assert d_e1 is not None
+        self.assertEqual(d_e1.action_key, "B4")
+
+        for seed in range(10):
+            d_e2 = evaluate_combat_script(
+                parsed,
+                self._make_sample_hud(ready_basic=("B1", "B2", "B3", "B5", "B6", "B7", "B8"), cp_ratio=0.80),
+                active_enemies=("fierce_evil_cat",),
+                rng=random.Random(seed),
+            )
+            self.assertIsNotNone(d_e2)
+            assert d_e2 is not None
+            self.assertIn(d_e2.action_key, {"B1", "B2", "B3", "B5", "B6", "B7"})
+            self.assertNotEqual(d_e2.action_key, "B8")
+
+        d_e3 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=("B8",), cp_ratio=0.80),
+            active_enemies=("fierce_evil_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_e3)
+        assert d_e3 is not None
+        self.assertEqual(d_e3.action_key, "B8")
+
+        d_e4 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=(), cp_ratio=0.80),
+            active_enemies=("fierce_evil_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_e4)
+        assert d_e4 is not None
+        self.assertEqual(d_e4.action_key, "attack")
+
+        # Fierce Cat (red lion): Slot 8 FIRST -> Slot 4 SECOND -> random Slot 1-7
+        d_c1 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(cp_ratio=0.80),
+            active_enemies=("fierce_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_c1)
+        assert d_c1 is not None
+        self.assertEqual(d_c1.action_key, "B8")
+
+        d_c2 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=("B1", "B2", "B3", "B4", "B5", "B6", "B7"), cp_ratio=0.80),
+            active_enemies=("fierce_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_c2)
+        assert d_c2 is not None
+        self.assertEqual(d_c2.action_key, "B4")
+
+        d_c3 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_basic=("B1", "B2", "B3", "B5", "B6", "B7"), cp_ratio=0.80),
+            active_enemies=("fierce_cat",),
+            rng=random.Random(1),
+        )
+        self.assertIsNotNone(d_c3)
+        assert d_c3 is not None
+        self.assertIn(d_c3.action_key, {"B1", "B2", "B3", "B5", "B6", "B7"})
+
+    def test_zero_git_http_updater_checks_and_extracts_safely_without_touching_config(self) -> None:
+        import io
+        import zipfile
+        from unittest.mock import patch
+        import bot.git_sync as gs
+        from bot.git_sync import check_update_available, pull_latest_from_github
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            # Personal config MUST stay completely untouched on update
+            personal_cfg = app_dir / "config.json"
+            personal_cfg.write_text('{"login_username": "edgaar", "character_slot": 3}\n', encoding="utf-8")
+            (app_dir / "run_bot.py").write_text("# old run_bot\n", encoding="utf-8")
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("NSHUB-main/run_bot.py", "# new run_bot v2\n")
+                zf.writestr("NSHUB-main/bot/test_mod.py", "UPDATED_FLAG = True\n")
+                zf.writestr("NSHUB-main/config.json", '{"login_username": "OVERWRITTEN"}\n')
+            zip_bytes = buf.getvalue()
+
+            with patch.object(gs, "_ensure_git_ready", return_value="Git belum terinstall"):
+                with patch.object(gs, "_fetch_remote_head_http", return_value=("deadbeef12345678", "deadbee update baru")):
+                    chk_before = check_update_available(app_dir)
+                    self.assertTrue(chk_before.available)
+                    self.assertIn("deadbee", chk_before.latest_commit)
+
+                    with patch.object(gs, "_download_repo_zip_http", return_value=zip_bytes):
+                        pull_res = pull_latest_from_github(app_dir, install_requirements=False)
+
+                    self.assertTrue(pull_res.ok)
+                    self.assertTrue(pull_res.changed)
+                    self.assertIn("tanpa Git", pull_res.message)
+                    self.assertEqual((app_dir / "bot" / "test_mod.py").read_text(encoding="utf-8"), "UPDATED_FLAG = True\n")
+                    self.assertEqual((app_dir / "run_bot.py").read_text(encoding="utf-8"), "# new run_bot v2\n")
+                    # Personal config.json preserved!
+                    self.assertIn("edgaar", personal_cfg.read_text(encoding="utf-8"))
+                    self.assertNotIn("OVERWRITTEN", personal_cfg.read_text(encoding="utf-8"))
+
+                    chk_after = check_update_available(app_dir)
+                    self.assertFalse(chk_after.available)
+
+                    pull_again = pull_latest_from_github(app_dir, install_requirements=False)
+                    self.assertTrue(pull_again.ok)
+                    self.assertFalse(pull_again.changed)
+
+    def test_discord_visual_hud_panel_renders_card_and_switches_3_tabs(self) -> None:
+        from bot.discord_remote import DiscordRemoteBot
+        from bot.hotkeys import MacroController
+        from bot.progress import MissionProgressTracker
+
+        cfg = BotConfig(
+            mission_mode="fierce_cats",
+            mission_name=MISSION_MODE_LABELS["fierce_cats"],
+            character_name="edgaar",
+            target_level=70,
+            max_runs=None,
+        )
+        tracker = MissionProgressTracker(mission_mode="fierce_cats", target_level=70)
+        tracker.record_mission_completed("fierce_cats", 90.0, profile_label="Fierce Cats | Level 60 Ala Edgar.md")
+        snap = tracker.snapshot()
+        ctrl = MacroController(start_active=True)
+
+        bot = DiscordRemoteBot(
+            cfg,
+            ctrl,
+            capture_frame_fn=lambda: None,
+            get_status_fn=lambda: {
+                "runs": 1,
+                "refills": 0,
+                "last_action": "cast_B4",
+                "snap": snap,
+                "roi_summary": tracker.get_roi_summary(),
+            },
+            reload_browser_fn=lambda: True,
+            on_config_changed=lambda: None,
+            get_recent_logs_fn=lambda: ["21:00:01 Klik slot_B4 skor=1.00"],
+        )
+
+        p_utama = bot.handle_command("!panel")
+        self.assertIsNotNone(p_utama)
+        assert p_utama is not None
+        self.assertIsNotNone(p_utama.frame_bgr)
+        assert p_utama.frame_bgr is not None
+        self.assertEqual(p_utama.frame_bgr.shape, (470, 540, 3))
+        self.assertEqual(len(p_utama.components or []), 5)
+        self.assertEqual(len(p_utama.fields or []), 3)
+
+        # Switch to Akun tab -> shows slot selector, target level selector & 1-click Update
+        p_akun = bot.handle_component_interaction("nshub_tab_akun")
+        self.assertIsNotNone(p_akun.frame_bgr)
+        self.assertEqual(len(p_akun.components or []), 5)
+        akun_ids = [
+            comp.get("custom_id")
+            for row in (p_akun.components or [])
+            for comp in row.get("components", [])
+        ]
+        self.assertIn("nshub_char_slot", akun_ids)
+        self.assertIn("nshub_target_level", akun_ids)
+        self.assertIn("nshub_update_app", akun_ids)
+
+        # Change slot + target level via Akun tab interactions
+        bot.handle_component_interaction("nshub_char_slot", ["2"])
+        self.assertEqual(cfg.character_slot, 2)
+        bot.handle_component_interaction("nshub_target_level", ["75"])
+        self.assertEqual(cfg.target_level, 75)
+
+        # Switch back to Utama tab & cycle Battle cap: None -> 1 -> 2 -> 3 -> None
+        p_back = bot.handle_component_interaction("nshub_tab_utama")
+        utama_ids = [
+            comp.get("custom_id")
+            for row in (p_back.components or [])
+            for comp in row.get("components", [])
+        ]
+        self.assertIn("nshub_mission", utama_ids)
+        self.assertIn("nshub_cycle_max_runs", utama_ids)
+        for expected_cap in (1, 2, 3, None):
+            bot.handle_component_interaction("nshub_cycle_max_runs")
+            self.assertEqual(cfg.max_runs, expected_cap)
+
+        # !roi command lists benchmark XP/jam & Gold/jam
+        roi_res = bot.handle_command("!roi")
+        self.assertIsNotNone(roi_res)
+        assert roi_res is not None
+        self.assertIn("XP/jam", roi_res.description)
+        self.assertIn("Level 60 Ala Edgar.md", roi_res.description)
+
+    def test_adaptive_polling_throttles_idle_and_resets_immediately_on_action(self) -> None:
+        cfg = BotConfig(
+            mission_mode="blacksmith_trouble",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.015,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        btn = make_distinct_patch(28, 90, (190, 210, 230), (40, 40, 60), "bars")
+        loaded = {"btn_mission_room": load_template_from_array(TemplateSpec(name="btn_mission_room", filename="btn_mission_room.png", threshold=0.80), btn)}
+        idle_frame = np.full((360, 480, 3), 24, dtype=np.uint8)
+        action_frame = idle_frame.copy()
+        action_frame[100 : 100 + btn.shape[0], 40 : 40 + btn.shape[1]] = btn
+
+        sleeps: list[float] = []
+
+        class RecordingInput(FakeInputBackend):
+            def sleep(self, seconds: float) -> None:
+                sleeps.append(float(seconds))
+                super().sleep(seconds)
+
+        clk = FakeClock()
+        frames = [idle_frame] * 14 + [action_frame, idle_frame]
+        runner = BossMissionRunner(cfg, loaded, FakeScreenBackend(frames), RecordingInput(clk), clock=clk)
+
+        for _ in range(14):
+            self.assertEqual(runner.step().action, "wait_animation_or_load")
+        # Starts fast at 0.015s, gently throttles to >= 0.08s after prolonged idle waits
+        self.assertAlmostEqual(sleeps[0], 0.015, places=4)
+        self.assertGreaterEqual(sleeps[-1], 0.08)
+
+        # Real action resets idle counter immediately back to fast poll_interval
+        self.assertEqual(runner.step().action, "click_mission_room")
+        self.assertEqual(runner._consecutive_idle_steps, 0)
+        sleeps.clear()
+        self.assertEqual(runner.step().action, "wait_animation_or_load")
+        self.assertAlmostEqual(sleeps[0], 0.015, places=4)
 
 
 if __name__ == "__main__":

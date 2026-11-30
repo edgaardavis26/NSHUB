@@ -33,6 +33,7 @@ from bot.config import (
     normalize_thanksgiving_enemy,
     upsert_login_history,
 )
+from bot.discord_hud_card import render_nshub_hud_card_bgr
 from bot.discord_notify import _encode_jpeg
 from bot.power import abort_pc_shutdown, schedule_pc_shutdown
 from bot.progress import format_duration_short
@@ -246,6 +247,10 @@ class DiscordRemoteBot:
         on_config_changed: Callable[[], None],
         on_shutdown_changed: Callable[[bool], None] | None = None,
         try_login_fn: Callable[[str, str], str] | None = None,
+        on_update_app: Callable[[], Any] | None = None,
+        on_restart_app: Callable[[], None] | None = None,
+        on_reset_runs: Callable[[], None] | None = None,
+        get_recent_logs_fn: Callable[[], list[str]] | None = None,
         poll_interval_seconds: float = 2.2,
     ) -> None:
         self.config = config
@@ -256,8 +261,13 @@ class DiscordRemoteBot:
         self.on_config_changed = on_config_changed
         self.on_shutdown_changed = on_shutdown_changed
         self.try_login_fn = try_login_fn
+        self.on_update_app = on_update_app
+        self.on_restart_app = on_restart_app
+        self.on_reset_runs = on_reset_runs
+        self.get_recent_logs_fn = get_recent_logs_fn
         self.base_dir = Path(__file__).resolve().parent.parent
         self.poll_interval_seconds = max(1.2, float(poll_interval_seconds))
+        self._panel_tab: str = "utama"
 
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -391,13 +401,21 @@ class DiscordRemoteBot:
         *,
         include_screenshot: bool = False,
         notice: str = "",
+        tab: str | None = None,
     ) -> RemoteCommandResult:
-        """Build an interactive Discord Embed + 5-row Component panel mirroring the NSHUB HUD."""
+        """Build an interactive Discord visual HUD card + 3-tab 5-row Component panel."""
+        if tab in ("utama", "akun", "live"):
+            self._panel_tab = tab
+        elif include_screenshot:
+            self._panel_tab = "live"
+        active_tab = self._panel_tab
+
         st = self.get_status_fn()
         snap = st.get("snap")
         runs = int(st.get("runs", 0))
         refills = int(st.get("refills", 0))
         last_action = str(st.get("last_action") or "-")
+        recent_logs = self.get_recent_logs_fn() if callable(self.get_recent_logs_fn) else []
 
         if self.controller.stop_requested:
             state_badge = "■ BERHENTI"
@@ -478,7 +496,7 @@ class DiscordRemoteBot:
             {
                 "name": f"Karakter ({self.config.character_name})",
                 "value": (
-                    f"**Level:** `{lv_str}`\n"
+                    f"**Level:** `{lv_str}` | **Slot:** `#{self.config.character_slot}`\n"
                     f"**EXP:** `{xp_str}`\n"
                     f"**Rate:** ~{xp_hr} XP/j | ~{g_hr} G/j\n"
                     f"**Target:** {target_str}"
@@ -490,138 +508,227 @@ class DiscordRemoteBot:
                 "value": (
                     f"**Misi:** {MISSION_MODE_LABELS.get(self.config.mission_mode, self.config.mission_mode)} ({sub_desc})\n"
                     f"**Recruit:** `{rec_state} ({rec_mode})` | **Attack:** `{atk_mode}` (`{atk_detail}`)\n"
-                    f"**Opsi Universal:** Random `{'ON' if self.config.remaining_skills_random else 'OFF'}` · "
-                    f"Talent `{'ON' if self.config.universal_use_talent else 'OFF'}` · "
-                    f"HP/CP `{'ON' if self.config.smart_hp_cp_awareness else 'OFF'}`\n"
-                    f"**Shutdown:** `{'ON' if self.config.auto_shutdown_on_complete else 'OFF'}` | "
-                    f"**Auto-Login:** `{'ON' if self.config.auto_login_enabled else 'OFF'}`"
+                    f"**Otomasi:** Login `{'ON' if self.config.auto_login_enabled else 'OFF'}` · "
+                    f"Crop `{'ON' if self.config.auto_crop_game_area else 'OFF'}` · "
+                    f"Shutdown `{'ON' if self.config.auto_shutdown_on_complete else 'OFF'}`"
                 ),
                 "inline": False,
             },
         ]
 
-        mission_options = [
-            {
-                "label": MISSION_MODE_LABELS[k][:100],
-                "value": k,
-                "default": (k == self.config.mission_mode),
-            }
-            for k in MISSION_MODES
-        ]
+        row1 = {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": toggle_btn_style, "label": toggle_btn_label, "custom_id": "nshub_toggle_macro"},
+                {"type": 2, "style": (1 if active_tab == "utama" else 2), "label": "⚔️ Utama", "custom_id": "nshub_tab_utama"},
+                {"type": 2, "style": (1 if active_tab == "akun" else 2), "label": "⚙️ Akun", "custom_id": "nshub_tab_akun"},
+                {"type": 2, "style": (1 if active_tab == "live" else 2), "label": "📸 Live SS", "custom_id": "nshub_screenshot"},
+                {"type": 2, "style": 2, "label": "🔄 Panel", "custom_id": "nshub_refresh_panel"},
+            ],
+        }
 
-        if self.config.mission_mode == "turkey_pumpkin":
-            cur_tg = normalize_thanksgiving_enemy(self.config.thanksgiving_enemy)
-            sub_placeholder = "Pilih Bos Event Turkey Boss..."
-            sub_options = [
-                {"label": lbl[:100], "value": f"tg:{key}", "default": (key == cur_tg)}
-                for key, lbl, _t, _i in THANKSGIVING_ENEMIES
+        if active_tab == "akun":
+            slot_names = [
+                f"Slot {idx}" + (" (Kiri Atas)" if idx == 1 else " (Kanan Atas)" if idx == 2 else "")
+                for idx in range(1, 7)
             ]
-        elif self.config.mission_mode == "eudemon_garden":
-            cur_eud = normalize_eudemon_monster(self.config.eudemon_monster)
-            sub_placeholder = "Pilih Monster Eudemon Garden..."
-            sub_options = [
-                {"label": lbl[:100], "value": f"eud:{key}", "default": (key == cur_eud)}
-                for key, lbl, _t, _pg, _r in EUDEMON_MONSTERS
+            slot_options = [
+                {"label": slot_names[i - 1], "value": str(i), "default": (i == int(self.config.character_slot))}
+                for i in range(1, 7)
+            ]
+            lv_choices: list[tuple[str, str]] = [("off", "Tanpa Target (Auto-Stop OFF)")] + [
+                (str(lv), f"Target Lv {lv}") for lv in (50, 55, 60, 65, 70, 75, 80, 85)
+            ]
+            if self.config.target_level is not None and str(self.config.target_level) not in {k for k, _ in lv_choices}:
+                lv_choices.append((str(self.config.target_level), f"Target Lv {self.config.target_level}"))
+            cur_tgt_val = "off" if self.config.target_level is None else str(self.config.target_level)
+            target_options = [
+                {"label": lbl[:100], "value": val_k, "default": (val_k == cur_tgt_val)}
+                for val_k, lbl in lv_choices[:25]
+            ]
+            target_lv_lbl = "Tanpa Target" if self.config.target_level is None else f"Lv {self.config.target_level}"
+            components = [
+                row1,
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 3,
+                            "custom_id": "nshub_char_slot",
+                            "placeholder": f"Slot Karakter Aktif (Slot {self.config.character_slot})...",
+                            "options": slot_options,
+                        }
+                    ],
+                },
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 3,
+                            "custom_id": "nshub_target_level",
+                            "placeholder": f"Target Level Auto-Stop ({target_lv_lbl})...",
+                            "options": target_options,
+                        }
+                    ],
+                },
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 2,
+                            "style": (3 if self.config.auto_login_enabled else 2),
+                            "label": f"Login: {'ON' if self.config.auto_login_enabled else 'OFF'}",
+                            "custom_id": "nshub_toggle_login",
+                        },
+                        {
+                            "type": 2,
+                            "style": (3 if self.config.auto_crop_game_area else 2),
+                            "label": f"Crop+Hemat: {'ON' if self.config.auto_crop_game_area else 'OFF'}",
+                            "custom_id": "nshub_toggle_crop",
+                        },
+                        {
+                            "type": 2,
+                            "style": (4 if self.config.auto_shutdown_on_complete else 2),
+                            "label": f"Shutdown: {'ON' if self.config.auto_shutdown_on_complete else 'OFF'}",
+                            "custom_id": "nshub_toggle_shutdown",
+                        },
+                        {"type": 2, "style": 1, "label": "⬇ Update", "custom_id": "nshub_update_app"},
+                    ],
+                },
+                {
+                    "type": 1,
+                    "components": [
+                        {"type": 2, "style": 2, "label": "🔄 Refresh Web", "custom_id": "nshub_refresh_browser"},
+                        {"type": 2, "style": 2, "label": "🔁 Reset Counter", "custom_id": "nshub_reset_runs"},
+                        {"type": 2, "style": 4, "label": "🛑 STOP", "custom_id": "nshub_stop"},
+                    ],
+                },
             ]
         else:
-            scripts_dir = self.config.resolve_combat_scripts_dir(self.base_dir)
-            scripts = list_combat_scripts(scripts_dir) or [self.config.combat_script_file or "default.md"]
-            if self.config.combat_script_file and self.config.combat_script_file not in scripts:
-                scripts.insert(0, self.config.combat_script_file)
-            sub_placeholder = "Pilih Preset Script (.md)..."
-            sub_options = [
+            mission_options = [
                 {
-                    "label": f"Script: {fname}"[:100],
-                    "value": f"scr:{fname}"[:100],
-                    "default": (fname == self.config.combat_script_file),
+                    "label": MISSION_MODE_LABELS[k][:100],
+                    "value": k,
+                    "default": (k == self.config.mission_mode),
                 }
-                for fname in scripts[:25]
+                for k in MISSION_MODES
             ]
 
-        components: list[dict[str, Any]] = [
-            {
-                "type": 1,
-                "components": [
-                    {"type": 2, "style": toggle_btn_style, "label": toggle_btn_label, "custom_id": "nshub_toggle_macro"},
-                    {"type": 2, "style": 1, "label": "📸 Screenshot", "custom_id": "nshub_screenshot"},
-                    {"type": 2, "style": 2, "label": "🔄 Refresh", "custom_id": "nshub_refresh_browser"},
-                    {"type": 2, "style": 2, "label": "🔁 Update Panel", "custom_id": "nshub_refresh_panel"},
-                ],
-            },
-            {
-                "type": 1,
-                "components": [
+            if self.config.mission_mode == "turkey_pumpkin":
+                cur_tg = normalize_thanksgiving_enemy(self.config.thanksgiving_enemy)
+                sub_placeholder = "Pilih Bos Event Turkey Boss..."
+                sub_options = [
+                    {"label": lbl[:100], "value": f"tg:{key}", "default": (key == cur_tg)}
+                    for key, lbl, _t, _i in THANKSGIVING_ENEMIES
+                ]
+            elif self.config.mission_mode == "eudemon_garden":
+                cur_eud = normalize_eudemon_monster(self.config.eudemon_monster)
+                sub_placeholder = "Pilih Monster Eudemon Garden..."
+                sub_options = [
+                    {"label": lbl[:100], "value": f"eud:{key}", "default": (key == cur_eud)}
+                    for key, lbl, _t, _pg, _r in EUDEMON_MONSTERS
+                ]
+            else:
+                scripts_dir = self.config.resolve_combat_scripts_dir(self.base_dir)
+                scripts = list_combat_scripts(scripts_dir) or [self.config.combat_script_file or "default.md"]
+                if self.config.combat_script_file and self.config.combat_script_file not in scripts:
+                    scripts.insert(0, self.config.combat_script_file)
+                sub_placeholder = "Pilih Preset Script (.md)..."
+                sub_options = [
                     {
-                        "type": 3,
-                        "custom_id": "nshub_mission",
-                        "placeholder": "Pilih Misi Aktif...",
-                        "options": mission_options,
+                        "label": f"Script: {fname}"[:100],
+                        "value": f"scr:{fname}"[:100],
+                        "default": (fname == self.config.combat_script_file),
                     }
-                ],
-            },
-            {
-                "type": 1,
-                "components": [
-                    {"type": 2, "style": 1, "label": f"Attack: {atk_mode}", "custom_id": "nshub_cycle_attack"},
-                    {
-                        "type": 2,
-                        "style": (3 if self.config.remaining_skills_random else 2),
-                        "label": f"Random: {'ON' if self.config.remaining_skills_random else 'OFF'}",
-                        "custom_id": "nshub_toggle_random",
-                    },
-                    {
-                        "type": 2,
-                        "style": (3 if self.config.universal_use_talent else 2),
-                        "label": f"Talent: {'ON' if self.config.universal_use_talent else 'OFF'}",
-                        "custom_id": "nshub_toggle_talent",
-                    },
-                    {
-                        "type": 2,
-                        "style": (3 if self.config.smart_hp_cp_awareness else 2),
-                        "label": f"HP/CP: {'ON' if self.config.smart_hp_cp_awareness else 'OFF'}",
-                        "custom_id": "nshub_toggle_hpcp",
-                    },
-                ],
-            },
-            {
-                "type": 1,
-                "components": [
-                    {
-                        "type": 2,
-                        "style": (3 if self.config.auto_recruit_friends else 2),
-                        "label": f"Recruit: {rec_state}",
-                        "custom_id": "nshub_toggle_recruit",
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": f"Mode: {rec_mode}",
-                        "custom_id": "nshub_toggle_recruit_mode",
-                    },
-                    {
-                        "type": 2,
-                        "style": (4 if self.config.auto_shutdown_on_complete else 2),
-                        "label": f"Shutdown: {'ON' if self.config.auto_shutdown_on_complete else 'OFF'}",
-                        "custom_id": "nshub_toggle_shutdown",
-                    },
-                    {"type": 2, "style": 4, "label": "🛑 STOP", "custom_id": "nshub_stop"},
-                ],
-            },
-            {
-                "type": 1,
-                "components": [
-                    {
-                        "type": 3,
-                        "custom_id": "nshub_subtarget",
-                        "placeholder": sub_placeholder,
-                        "options": sub_options,
-                    }
-                ],
-            },
-        ]
+                    for fname in scripts[:25]
+                ]
 
-        frame_bgr = self.capture_frame_fn() if include_screenshot else None
-        desc = notice.strip() or "Panel kontrol interaktif NSHUB — klik tombol/dropdown di bawah untuk mengatur bot."
+            cap_btn_lbl = "Battle: ∞" if self.config.max_runs is None else f"Battle: {self.config.max_runs}x"
+            components = [
+                row1,
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 3,
+                            "custom_id": "nshub_mission",
+                            "placeholder": "Pilih Misi Aktif...",
+                            "options": mission_options,
+                        }
+                    ],
+                },
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 3,
+                            "custom_id": "nshub_subtarget",
+                            "placeholder": sub_placeholder,
+                            "options": sub_options,
+                        }
+                    ],
+                },
+                {
+                    "type": 1,
+                    "components": [
+                        {"type": 2, "style": 1, "label": f"Attack: {atk_mode}", "custom_id": "nshub_cycle_attack"},
+                        {"type": 2, "style": 2, "label": cap_btn_lbl, "custom_id": "nshub_cycle_max_runs"},
+                        {
+                            "type": 2,
+                            "style": (3 if self.config.auto_recruit_friends else 2),
+                            "label": f"Recruit: {rec_state}",
+                            "custom_id": "nshub_toggle_recruit",
+                        },
+                        {
+                            "type": 2,
+                            "style": 2,
+                            "label": f"Mode: {rec_mode}",
+                            "custom_id": "nshub_toggle_recruit_mode",
+                        },
+                        {"type": 2, "style": 4, "label": "🛑 STOP", "custom_id": "nshub_stop"},
+                    ],
+                },
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 2,
+                            "style": (3 if self.config.remaining_skills_random else 2),
+                            "label": f"Random: {'ON' if self.config.remaining_skills_random else 'OFF'}",
+                            "custom_id": "nshub_toggle_random",
+                        },
+                        {
+                            "type": 2,
+                            "style": (3 if self.config.universal_use_talent else 2),
+                            "label": f"Talent: {'ON' if self.config.universal_use_talent else 'OFF'}",
+                            "custom_id": "nshub_toggle_talent",
+                        },
+                        {
+                            "type": 2,
+                            "style": (3 if self.config.smart_hp_cp_awareness else 2),
+                            "label": f"HP/CP: {'ON' if self.config.smart_hp_cp_awareness else 'OFF'}",
+                            "custom_id": "nshub_toggle_hpcp",
+                        },
+                        {"type": 2, "style": 2, "label": "🔄 Refresh Web", "custom_id": "nshub_refresh_browser"},
+                    ],
+                },
+            ]
+
+        frame_bgr = self.capture_frame_fn() if (include_screenshot or active_tab == "live") else None
+        if frame_bgr is None:
+            frame_bgr = render_nshub_hud_card_bgr(
+                self.config,
+                is_active=self.controller.is_active,
+                stop_requested=self.controller.stop_requested,
+                runs=runs,
+                refills=refills,
+                last_action=last_action,
+                snap=snap,
+                active_tab=active_tab,
+                recent_logs=recent_logs,
+            )
+
+        desc = notice.strip() or "Panel UI visual NSHUB — klik tombol/dropdown di bawah untuk mengatur bot."
         return RemoteCommandResult(
             title="🎮 NSHUB · Panel Kontrol Interaktif",
             description=desc,
@@ -646,13 +753,22 @@ class DiscordRemoteBot:
             new_state = not self.controller.is_active
             self.controller.set_active(new_state, "Discord Panel")
             notice = f"Macro diubah menjadi **{'AKTIF (ON)' if new_state else 'DIJEDA (OFF)'}**."
+        elif cid == "nshub_tab_utama":
+            self._panel_tab = "utama"
+            notice = "Menampilkan tab **Utama & Battle**."
+        elif cid == "nshub_tab_akun":
+            self._panel_tab = "akun"
+            notice = "Menampilkan tab **Akun & Otomasi**."
         elif cid == "nshub_screenshot":
+            self._panel_tab = "live"
             include_ss = True
             notice = "Screenshot layar game live diperbarui."
         elif cid == "nshub_refresh_browser":
             ok = self.reload_browser_fn()
             notice = "Tab browser di-reload via CDP." if ok else "Reload tidak tersedia (bukan mode browser_cdp)."
         elif cid == "nshub_refresh_panel":
+            if self._panel_tab == "live":
+                self._panel_tab = "utama"
             notice = "Panel NSHUB diperbarui."
         elif cid == "nshub_mission" and val in MISSION_MODE_LABELS:
             self.config.mission_mode = val
@@ -663,6 +779,14 @@ class DiscordRemoteBot:
             lbl = self._cycle_attack_mode()
             self.on_config_changed()
             notice = f"Mode Attack diubah ke **{lbl}**."
+        elif cid == "nshub_cycle_max_runs":
+            cap_cycle: tuple[int | None, ...] = (None, 1, 2, 3)
+            cur_cap = self.config.max_runs
+            nxt_idx = (cap_cycle.index(cur_cap) + 1) % len(cap_cycle) if cur_cap in cap_cycle else 0
+            self.config.max_runs = cap_cycle[nxt_idx]
+            self.on_config_changed()
+            cap_lbl = "∞ (Tanpa Batas)" if self.config.max_runs is None else f"{self.config.max_runs}x"
+            notice = f"Batas Battle diubah ke **{cap_lbl}**."
         elif cid == "nshub_toggle_random":
             self.config.remaining_skills_random = not self.config.remaining_skills_random
             self.on_config_changed()
@@ -683,10 +807,47 @@ class DiscordRemoteBot:
             self.config.recruit_mode = "manual" if self.config.recruit_mode == "smart" else "smart"
             self.on_config_changed()
             notice = f"Mode Recruit: **{self.config.recruit_mode.upper()}**."
+        elif cid == "nshub_char_slot" and val.isdigit():
+            self.config.character_slot = min(6, max(1, int(val)))
+            self.on_config_changed()
+            notice = f"Slot Karakter diubah ke **Slot #{self.config.character_slot}**."
+        elif cid == "nshub_target_level" and val:
+            if val == "off":
+                self.config.target_level = None
+                notice = "Target Level dimatikan (**Tanpa Target**)."
+            elif val.isdigit():
+                self.config.target_level = max(1, min(100, int(val)))
+                notice = f"Target Level Auto-Stop diset ke **Lv {self.config.target_level}**."
+            self.on_config_changed()
+        elif cid == "nshub_toggle_login":
+            self.config.auto_login_enabled = not self.config.auto_login_enabled
+            self.on_config_changed()
+            notice = f"Auto-Login: **{'ON' if self.config.auto_login_enabled else 'OFF'}**."
+        elif cid == "nshub_toggle_crop":
+            self.config.auto_crop_game_area = not self.config.auto_crop_game_area
+            self.on_config_changed()
+            notice = f"Crop+Hemat CPU: **{'ON' if self.config.auto_crop_game_area else 'OFF'}**."
         elif cid == "nshub_toggle_shutdown":
             self.config.auto_shutdown_on_complete = not self.config.auto_shutdown_on_complete
             self.on_config_changed()
             notice = f"Auto-Shutdown: **{'ON' if self.config.auto_shutdown_on_complete else 'OFF'}**."
+        elif cid == "nshub_reset_runs":
+            if callable(self.on_reset_runs):
+                self.on_reset_runs()
+            notice = "Counter putaran misi di-reset ke **0**."
+        elif cid == "nshub_update_app":
+            if callable(self.on_update_app):
+                res = self.on_update_app()
+                ok = bool(getattr(res, "ok", False))
+                changed = bool(getattr(res, "changed", False))
+                msg = str(getattr(res, "message", "") or "Update dicek.")
+                if ok and changed and callable(self.on_restart_app):
+                    notice = f"⬆️ {msg}\nNSHUB sedang restart otomatis dalam 1.5 detik..."
+                    threading.Timer(1.5, self.on_restart_app).start()
+                else:
+                    notice = f"⬆️ {msg}"
+            else:
+                notice = "Fitur Update via Discord belum dihubungkan."
         elif cid == "nshub_stop":
             self.controller.request_stop("Discord Panel STOP")
             notice = "Permintaan **STOP TOTAL** dikirim."
@@ -719,9 +880,10 @@ class DiscordRemoteBot:
             return RemoteCommandResult(
                 title="🤖 Perintah Remote Discord — NSHUB",
                 description=(
-                    "`!panel` / `!hud` — **Buka tampilan interaktif NSHUB di Discord**\n"
+                    "`!panel` / `!hud` — **Buka tampilan visual & tombol interaktif NSHUB di Discord**\n"
                     "`!ss` / `!screenshot` — Ambil screenshot layar game live\n"
                     "`!status` — Lihat Level, XP, XP/jam, Gold/jam, ETA & setting\n"
+                    "`!roi` — Bandingkan ROI XP/jam & Gold/jam per misi/script\n"
                     "`!on` / `!off` — Nyalakan atau jeda macro\n"
                     "`!refresh` — Refresh tab browser game via CDP\n"
                     "`!mission <blacksmith|assassins|rock|cats|turkey|eudemon>` — Ganti misi\n"
@@ -762,6 +924,29 @@ class DiscordRemoteBot:
                 title=f"📊 Status Karakter — {self.config.character_name}",
                 description=self._format_status_lines(),
                 color=(0x22C55E if self.controller.is_active else 0xF59E0B),
+            )
+
+        if cmd in ("!roi", "!benchmark", "!bench"):
+            st = self.get_status_fn()
+            rows = st.get("roi_summary") or []
+            if not rows:
+                return RemoteCommandResult(
+                    title="📈 Benchmark ROI (XP/jam & Gold/jam)",
+                    description="Belum ada putaran misi yang selesai di sesi ini untuk dihitung ROI-nya.",
+                    color=0x38BDF8,
+                )
+            lines = []
+            for idx, r in enumerate(rows[:10], start=1):
+                lines.append(
+                    f"**{idx}. {r.get('profile', '-')}**\n"
+                    f"   • `{int(r.get('runs', 0))}x` selesai | Avg `{format_duration_short(r.get('avg_seconds'))}` | "
+                    f"**{int(round(float(r.get('xp_per_hour', 0.0)))):,} XP/jam** | "
+                    f"**{int(round(float(r.get('gold_per_hour', 0.0)))):,} Gold/jam**"
+                )
+            return RemoteCommandResult(
+                title="📈 Perbandingan ROI Per Misi / Script",
+                description="\n".join(lines),
+                color=0x22C55E,
             )
 
         if cmd in ("!on", "!start", "!resume"):

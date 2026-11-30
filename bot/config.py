@@ -149,6 +149,33 @@ TEMPLATE_CATALOG: tuple[TemplateCatalogItem, ...] = (
         default_check_color=True,
     ),
     TemplateCatalogItem(
+        name="team_badge_0_2",
+        title="0g1. Angka Team 0/2",
+        required=False,
+        instruction="Teks angka 0/2 di dalam ikon Team saat belum ada teman di party.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.40,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
+        name="team_badge_1_2",
+        title="0g2. Angka Team 1/2",
+        required=False,
+        instruction="Teks angka 1/2 di dalam ikon Team saat 1 teman sudah masuk party.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.40,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
+        name="team_badge_2_2",
+        title="0g3. Angka Team 2/2",
+        required=False,
+        instruction="Teks angka 2/2 di dalam ikon Team saat party penuh (2 teman).",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.40,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
         name="btn_event_turkey",
         title="1. Ikon Event Turkey (Menu Kiri)",
         required=True,
@@ -646,6 +673,24 @@ TEMPLATE_CATALOG: tuple[TemplateCatalogItem, ...] = (
         default_check_color=True,
     ),
     TemplateCatalogItem(
+        name="enemy_fierce_evil_cat",
+        title="D4. Label Nama 'Fierce Evil Cat' (Singa Biru)",
+        required=False,
+        instruction="Label nama 'Lv60 Fierce Evil Cat' di arena battle untuk aturan script per musuh.",
+        default_threshold=0.84,
+        default_brightness_tolerance=0.35,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
+        name="enemy_fierce_cat",
+        title="D5. Label Nama 'Fierce Cat' (Singa Merah)",
+        required=False,
+        instruction="Label nama 'Lv60 Fierce Cat' di arena battle untuk aturan script per musuh.",
+        default_threshold=0.86,
+        default_brightness_tolerance=0.35,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
         name="enemy_turkey",
         title="4-alt1. Kartu Musuh Turkey (Event Thanksgiving)",
         required=False,
@@ -1089,10 +1134,10 @@ class BotConfig:
     combat_priority: tuple[str, ...] = DEFAULT_COMBAT_PRIORITY
     manual_attack_override: bool = False
     manual_attack_order: tuple[str, str, str] = DEFAULT_MANUAL_ATTACK_ORDER
-    poll_interval_seconds: float = 0.025
-    click_delay_range: tuple[float, float] = (0.005, 0.015)
-    post_action_wait_seconds: float = 0.04
-    turn_action_retry_seconds: float = 0.55
+    poll_interval_seconds: float = 0.015
+    click_delay_range: tuple[float, float] = (0.002, 0.006)
+    post_action_wait_seconds: float = 0.02
+    turn_action_retry_seconds: float = 0.38
     max_battle_seconds: float | None = 600.0
     max_unknown_seconds: float | None = 180.0
     target_select_mode: str = "auto"

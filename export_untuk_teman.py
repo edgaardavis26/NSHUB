@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import zipfile
 from pathlib import Path
 
 from bot.config import BotConfig, default_templates_dict
+from bot.git_sync import VERSION_FILE_NAME, _resolve_git_binary
 
 FRIEND_EXCLUDED_TEMPLATES: frozenset[str] = frozenset(
     {
@@ -229,6 +231,31 @@ def build_friend_zip(base_dir: Path, output_zip: Path) -> tuple[Path, int]:
 
         zf.writestr(f"{prefix}/CARA_PAKAI_TEMAN.txt", CARA_PAKAI_TEMAN_TEXT.encode("utf-8"))
         count += 1
+
+        try:
+            git_bin = _resolve_git_binary()
+            sha_res = subprocess.run(
+                [git_bin, "rev-parse", "HEAD"],
+                cwd=str(base_dir),
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+            )
+            log_res = subprocess.run(
+                [git_bin, "log", "-1", "--oneline"],
+                cwd=str(base_dir),
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+            )
+            sha = sha_res.stdout.strip() if sha_res.returncode == 0 else ""
+            commit_line = log_res.stdout.strip() if log_res.returncode == 0 else ""
+            if sha:
+                ver_json = json.dumps({"sha": sha, "commit": commit_line}, indent=2, ensure_ascii=False) + "\n"
+                zf.writestr(f"{prefix}/{VERSION_FILE_NAME}", ver_json.encode("utf-8"))
+                count += 1
+        except Exception:
+            pass
 
     return output_zip, count
 

@@ -1,13 +1,33 @@
-"""Safe GitHub pull/push helpers for in-app HUD buttons and batch scripts."""
+"""Safe GitHub pull/push helpers (with Zero-Git HTTP fallback) for HUD buttons and batch scripts."""
 
 from __future__ import annotations
 
+import io
+import json
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+
+DEFAULT_GITHUB_REPO = "edgaardavis26/NSHUB"
+DEFAULT_GITHUB_BRANCH = "main"
+VERSION_FILE_NAME = ".nshub_version.json"
+HTTP_PROTECTED_PREFIXES: tuple[str, ...] = (
+    "config.json",
+    "browser_profile",
+    ".venv",
+    "logs",
+    "recordings",
+    ".git",
+    VERSION_FILE_NAME,
+    "NSHUB_UntukTeman.zip",
+)
 
 
 @dataclass(frozen=True)
@@ -119,12 +139,175 @@ def _ensure_local_config(base_dir: Path) -> None:
         shutil.copy2(example, cfg)
 
 
+def _read_local_version(base_dir: Path) -> dict[str, str]:
+    vpath = Path(base_dir) / VERSION_FILE_NAME
+    if not vpath.is_file():
+        return {}
+    try:
+        data = json.loads(vpath.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_local_version(base_dir: Path, sha: str, commit_line: str) -> None:
+    vpath = Path(base_dir) / VERSION_FILE_NAME
+    payload = {"sha": str(sha), "commit": str(commit_line)}
+    vpath.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _fetch_remote_head_http(
+    repo: str = DEFAULT_GITHUB_REPO,
+    branch: str = DEFAULT_GITHUB_BRANCH,
+    timeout: float = 12.0,
+) -> tuple[str, str]:
+    url = f"https://api.github.com/repos/{repo}/commits/{branch}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "NSHUB-Updater/1.0",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    sha = str(raw.get("sha") or "").strip()
+    commit_obj = raw.get("commit") if isinstance(raw.get("commit"), dict) else {}
+    msg = str(commit_obj.get("message") or "").strip().splitlines()[0] if commit_obj.get("message") else ""
+    commit_line = f"{sha[:7]} {msg}".strip() if sha else msg
+    if not sha:
+        raise ValueError("Respons GitHub API tidak berisi SHA commit terbaru.")
+    return sha, commit_line
+
+
+def _download_repo_zip_http(
+    repo: str = DEFAULT_GITHUB_REPO,
+    branch: str = DEFAULT_GITHUB_BRANCH,
+    timeout: float = 45.0,
+) -> bytes:
+    url = f"https://github.com/{repo}/archive/refs/heads/{branch}.zip"
+    req = urllib.request.Request(url, headers={"User-Agent": "NSHUB-Updater/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _is_safe_http_update_path(rel_posix: str) -> bool:
+    clean = (rel_posix or "").replace("\\", "/").lstrip("/")
+    if not clean or clean.startswith("../") or "/../" in f"/{clean}":
+        return False
+    norm = posixpath.normpath(clean)
+    if norm in ("", ".") or norm.startswith("..") or posixpath.isabs(norm):
+        return False
+    if "__pycache__/" in f"/{norm}/" or norm.endswith(".pyc"):
+        return False
+    for pref in HTTP_PROTECTED_PREFIXES:
+        if norm == pref or norm.startswith(f"{pref}/"):
+            return False
+    return True
+
+
+def _extract_repo_zip_safely(base_dir: Path, zip_bytes: bytes) -> tuple[int, bool]:
+    base_dir = Path(base_dir)
+    updated_files = 0
+    req_path = base_dir / "requirements.txt"
+    old_req = req_path.read_bytes() if req_path.is_file() else b""
+    req_changed = False
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            parts = info.filename.replace("\\", "/").split("/", 1)
+            if len(parts) < 2 or not parts[1]:
+                continue
+            rel = parts[1]
+            if not _is_safe_http_update_path(rel):
+                continue
+            dest = (base_dir / rel).resolve()
+            try:
+                dest.relative_to(base_dir.resolve())
+            except ValueError:
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = zf.read(info.filename)
+            if rel == "requirements.txt" and data != old_req:
+                req_changed = True
+            dest.write_bytes(data)
+            updated_files += 1
+    return updated_files, req_changed
+
+
+def _check_update_http(
+    base_dir: Path,
+    repo: str = DEFAULT_GITHUB_REPO,
+    branch: str = DEFAULT_GITHUB_BRANCH,
+) -> UpdateCheckResult:
+    try:
+        sha, commit_line = _fetch_remote_head_http(repo=repo, branch=branch)
+    except Exception as exc:
+        return UpdateCheckResult(available=False, error=str(exc))
+    local_sha = str(_read_local_version(base_dir).get("sha") or "").strip()
+    if local_sha != sha:
+        return UpdateCheckResult(available=True, behind_count=1, latest_commit=commit_line)
+    return UpdateCheckResult(available=False, behind_count=0, latest_commit=commit_line)
+
+
+def _pull_latest_http(
+    base_dir: Path,
+    *,
+    install_requirements: bool = True,
+    repo: str = DEFAULT_GITHUB_REPO,
+    branch: str = DEFAULT_GITHUB_BRANCH,
+) -> GitSyncResult:
+    base_dir = Path(base_dir)
+    try:
+        sha, commit_line = _fetch_remote_head_http(repo=repo, branch=branch)
+    except Exception as exc:
+        return GitSyncResult(
+            ok=False,
+            changed=False,
+            message=f"Gagal mengecek update langsung dari GitHub:\n{exc}",
+        )
+
+    local_sha = str(_read_local_version(base_dir).get("sha") or "").strip()
+    if local_sha == sha and (base_dir / "run_bot.py").is_file():
+        return GitSyncResult(
+            ok=True,
+            changed=False,
+            message="Sudah memakai versi terbaru (tanpa Git).",
+            commit_line=commit_line,
+        )
+
+    try:
+        zip_bytes = _download_repo_zip_http(repo=repo, branch=branch)
+        updated_files, req_changed = _extract_repo_zip_safely(base_dir, zip_bytes)
+    except Exception as exc:
+        return GitSyncResult(
+            ok=False,
+            changed=False,
+            message=f"Gagal mengunduh update langsung dari GitHub:\n{exc}",
+        )
+
+    _ensure_local_config(base_dir)
+    _write_local_version(base_dir, sha, commit_line)
+
+    if install_requirements and req_changed and (base_dir / "requirements.txt").is_file():
+        _run_cmd([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"], base_dir, timeout=180.0)
+
+    return GitSyncResult(
+        ok=True,
+        changed=True,
+        message=f"Update terbaru berhasil diunduh langsung dari GitHub ({updated_files} file, tanpa Git)!",
+        commit_line=commit_line,
+    )
+
+
 def check_update_available(base_dir: Path) -> UpdateCheckResult:
-    """Non-destructively fetch remote metadata and report if origin is ahead of HEAD."""
+    """Non-destructively check updates via Git, or Zero-Git HTTP fallback when Git/.git is absent."""
     base_dir = Path(base_dir)
     err = _ensure_git_ready(base_dir)
     if err is not None:
-        return UpdateCheckResult(available=False, error=err)
+        return _check_update_http(base_dir)
 
     branch = _current_branch(base_dir)
     try:
@@ -150,11 +333,11 @@ def check_update_available(base_dir: Path) -> UpdateCheckResult:
 
 
 def pull_latest_from_github(base_dir: Path, *, install_requirements: bool = True) -> GitSyncResult:
-    """Pull latest updates from GitHub without overwriting local config.json."""
+    """Pull latest updates from GitHub via Git or Zero-Git HTTP without overwriting config.json."""
     base_dir = Path(base_dir)
     err = _ensure_git_ready(base_dir)
     if err is not None:
-        return GitSyncResult(ok=False, changed=False, message=err)
+        return _pull_latest_http(base_dir, install_requirements=install_requirements)
 
     branch = _current_branch(base_dir)
     if not _remote_branch_exists(base_dir, branch):

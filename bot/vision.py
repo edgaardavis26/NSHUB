@@ -266,7 +266,7 @@ class TemplateMatcher:
             ):
                 cres = cv2.matchTemplate(half_gray, template.coarse_gray, cv2.TM_CCOEFF_NORMED)
                 coarse_thresh = max(0.30, template.spec.threshold - 0.30)
-                work = cres.copy()
+                work = cres
                 sup_x = max(6, template.coarse_gray.shape[1] // 2)
                 sup_y = max(6, template.coarse_gray.shape[0] // 2)
                 best_res: MatchResult | None = None
