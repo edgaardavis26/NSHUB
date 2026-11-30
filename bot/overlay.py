@@ -1,19 +1,40 @@
-"""Always-on-top floating ON/OFF toggle HUD with Mission, Level-Filtered 2-Friend Recruit, and Target-Level dropdowns."""
+"""Always-on-top Modern Gaming HUD with Unified Mission, Target Box, Monitor, Char Slot, Universal Combat & Discord controls."""
 
 from __future__ import annotations
 
 import queue
+from pathlib import Path
 import threading
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 from typing import TYPE_CHECKING, Callable
 
+from bot.combat_script import (
+    ensure_default_combat_scripts,
+    format_script_preview,
+    list_combat_scripts,
+    parse_combat_script,
+    sanitize_script_filename,
+    save_combat_script_file,
+)
+
 from bot.config import (
     DEFAULT_MANUAL_ATTACK_ORDER,
+    DEFAULT_PRIORITY_SKILLS,
+    DEFAULT_UNIVERSAL_JUTSU_PRIORITY,
+    DEFAULT_UNIVERSAL_TALENT_PRIORITY,
+    EUDEMON_MONSTERS,
     MANUAL_ATTACK_LABELS,
     MANUAL_ATTACK_OPTIONS,
     MISSION_MODE_LABELS,
     MISSION_MODES,
+    PRIORITY_SKILL_CHOICES,
+    THANKSGIVING_ENEMIES,
+    UNIVERSAL_JUTSU_CHOICES,
+    UNIVERSAL_TALENT_CHOICES,
+    normalize_eudemon_monster,
+    normalize_priority_skill,
+    normalize_thanksgiving_enemy,
 )
 from bot.git_sync import GitSyncResult
 from bot.progress import (
@@ -29,9 +50,18 @@ if TYPE_CHECKING:
 PLACEHOLDER_F1 = "-- Pilih Teman 1 --"
 PLACEHOLDER_F2 = "-- Pilih Teman 2 --"
 
+_BG_ROOT = "#090e1a"
+_BG_CARD = "#111a2e"
+_BG_SUB = "#18233c"
+_BORDER_CARD = "#243456"
+_FG_PRIMARY = "#f1f5f9"
+_FG_MUTED = "#94a3b8"
+_FG_GOLD = "#fbbf24"
+_FG_CYAN = "#38bdf8"
+
 
 class MacroToggleHUD:
-    """Compact always-on-top floating control panel with live dropdowns, validation & ETA stats."""
+    """Compact always-on-top Modern Gaming HUD unifying NSHUB + Thanksgiving + Eudemon features."""
 
     def __init__(
         self,
@@ -51,6 +81,18 @@ class MacroToggleHUD:
         on_scan_friends: Callable[[], tuple[int | None, list[FriendCard]]] | None = None,
         mission_mode: str = "turkey_pumpkin",
         on_toggle_mission: Callable[[str], None] | None = None,
+        thanksgiving_enemy: str = "pumpkin",
+        eudemon_monster: str = "kamaitachi",
+        on_select_thanksgiving_enemy: Callable[[str], None] | None = None,
+        on_select_eudemon_monster: Callable[[str], None] | None = None,
+        on_select_max_runs: Callable[[int | None], None] | None = None,
+        on_reset_runs: Callable[[], None] | None = None,
+        monitor_choices: list[tuple[int, str]] | None = None,
+        selected_monitor_index: int = 0,
+        browser_maximized: bool = False,
+        on_select_monitor: Callable[[int, bool], None] | None = None,
+        character_slot: int = 1,
+        on_select_character_slot: Callable[[int], None] | None = None,
         target_level: int | None = None,
         on_change_target_level: Callable[[int | None], None] | None = None,
         discord_webhook_url: str = "",
@@ -71,6 +113,19 @@ class MacroToggleHUD:
         manual_attack_override: bool = False,
         manual_attack_order: tuple[str, str, str] = DEFAULT_MANUAL_ATTACK_ORDER,
         on_change_manual_attack: Callable[[bool, tuple[str, str, str]], None] | None = None,
+        combat_script_file: str = "default.md",
+        combat_scripts_dir: Path | None = None,
+        on_change_combat_script: Callable[[str], None] | None = None,
+        combat_skill_mode: str = "classic",
+        priority_skills: tuple[str, str, str] = DEFAULT_PRIORITY_SKILLS,
+        universal_use_jutsu: bool = True,
+        universal_use_talent: bool = True,
+        universal_jutsu_priority: tuple[str, str, str] = DEFAULT_UNIVERSAL_JUTSU_PRIORITY,
+        universal_talent_priority: tuple[str, str, str] = DEFAULT_UNIVERSAL_TALENT_PRIORITY,
+        remaining_skills_random: bool = True,
+        interleave_talent_basic: bool = True,
+        smart_hp_cp_awareness: bool = True,
+        on_change_universal_combat: Callable[[dict[str, object]], None] | None = None,
         auto_shutdown_on_complete: bool = False,
         on_toggle_auto_shutdown: Callable[[bool], None] | None = None,
         on_abort_shutdown: Callable[[], bool] | None = None,
@@ -101,6 +156,18 @@ class MacroToggleHUD:
         self.on_scan_friends = on_scan_friends
         self.mission_mode = mission_mode
         self.on_toggle_mission = on_toggle_mission
+        self.thanksgiving_enemy = normalize_thanksgiving_enemy(thanksgiving_enemy)
+        self.eudemon_monster = normalize_eudemon_monster(eudemon_monster)
+        self.on_select_thanksgiving_enemy = on_select_thanksgiving_enemy
+        self.on_select_eudemon_monster = on_select_eudemon_monster
+        self.on_select_max_runs = on_select_max_runs
+        self.on_reset_runs = on_reset_runs
+        self._monitor_choices = list(monitor_choices) if monitor_choices else [(0, "Layar 1 (Utama)")]
+        self._selected_monitor_index = max(0, min(int(selected_monitor_index), len(self._monitor_choices) - 1))
+        self._browser_maximized = bool(browser_maximized)
+        self.on_select_monitor = on_select_monitor
+        self._character_slot = min(6, max(1, int(character_slot)))
+        self.on_select_character_slot = on_select_character_slot
         self.target_level = target_level
         self.on_change_target_level = on_change_target_level
         self.discord_webhook_url = discord_webhook_url
@@ -125,6 +192,35 @@ class MacroToggleHUD:
             manual_attack_order if len(manual_attack_order) == 3 else DEFAULT_MANUAL_ATTACK_ORDER
         )
         self.on_change_manual_attack = on_change_manual_attack
+        self.combat_scripts_dir: Path = (
+            Path(combat_scripts_dir)
+            if combat_scripts_dir is not None
+            else (Path(__file__).resolve().parent.parent / "combat_scripts")
+        )
+        ensure_default_combat_scripts(self.combat_scripts_dir)
+        self.combat_script_file = (combat_script_file or "default.md").strip() or "default.md"
+        self.on_change_combat_script = on_change_combat_script
+        self._script_editor_win: tk.Toplevel | None = None
+        self._script_preview_after_id: str | None = None
+        self.combat_skill_mode = combat_skill_mode if combat_skill_mode in ("classic", "universal") else "classic"
+        norm_prios = [normalize_priority_skill(c) for c in tuple(priority_skills)[:3]]
+        while len(norm_prios) < 3:
+            norm_prios.append(DEFAULT_PRIORITY_SKILLS[len(norm_prios)])
+        self.priority_skills: tuple[str, str, str] = (norm_prios[0], norm_prios[1], norm_prios[2])
+        self.universal_use_jutsu = bool(universal_use_jutsu)
+        self.universal_use_talent = bool(universal_use_talent)
+        j_prios = [normalize_priority_skill(c) for c in tuple(universal_jutsu_priority)[:3]]
+        while len(j_prios) < 3:
+            j_prios.append(DEFAULT_UNIVERSAL_JUTSU_PRIORITY[len(j_prios)])
+        self.universal_jutsu_priority: tuple[str, str, str] = (j_prios[0], j_prios[1], j_prios[2])
+        t_prios = [normalize_priority_skill(c) for c in tuple(universal_talent_priority)[:3]]
+        while len(t_prios) < 3:
+            t_prios.append(DEFAULT_UNIVERSAL_TALENT_PRIORITY[len(t_prios)])
+        self.universal_talent_priority: tuple[str, str, str] = (t_prios[0], t_prios[1], t_prios[2])
+        self.remaining_skills_random = bool(remaining_skills_random)
+        self.interleave_talent_basic = bool(interleave_talent_basic)
+        self.smart_hp_cp_awareness = bool(smart_hp_cp_awareness)
+        self.on_change_universal_combat = on_change_universal_combat
         self.auto_shutdown_on_complete = bool(auto_shutdown_on_complete)
         self.on_toggle_auto_shutdown = on_toggle_auto_shutdown
         self.on_abort_shutdown = on_abort_shutdown
@@ -145,15 +241,18 @@ class MacroToggleHUD:
         self.on_git_upload = on_git_upload
         self.on_restart_app = on_restart_app
         self._git_busy: bool = False
+        self._password_visible: bool = False
         self.require_friend_selection = require_friend_selection
 
         self.root = tk.Tk()
-        self.root.title("Ninja Saga Smart Macro")
+        self.root.title("NSHUB · Ninja Saga Unified Smart Macro")
         self.root.attributes("-topmost", True)
         self.root.resizable(False, False)
         self.root.geometry(position)
-        self.root.configure(bg="#0f172a")
+        self.root.configure(bg=_BG_ROOT)
         self.root.protocol("WM_DELETE_WINDOW", self._on_stop)
+
+        self._configure_ttk_styles()
 
         self._last_runs = 0
         self._last_refills = 0
@@ -163,14 +262,39 @@ class MacroToggleHUD:
         self._eligible_cards: list[FriendCard] = list(eligible_friends or [])
         self._log_queue: queue.Queue[str] = queue.Queue(maxsize=400)
 
+        # Gold top accent bar
+        tk.Frame(self.root, bg=_FG_GOLD, height=3).pack(fill=tk.X)
+
+        # Header + live badge
+        header_row = tk.Frame(self.root, bg=_BG_ROOT)
+        header_row.pack(fill=tk.X, padx=10, pady=(6, 2))
+        tk.Label(
+            header_row,
+            text="NSHUB · SMART MACRO",
+            bg=_BG_ROOT,
+            fg=_FG_GOLD,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side=tk.LEFT)
+        self.live_badge = tk.Label(
+            header_row,
+            text="● DIJEDA",
+            bg=_BG_SUB,
+            fg=_FG_GOLD,
+            font=("Segoe UI", 7, "bold"),
+            padx=6,
+            pady=1,
+        )
+        self.live_badge.pack(side=tk.RIGHT)
+
         self.header_lbl = tk.Label(
             self.root,
             text=mission_name,
-            bg="#0f172a",
-            fg="#e2e8f0",
+            bg=_BG_ROOT,
+            fg=_FG_PRIMARY,
             font=("Segoe UI", 9, "bold"),
-            padx=12,
-            pady=4,
+            padx=10,
+            pady=1,
+            anchor=tk.W,
         )
         self.header_lbl.pack(fill=tk.X)
 
@@ -178,38 +302,44 @@ class MacroToggleHUD:
             self.root,
             text="",
             command=self._on_toggle,
-            font=("Segoe UI", 11, "bold"),
+            font=("Segoe UI", 10, "bold"),
             fg="#ffffff",
             relief=tk.FLAT,
             cursor="hand2",
-            padx=12,
-            pady=7,
-            width=34,
+            padx=10,
+            pady=6,
+            width=36,
         )
-        self.toggle_btn.pack(padx=10, pady=(2, 4))
+        self.toggle_btn.pack(fill=tk.X, padx=10, pady=(4, 2))
 
         self.error_lbl = tk.Label(
             self.root,
             text="",
-            bg="#0f172a",
+            bg=_BG_ROOT,
             fg="#f87171",
             font=("Segoe UI", 8, "bold"),
-            wraplength=330,
+            wraplength=360,
             justify=tk.LEFT,
         )
         self.error_lbl.pack(fill=tk.X, padx=10, pady=(0, 2))
 
-        # --- Row 1: Dropdown Pilihan Misi (Extensible) ---
-        row_mission = tk.Frame(self.root, bg="#0f172a")
-        row_mission.pack(fill=tk.X, padx=10, pady=(0, 4))
+        # --- Compact 3-Tab Notebook ---
+        self.notebook = ttk.Notebook(self.root, style="Nshub.TNotebook")
+        self.notebook.pack(fill=tk.X, padx=10, pady=(2, 4))
+
+        tab_main = tk.Frame(self.notebook, bg=_BG_CARD, padx=8, pady=6)
+        tab_auto = tk.Frame(self.notebook, bg=_BG_CARD, padx=8, pady=6)
+        tab_discord = tk.Frame(self.notebook, bg=_BG_CARD, padx=8, pady=6)
+        self.notebook.add(tab_main, text="  Utama & Battle  ")
+        self.notebook.add(tab_auto, text="  Akun & Otomasi  ")
+        self.notebook.add(tab_discord, text="  Discord  ")
+
+        # ==================== TAB 1: UTAMA & BATTLE ====================
+        # 1. Mission dropdown
+        row_mission = tk.Frame(tab_main, bg=_BG_CARD)
+        row_mission.pack(fill=tk.X, pady=(0, 4))
         tk.Label(
-            row_mission,
-            text="Misi:",
-            bg="#0f172a",
-            fg="#cbd5e1",
-            font=("Segoe UI", 8, "bold"),
-            width=8,
-            anchor=tk.W,
+            row_mission, text="Misi:", bg=_BG_CARD, fg=_FG_CYAN, font=("Segoe UI", 8, "bold"), width=8, anchor=tk.W
         ).pack(side=tk.LEFT)
         self._mode_label_to_key = {MISSION_MODE_LABELS[k]: k for k in MISSION_MODES}
         self.mission_var = tk.StringVar(
@@ -220,14 +350,107 @@ class MacroToggleHUD:
             textvariable=self.mission_var,
             values=[MISSION_MODE_LABELS[k] for k in MISSION_MODES],
             state="readonly",
-            width=31,
+            width=30,
         )
         self.mission_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.mission_combo.bind("<<ComboboxSelected>>", self._on_mission_selected)
 
-        # --- Row 2: Auto-Recruit ON/OFF + Smart/Manual Mode + Scan Teman ---
-        row_rec_hdr = tk.Frame(self.root, bg="#0f172a")
-        row_rec_hdr.pack(fill=tk.X, padx=10, pady=(2, 3))
+        # 1b. Contextual Sub-Target (Thanksgiving 5 bosses OR Eudemon 10 monsters)
+        self.row_subtarget = tk.Frame(tab_main, bg=_BG_CARD)
+        self.subtarget_lbl = tk.Label(
+            self.row_subtarget, text="Bos:", bg=_BG_CARD, fg=_FG_GOLD, font=("Segoe UI", 8, "bold"), width=8, anchor=tk.W
+        )
+        self.subtarget_lbl.pack(side=tk.LEFT)
+        self._tg_label_to_key = {lbl: key for key, lbl, _t, _idx in THANKSGIVING_ENEMIES}
+        self._tg_key_to_label = {key: lbl for key, lbl, _t, _idx in THANKSGIVING_ENEMIES}
+        self._eud_label_to_key = {lbl: key for key, lbl, _t, _pg, _r in EUDEMON_MONSTERS}
+        self._eud_key_to_label = {key: lbl for key, lbl, _t, _pg, _r in EUDEMON_MONSTERS}
+        self.subtarget_var = tk.StringVar()
+        self.subtarget_combo = ttk.Combobox(
+            self.row_subtarget,
+            textvariable=self.subtarget_var,
+            state="readonly",
+            width=30,
+        )
+        self.subtarget_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.subtarget_combo.bind("<<ComboboxSelected>>", self._on_subtarget_selected)
+
+        # 1c. Kotak Battle (1x / 2x / 3x / ∞) + 3 Progress Boxes + Reset
+        row_runs = tk.Frame(tab_main, bg=_BG_CARD)
+        row_runs.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(
+            row_runs, text="Battle:", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold"), width=8, anchor=tk.W
+        ).pack(side=tk.LEFT)
+        self.run_cap_btns: dict[int | None, tk.Button] = {}
+        for cap_val, cap_lbl in ((1, "1x"), (2, "2x"), (3, "3x"), (None, "∞")):
+            btn = tk.Button(
+                row_runs,
+                text=cap_lbl,
+                command=(lambda v=cap_val: self._on_select_run_cap(v)),
+                font=("Segoe UI", 7, "bold"),
+                fg="#ffffff",
+                relief=tk.FLAT,
+                cursor="hand2",
+                padx=5,
+                pady=1,
+            )
+            btn.pack(side=tk.LEFT, padx=(0, 2))
+            self.run_cap_btns[cap_val] = btn
+
+        self.run_boxes: list[tk.Label] = []
+        for idx in range(1, 4):
+            box = tk.Label(
+                row_runs,
+                text=str(idx),
+                bg=_BG_SUB,
+                fg=_FG_MUTED,
+                font=("Segoe UI", 7, "bold"),
+                width=2,
+                pady=1,
+                relief=tk.SOLID,
+                bd=1,
+            )
+            box.pack(side=tk.LEFT, padx=(3 if idx == 1 else 2, 0))
+            self.run_boxes.append(box)
+
+        tk.Button(
+            row_runs,
+            text="Reset",
+            command=self._on_reset_runs_clicked,
+            bg="#334155",
+            activebackground="#475569",
+            fg="#e2e8f0",
+            font=("Segoe UI", 7, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=5,
+            pady=1,
+        ).pack(side=tk.RIGHT)
+
+        # 2. Target Level (Auto-Stop)
+        row_level = tk.Frame(tab_main, bg=_BG_CARD)
+        row_level.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(
+            row_level, text="Target Lv:", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold"), width=8, anchor=tk.W
+        ).pack(side=tk.LEFT)
+        level_choices = ["Tanpa Target"] + [f"Lv {lv}" for lv in range(45, 86)]
+        self.target_lv_var = tk.StringVar(
+            value=f"Lv {target_level}" if target_level is not None else "Tanpa Target"
+        )
+        self.target_lv_combo = ttk.Combobox(
+            row_level, textvariable=self.target_lv_var, values=level_choices, state="normal", width=13
+        )
+        self.target_lv_combo.pack(side=tk.LEFT, padx=(0, 6))
+        self.target_lv_combo.bind("<<ComboboxSelected>>", self._on_target_level_changed)
+        self.target_lv_combo.bind("<Return>", self._on_target_level_changed)
+        self.target_lv_combo.bind("<FocusOut>", self._on_target_level_changed)
+        tk.Label(
+            row_level, text="(Auto-Stop saat capai)", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 7)
+        ).pack(side=tk.LEFT)
+
+        # 3. Auto-Recruit ON/OFF + Smart/Manual + Scan + Teman 1/2
+        row_rec_hdr = tk.Frame(tab_main, bg=_BG_CARD)
+        row_rec_hdr.pack(fill=tk.X, pady=(0, 3))
         self.recruit_btn = tk.Button(
             row_rec_hdr,
             text="",
@@ -236,12 +459,11 @@ class MacroToggleHUD:
             fg="#ffffff",
             relief=tk.FLAT,
             cursor="hand2",
-            padx=6,
+            padx=5,
             pady=2,
-            width=12,
+            width=11,
         )
         self.recruit_btn.pack(side=tk.LEFT, padx=(0, 4))
-
         self.recruit_mode_btn = tk.Button(
             row_rec_hdr,
             text="",
@@ -250,12 +472,11 @@ class MacroToggleHUD:
             fg="#ffffff",
             relief=tk.FLAT,
             cursor="hand2",
-            padx=6,
+            padx=5,
             pady=2,
-            width=16,
+            width=17,
         )
         self.recruit_mode_btn.pack(side=tk.LEFT, padx=(0, 4))
-
         self.scan_btn = tk.Button(
             row_rec_hdr,
             text="Scan",
@@ -271,197 +492,418 @@ class MacroToggleHUD:
         )
         self.scan_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # --- Row 2b & 2c: 2 Dropdown Pilihan Nama Teman (Filter Level <= Levelku) ---
         default_choices = self._build_friend_dropdown_values()
         f1_init = PLACEHOLDER_F1 if require_friend_selection else (recruit_friends[0] if len(recruit_friends) >= 1 else PLACEHOLDER_F1)
         f2_init = PLACEHOLDER_F2 if require_friend_selection else (recruit_friends[1] if len(recruit_friends) >= 2 else PLACEHOLDER_F2)
 
-        row_f1 = tk.Frame(self.root, bg="#0f172a")
-        row_f1.pack(fill=tk.X, padx=10, pady=(0, 3))
+        row_friends = tk.Frame(tab_main, bg=_BG_CARD)
+        row_friends.pack(fill=tk.X, pady=(0, 4))
         tk.Label(
-            row_f1,
-            text="Teman 1:",
-            bg="#0f172a",
-            fg="#cbd5e1",
-            font=("Segoe UI", 8, "bold"),
-            width=8,
-            anchor=tk.W,
+            row_friends, text="Teman:", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold"), width=8, anchor=tk.W
         ).pack(side=tk.LEFT)
         self.friend1_var = tk.StringVar(value=f1_init)
         self.friend1_combo = ttk.Combobox(
-            row_f1,
-            textvariable=self.friend1_var,
-            values=default_choices,
-            state="normal",
-            width=31,
+            row_friends, textvariable=self.friend1_var, values=default_choices, state="normal", width=12
         )
-        self.friend1_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.friend1_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         self.friend1_combo.bind("<<ComboboxSelected>>", self._on_friends_changed)
         self.friend1_combo.bind("<Return>", self._on_friends_changed)
         self.friend1_combo.bind("<FocusOut>", self._on_friends_changed)
 
-        row_f2 = tk.Frame(self.root, bg="#0f172a")
-        row_f2.pack(fill=tk.X, padx=10, pady=(0, 4))
-        tk.Label(
-            row_f2,
-            text="Teman 2:",
-            bg="#0f172a",
-            fg="#cbd5e1",
-            font=("Segoe UI", 8, "bold"),
-            width=8,
-            anchor=tk.W,
-        ).pack(side=tk.LEFT)
         self.friend2_var = tk.StringVar(value=f2_init)
         self.friend2_combo = ttk.Combobox(
-            row_f2,
-            textvariable=self.friend2_var,
-            values=default_choices,
-            state="normal",
-            width=31,
+            row_friends, textvariable=self.friend2_var, values=default_choices, state="normal", width=12
         )
         self.friend2_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.friend2_combo.bind("<<ComboboxSelected>>", self._on_friends_changed)
         self.friend2_combo.bind("<Return>", self._on_friends_changed)
         self.friend2_combo.bind("<FocusOut>", self._on_friends_changed)
 
-        # --- Row 3: Dropdown Target Level (Auto-Stop) ---
-        row_level = tk.Frame(self.root, bg="#0f172a")
-        row_level.pack(fill=tk.X, padx=10, pady=(0, 6))
-        tk.Label(
-            row_level,
-            text="Target:",
-            bg="#0f172a",
-            fg="#cbd5e1",
-            font=("Segoe UI", 8, "bold"),
-            width=8,
-            anchor=tk.W,
-        ).pack(side=tk.LEFT)
-        level_choices = ["Tanpa Target"] + [f"Lv {lv}" for lv in range(45, 86)]
-        self.target_lv_var = tk.StringVar(
-            value=f"Lv {target_level}" if target_level is not None else "Tanpa Target"
-        )
-        self.target_lv_combo = ttk.Combobox(
-            row_level,
-            textvariable=self.target_lv_var,
-            values=level_choices,
-            state="normal",
-            width=15,
-        )
-        self.target_lv_combo.pack(side=tk.LEFT, padx=(0, 6))
-        self.target_lv_combo.bind("<<ComboboxSelected>>", self._on_target_level_changed)
-        self.target_lv_combo.bind("<Return>", self._on_target_level_changed)
-        self.target_lv_combo.bind("<FocusOut>", self._on_target_level_changed)
-
-        tk.Label(
-            row_level,
-            text="(Auto-Stop saat tercapai)",
-            bg="#0f172a",
-            fg="#94a3b8",
-            font=("Segoe UI", 8),
-        ).pack(side=tk.LEFT)
-
-        # --- Row 3b & 3c: Toggle Preferensi Attack (Sesuai Script vs Manual Slot 1-8 / Attack Biasa) ---
-        row_atk_hdr = tk.Frame(self.root, bg="#0f172a")
-        row_atk_hdr.pack(fill=tk.X, padx=10, pady=(0, 3))
+        # 4. Attack / Skill Mode (SCRIPT vs MANUAL Slot 1-8 vs UNIVERSAL 8 Basic + 3 Talent)
+        row_atk_hdr = tk.Frame(tab_main, bg=_BG_CARD)
+        row_atk_hdr.pack(fill=tk.X, pady=(0, 3))
         self.attack_mode_btn = tk.Button(
             row_atk_hdr,
             text="",
-            command=self._on_toggle_attack_mode,
+            command=self._on_cycle_attack_mode,
             font=("Segoe UI", 8, "bold"),
             fg="#ffffff",
             relief=tk.FLAT,
             cursor="hand2",
             padx=6,
             pady=2,
-            width=26,
+            width=34,
         )
-        self.attack_mode_btn.pack(side=tk.LEFT, padx=(0, 6))
-        tk.Label(
-            row_atk_hdr,
-            text="(Urutan 1 -> 2 -> 3)",
-            bg="#0f172a",
-            fg="#94a3b8",
-            font=("Segoe UI", 8),
-        ).pack(side=tk.LEFT)
+        self.attack_mode_btn.pack(fill=tk.X)
 
-        row_atk_picks = tk.Frame(self.root, bg="#0f172a")
-        row_atk_picks.pack(fill=tk.X, padx=10, pady=(0, 6))
+        # Attack contextual detail container (SCRIPT preset vs MANUAL vs UNIVERSAL)
+        self.atk_detail_holder = tk.Frame(tab_main, bg=_BG_CARD)
+        self.atk_detail_holder.pack(fill=tk.X)
+
+        # Script Preset (.md) selector + Edit Script button
+        self.row_atk_script = tk.Frame(self.atk_detail_holder, bg=_BG_CARD)
+        tk.Label(
+            self.row_atk_script, text="Script:", bg=_BG_CARD, fg=_FG_CYAN, font=("Segoe UI", 8, "bold"), width=8, anchor=tk.W
+        ).pack(side=tk.LEFT)
+        script_choices = list_combat_scripts(self.combat_scripts_dir) or [self.combat_script_file]
+        if self.combat_script_file not in script_choices:
+            script_choices.insert(0, self.combat_script_file)
+        self.script_var = tk.StringVar(value=self.combat_script_file)
+        self.script_combo = ttk.Combobox(
+            self.row_atk_script, textvariable=self.script_var, values=script_choices, state="readonly", width=18
+        )
+        self.script_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        self.script_combo.bind("<<ComboboxSelected>>", self._on_script_selected)
+        self.edit_script_btn = tk.Button(
+            self.row_atk_script,
+            text="Edit Script",
+            command=self._open_script_editor,
+            bg="#0284c7",
+            activebackground="#0369a1",
+            fg="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=7,
+            pady=1,
+        )
+        self.edit_script_btn.pack(side=tk.RIGHT)
+
+        # Manual Slot 1-8 row
+        self.row_atk_manual = tk.Frame(self.atk_detail_holder, bg=_BG_CARD)
         self._atk_label_to_key = {MANUAL_ATTACK_LABELS[k]: k for k in MANUAL_ATTACK_OPTIONS}
         atk_choices = [MANUAL_ATTACK_LABELS[k] for k in MANUAL_ATTACK_OPTIONS]
         self.atk_vars: list[tk.StringVar] = []
         self.atk_combos: list[ttk.Combobox] = []
         for idx in range(3):
             tk.Label(
-                row_atk_picks,
-                text=f"A{idx + 1}:",
-                bg="#0f172a",
-                fg="#cbd5e1",
-                font=("Segoe UI", 8, "bold"),
+                self.row_atk_manual, text=f"A{idx + 1}:", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 8, "bold")
             ).pack(side=tk.LEFT, padx=(0 if idx == 0 else 4, 2))
             init_key = self.manual_attack_order[idx]
             var = tk.StringVar(value=MANUAL_ATTACK_LABELS.get(init_key, "Attack Biasa"))
             combo = ttk.Combobox(
-                row_atk_picks,
-                textvariable=var,
-                values=atk_choices,
-                state="readonly",
-                width=10,
+                self.row_atk_manual, textvariable=var, values=atk_choices, state="readonly", width=9
             )
             combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
             combo.bind("<<ComboboxSelected>>", self._on_manual_attack_changed)
             self.atk_vars.append(var)
             self.atk_combos.append(combo)
 
-        # --- Row 4a & 4b: Discord Webhook URL, Interval (Menit), & Test Webhook ---
-        row_wh = tk.Frame(self.root, bg="#0f172a")
-        row_wh.pack(fill=tk.X, padx=10, pady=(0, 3))
-        tk.Label(
-            row_wh,
-            text="Webhook:",
-            bg="#0f172a",
-            fg="#cbd5e1",
+        # Universal 8 Jutsu (AT1-AT8 / Attack Biasa) + Random / Talent / HP-CP Smart checkboxes
+        self.row_atk_universal = tk.Frame(self.atk_detail_holder, bg=_BG_CARD)
+        self._univ_j_label_to_code = {lbl: code for code, lbl in UNIVERSAL_JUTSU_CHOICES}
+        self._univ_j_code_to_label = {code: lbl for code, lbl in UNIVERSAL_JUTSU_CHOICES}
+        j_labels = [lbl for _code, lbl in UNIVERSAL_JUTSU_CHOICES]
+
+        row_univ_j = tk.Frame(self.row_atk_universal, bg=_BG_CARD)
+        row_univ_j.pack(fill=tk.X, pady=(0, 3))
+        self.univ_use_jutsu_var = tk.BooleanVar(value=self.universal_use_jutsu)
+        tk.Checkbutton(
+            row_univ_j,
+            text="Jutsu:",
+            variable=self.univ_use_jutsu_var,
+            command=self._on_universal_combat_changed,
+            bg=_BG_CARD,
+            fg=_FG_CYAN,
+            selectcolor=_BG_SUB,
+            activebackground=_BG_CARD,
+            activeforeground=_FG_CYAN,
             font=("Segoe UI", 8, "bold"),
-            width=8,
+            cursor="hand2",
+            width=7,
             anchor=tk.W,
         ).pack(side=tk.LEFT)
+        self.univ_j_vars: list[tk.StringVar] = []
+        self.univ_j_combos: list[ttk.Combobox] = []
+        for idx in range(3):
+            code = self.universal_jutsu_priority[idx]
+            var = tk.StringVar(
+                value=self._univ_j_code_to_label.get(
+                    code, self._univ_j_code_to_label.get("B_ANY", "Auto (AT1-AT8)")
+                )
+            )
+            combo = ttk.Combobox(
+                row_univ_j, textvariable=var, values=j_labels, state="readonly", width=7
+            )
+            combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2 if idx > 0 else 0, 0))
+            combo.bind("<<ComboboxSelected>>", self._on_universal_combat_changed)
+            self.univ_j_vars.append(var)
+            self.univ_j_combos.append(combo)
+
+        row_univ_opts = tk.Frame(self.row_atk_universal, bg=_BG_CARD)
+        row_univ_opts.pack(fill=tk.X)
+        self.univ_random_var = tk.BooleanVar(value=self.remaining_skills_random)
+        self.univ_use_talent_var = tk.BooleanVar(value=self.universal_use_talent)
+        self.univ_hpcp_var = tk.BooleanVar(value=self.smart_hp_cp_awareness)
+        for text_lbl, bvar in (
+            ("Random", self.univ_random_var),
+            ("Talent", self.univ_use_talent_var),
+            ("HP/CP Smart", self.univ_hpcp_var),
+        ):
+            tk.Checkbutton(
+                row_univ_opts,
+                text=text_lbl,
+                variable=bvar,
+                command=self._on_universal_combat_changed,
+                bg=_BG_CARD,
+                fg=_FG_PRIMARY,
+                selectcolor=_BG_SUB,
+                activebackground=_BG_CARD,
+                activeforeground=_FG_PRIMARY,
+                font=("Segoe UI", 7, "bold"),
+                cursor="hand2",
+            ).pack(side=tk.LEFT, padx=(0, 6))
+
+        # 5. Monitor Browser & Maximized
+        row_mon = tk.Frame(tab_main, bg=_BG_CARD)
+        row_mon.pack(fill=tk.X, pady=(4, 0))
+        tk.Label(
+            row_mon, text="Monitor:", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold"), width=8, anchor=tk.W
+        ).pack(side=tk.LEFT)
+        mon_labels = [lbl for _idx, lbl in self._monitor_choices]
+        self.monitor_var = tk.StringVar(value=mon_labels[self._selected_monitor_index])
+        self.monitor_combo = ttk.Combobox(
+            row_mon, textvariable=self.monitor_var, values=mon_labels, state="readonly", width=21
+        )
+        self.monitor_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        self.monitor_combo.bind("<<ComboboxSelected>>", self._on_monitor_changed)
+
+        self.max_browser_var = tk.BooleanVar(value=self._browser_maximized)
+        tk.Checkbutton(
+            row_mon,
+            text="Max",
+            variable=self.max_browser_var,
+            command=self._on_monitor_changed,
+            bg=_BG_CARD,
+            fg=_FG_CYAN,
+            selectcolor=_BG_SUB,
+            activebackground=_BG_CARD,
+            activeforeground=_FG_CYAN,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
+        # ==================== TAB 2: AKUN & OTOMASI ====================
+        # Auto-Login + Riwayat + Show/Hide Password + Simpan
+        row_login1 = tk.Frame(tab_auto, bg=_BG_CARD)
+        row_login1.pack(fill=tk.X, pady=(0, 4))
+        self.login_btn = tk.Button(
+            row_login1,
+            text="",
+            command=self._on_toggle_auto_login,
+            font=("Segoe UI", 8, "bold"),
+            fg="#ffffff",
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=4,
+            pady=2,
+            width=9,
+        )
+        self.login_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.login_user_var = tk.StringVar(value=self.login_username)
+        self.login_user_combo = ttk.Combobox(
+            row_login1,
+            textvariable=self.login_user_var,
+            values=[item["username"] for item in self.login_history],
+            state="normal",
+            width=10,
+        )
+        self.login_user_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        self.login_user_combo.bind("<<ComboboxSelected>>", self._on_login_history_selected)
+
+        self.login_pass_var = tk.StringVar(value=self.login_password)
+        self.login_pass_entry = ttk.Entry(row_login1, textvariable=self.login_pass_var, show="*", width=9)
+        self.login_pass_entry.pack(side=tk.LEFT, padx=(0, 2))
+        self.login_pass_entry.bind("<Return>", self._on_save_login_clicked)
+
+        self.eye_btn = tk.Button(
+            row_login1,
+            text="👁",
+            command=self._on_toggle_password_visibility,
+            bg=_BG_SUB,
+            activebackground="#243456",
+            fg=_FG_PRIMARY,
+            font=("Segoe UI", 7),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=3,
+            pady=1,
+        )
+        self.eye_btn.pack(side=tk.LEFT, padx=(0, 4))
+
+        tk.Button(
+            row_login1,
+            text="Simpan",
+            command=self._on_save_login_clicked,
+            bg="#16a34a",
+            activebackground="#15803d",
+            fg="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=6,
+            pady=2,
+        ).pack(side=tk.RIGHT)
+
+        # Character Slot 1-6 selector
+        row_char = tk.Frame(tab_auto, bg=_BG_CARD)
+        row_char.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(
+            row_char, text="Slot Char:", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold"), width=9, anchor=tk.W
+        ).pack(side=tk.LEFT)
+        self._char_choices: list[tuple[int, str]] = [
+            (1, "1 · Kiri Atas"),
+            (2, "2 · Kanan Atas"),
+            (3, "3 · Kiri Tengah"),
+            (4, "4 · Kanan Tengah"),
+            (5, "5 · Kiri Bawah"),
+            (6, "6 · Kanan Bawah"),
+        ]
+        self._char_label_to_slot = {lbl: num for num, lbl in self._char_choices}
+        self._char_slot_to_label = {num: lbl for num, lbl in self._char_choices}
+        self.char_slot_var = tk.StringVar(value=self._char_slot_to_label[self._character_slot])
+        self.char_slot_combo = ttk.Combobox(
+            row_char,
+            textvariable=self.char_slot_var,
+            values=[lbl for _n, lbl in self._char_choices],
+            state="readonly",
+            width=22,
+        )
+        self.char_slot_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.char_slot_combo.bind("<<ComboboxSelected>>", self._on_char_slot_selected)
+
+        # Auto-Refresh, Auto-Stop, Stuck Recovery, Auto-Shutdown
+        row_auto = tk.Frame(tab_auto, bg=_BG_CARD)
+        row_auto.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(row_auto, text="Ref(m):", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        self.refresh_min_var = tk.StringVar(value=str(int(round(self.auto_refresh_minutes))))
+        self.refresh_spin = ttk.Spinbox(
+            row_auto, from_=0, to=720, width=4, textvariable=self.refresh_min_var, command=self._on_automation_changed
+        )
+        self.refresh_spin.pack(side=tk.LEFT, padx=(2, 6))
+        self.refresh_spin.bind("<Return>", self._on_automation_changed)
+        self.refresh_spin.bind("<FocusOut>", self._on_automation_changed)
+
+        tk.Label(row_auto, text="Stop(m):", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        init_stop_m = int(round(self.max_session_minutes)) if (self.max_session_minutes and self.max_session_minutes > 0) else 0
+        self.session_min_var = tk.StringVar(value=str(init_stop_m))
+        self.session_spin = ttk.Spinbox(
+            row_auto, from_=0, to=1440, width=4, textvariable=self.session_min_var, command=self._on_automation_changed
+        )
+        self.session_spin.pack(side=tk.LEFT, padx=(2, 6))
+        self.session_spin.bind("<Return>", self._on_automation_changed)
+        self.session_spin.bind("<FocusOut>", self._on_automation_changed)
+
+        tk.Label(row_auto, text="Stuck(d):", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        self.recover_sec_var = tk.StringVar(value=str(int(round(self.auto_recover_stuck_seconds))))
+        self.recover_spin = ttk.Spinbox(
+            row_auto, from_=0, to=600, width=4, textvariable=self.recover_sec_var, command=self._on_automation_changed
+        )
+        self.recover_spin.pack(side=tk.LEFT, padx=(2, 0))
+        self.recover_spin.bind("<Return>", self._on_automation_changed)
+        self.recover_spin.bind("<FocusOut>", self._on_automation_changed)
+
+        # Auto-Switch Misi by Level
+        row_sw = tk.Frame(tab_auto, bg=_BG_CARD)
+        row_sw.pack(fill=tk.X, pady=(0, 4))
+        self.switch_btn = tk.Button(
+            row_sw,
+            text="",
+            command=self._on_toggle_auto_switch,
+            font=("Segoe UI", 8, "bold"),
+            fg="#ffffff",
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=5,
+            pady=2,
+            width=10,
+        )
+        self.switch_btn.pack(side=tk.LEFT, padx=(0, 4))
+        tk.Label(row_sw, text="Lv", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8)).pack(side=tk.LEFT)
+        self.switch_lv_var = tk.StringVar(value=str(self.auto_switch_at_level))
+        self.switch_lv_spin = ttk.Spinbox(
+            row_sw, from_=45, to=95, width=3, textvariable=self.switch_lv_var, command=self._on_auto_switch_changed
+        )
+        self.switch_lv_spin.pack(side=tk.LEFT, padx=(2, 4))
+        self.switch_lv_spin.bind("<Return>", self._on_auto_switch_changed)
+        self.switch_lv_spin.bind("<FocusOut>", self._on_auto_switch_changed)
+
+        tk.Label(row_sw, text="→", bg=_BG_CARD, fg=_FG_CYAN, font=("Segoe UI", 8, "bold")).pack(
+            side=tk.LEFT, padx=(0, 3)
+        )
+
+        self.switch_mission_var = tk.StringVar(
+            value=MISSION_MODE_LABELS.get(self.auto_switch_to_mission, MISSION_MODE_LABELS["assassins_plot"])
+        )
+        self.switch_mission_combo = ttk.Combobox(
+            row_sw,
+            textvariable=self.switch_mission_var,
+            values=[MISSION_MODE_LABELS[k] for k in MISSION_MODES],
+            state="readonly",
+            width=20,
+        )
+        self.switch_mission_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.switch_mission_combo.bind("<<ComboboxSelected>>", self._on_auto_switch_changed)
+
+        # Crop+Hemat & Auto-Shutdown PC
+        row_power = tk.Frame(tab_auto, bg=_BG_CARD)
+        row_power.pack(fill=tk.X, pady=(2, 0))
+        self.crop_opt_btn = tk.Button(
+            row_power,
+            text="",
+            command=self._on_toggle_resource_clicked,
+            font=("Segoe UI", 8, "bold"),
+            fg="#ffffff",
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=6,
+            pady=2,
+            width=18,
+        )
+        self.crop_opt_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+
+        self.shutdown_btn = tk.Button(
+            row_power,
+            text="",
+            command=self._on_shutdown_btn_clicked,
+            font=("Segoe UI", 8, "bold"),
+            fg="#ffffff",
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=6,
+            pady=2,
+            width=18,
+        )
+        self.shutdown_btn.pack(side=tk.RIGHT, fill=tk.X, expand=True)
+
+        # ==================== TAB 3: DISCORD ====================
+        row_wh = tk.Frame(tab_discord, bg=_BG_CARD)
+        row_wh.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(
+            row_wh, text="Webhook:", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold"), width=9, anchor=tk.W
+        ).pack(side=tk.LEFT)
         self.webhook_var = tk.StringVar(value=discord_webhook_url)
-        self.webhook_entry = ttk.Entry(row_wh, textvariable=self.webhook_var, width=32)
+        self.webhook_entry = ttk.Entry(row_wh, textvariable=self.webhook_var, width=28)
         self.webhook_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.webhook_entry.bind("<Return>", self._on_webhook_changed)
         self.webhook_entry.bind("<FocusOut>", self._on_webhook_changed)
 
-        row_wh2 = tk.Frame(self.root, bg="#0f172a")
-        row_wh2.pack(fill=tk.X, padx=10, pady=(0, 6))
+        row_wh2 = tk.Frame(tab_discord, bg=_BG_CARD)
+        row_wh2.pack(fill=tk.X, pady=(0, 6))
         tk.Label(
-            row_wh2,
-            text="Interval:",
-            bg="#0f172a",
-            fg="#cbd5e1",
-            font=("Segoe UI", 8, "bold"),
-            width=8,
-            anchor=tk.W,
+            row_wh2, text="Interval:", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold"), width=9, anchor=tk.W
         ).pack(side=tk.LEFT)
         init_min = int(round(discord_report_minutes)) if discord_report_minutes > 0 else 0
         self.report_min_var = tk.StringVar(value=str(init_min))
         self.report_min_spin = ttk.Spinbox(
-            row_wh2,
-            from_=0,
-            to=180,
-            width=5,
-            textvariable=self.report_min_var,
-            command=self._on_webhook_changed,
+            row_wh2, from_=0, to=180, width=5, textvariable=self.report_min_var, command=self._on_webhook_changed
         )
         self.report_min_spin.pack(side=tk.LEFT)
         self.report_min_spin.bind("<Return>", self._on_webhook_changed)
         self.report_min_spin.bind("<FocusOut>", self._on_webhook_changed)
-        tk.Label(
-            row_wh2,
-            text="menit (0=OFF)",
-            bg="#0f172a",
-            fg="#94a3b8",
-            font=("Segoe UI", 8),
-        ).pack(side=tk.LEFT, padx=(4, 8))
-
+        tk.Label(row_wh2, text="menit (0=OFF)", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 8)).pack(
+            side=tk.LEFT, padx=(4, 8)
+        )
         tk.Button(
             row_wh2,
             text="Test Webhook",
@@ -476,248 +918,51 @@ class MacroToggleHUD:
             pady=2,
         ).pack(side=tk.RIGHT)
 
-        # --- Row 4c: Discord Remote Bot Token & Channel ID (Auto dari Webhook bila kosong) ---
-        row_bot = tk.Frame(self.root, bg="#0f172a")
-        row_bot.pack(fill=tk.X, padx=10, pady=(0, 5))
+        row_bot = tk.Frame(tab_discord, bg=_BG_CARD)
+        row_bot.pack(fill=tk.X, pady=(0, 4))
         tk.Label(
-            row_bot,
-            text="Bot Token:",
-            bg="#0f172a",
-            fg="#cbd5e1",
-            font=("Segoe UI", 8, "bold"),
-            width=8,
-            anchor=tk.W,
+            row_bot, text="Bot Token:", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold"), width=9, anchor=tk.W
         ).pack(side=tk.LEFT)
         self.bot_token_var = tk.StringVar(value=discord_bot_token)
-        self.bot_token_entry = ttk.Entry(row_bot, textvariable=self.bot_token_var, show="*", width=18)
-        self.bot_token_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.bot_token_entry = ttk.Entry(row_bot, textvariable=self.bot_token_var, show="*", width=26)
+        self.bot_token_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.bot_token_entry.bind("<Return>", self._on_discord_bot_changed)
         self.bot_token_entry.bind("<FocusOut>", self._on_discord_bot_changed)
 
+        row_ch = tk.Frame(tab_discord, bg=_BG_CARD)
+        row_ch.pack(fill=tk.X, pady=(0, 2))
         tk.Label(
-            row_bot,
-            text="Ch:",
-            bg="#0f172a",
-            fg="#cbd5e1",
-            font=("Segoe UI", 8, "bold"),
+            row_ch, text="Channel:", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold"), width=9, anchor=tk.W
         ).pack(side=tk.LEFT)
         self.bot_channel_var = tk.StringVar(value=discord_channel_id)
-        self.bot_channel_entry = ttk.Entry(row_bot, textvariable=self.bot_channel_var, width=11)
-        self.bot_channel_entry.pack(side=tk.LEFT, padx=(2, 0))
+        self.bot_channel_entry = ttk.Entry(row_ch, textvariable=self.bot_channel_var, width=26)
+        self.bot_channel_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.bot_channel_entry.bind("<Return>", self._on_discord_bot_changed)
         self.bot_channel_entry.bind("<FocusOut>", self._on_discord_bot_changed)
 
-        # --- Row 4d: Auto-Login Akun (Toggle + User Dropdown Riwayat + Password + Simpan) ---
-        row_login = tk.Frame(self.root, bg="#0f172a")
-        row_login.pack(fill=tk.X, padx=10, pady=(0, 5))
-        self.login_btn = tk.Button(
-            row_login,
-            text="",
-            command=self._on_toggle_auto_login,
-            font=("Segoe UI", 8, "bold"),
-            fg="#ffffff",
-            relief=tk.FLAT,
-            cursor="hand2",
-            padx=4,
-            pady=2,
-            width=9,
-        )
-        self.login_btn.pack(side=tk.LEFT, padx=(0, 4))
-
-        self.login_user_var = tk.StringVar(value=self.login_username)
-        self.login_user_combo = ttk.Combobox(
-            row_login,
-            textvariable=self.login_user_var,
-            values=[item["username"] for item in self.login_history],
-            state="normal",
-            width=11,
-        )
-        self.login_user_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-        self.login_user_combo.bind("<<ComboboxSelected>>", self._on_login_history_selected)
-
-        self.login_pass_var = tk.StringVar(value=self.login_password)
-        self.login_pass_entry = ttk.Entry(row_login, textvariable=self.login_pass_var, show="*", width=9)
-        self.login_pass_entry.pack(side=tk.LEFT, padx=(0, 4))
-        self.login_pass_entry.bind("<Return>", self._on_save_login_clicked)
-
-        tk.Button(
-            row_login,
-            text="Simpan",
-            command=self._on_save_login_clicked,
-            bg="#16a34a",
-            activebackground="#15803d",
-            fg="#ffffff",
-            font=("Segoe UI", 8, "bold"),
-            relief=tk.FLAT,
-            cursor="hand2",
-            padx=6,
-            pady=2,
-        ).pack(side=tk.RIGHT)
-
-        # --- Row 5a: Auto-Refresh (menit), Auto-Stop (menit), & Stuck Auto-Recovery (detik) ---
-        row_auto = tk.Frame(self.root, bg="#0f172a")
-        row_auto.pack(fill=tk.X, padx=10, pady=(0, 3))
-        tk.Label(
-            row_auto,
-            text="Ref(m):",
-            bg="#0f172a",
-            fg="#cbd5e1",
-            font=("Segoe UI", 8, "bold"),
-        ).pack(side=tk.LEFT)
-        self.refresh_min_var = tk.StringVar(value=str(int(round(self.auto_refresh_minutes))))
-        self.refresh_spin = ttk.Spinbox(
-            row_auto,
-            from_=0,
-            to=720,
-            width=4,
-            textvariable=self.refresh_min_var,
-            command=self._on_automation_changed,
-        )
-        self.refresh_spin.pack(side=tk.LEFT, padx=(2, 6))
-        self.refresh_spin.bind("<Return>", self._on_automation_changed)
-        self.refresh_spin.bind("<FocusOut>", self._on_automation_changed)
-
-        tk.Label(
-            row_auto,
-            text="Stop(m):",
-            bg="#0f172a",
-            fg="#cbd5e1",
-            font=("Segoe UI", 8, "bold"),
-        ).pack(side=tk.LEFT)
-        init_stop_m = int(round(self.max_session_minutes)) if (self.max_session_minutes and self.max_session_minutes > 0) else 0
-        self.session_min_var = tk.StringVar(value=str(init_stop_m))
-        self.session_spin = ttk.Spinbox(
-            row_auto,
-            from_=0,
-            to=1440,
-            width=4,
-            textvariable=self.session_min_var,
-            command=self._on_automation_changed,
-        )
-        self.session_spin.pack(side=tk.LEFT, padx=(2, 6))
-        self.session_spin.bind("<Return>", self._on_automation_changed)
-        self.session_spin.bind("<FocusOut>", self._on_automation_changed)
-
-        tk.Label(
-            row_auto,
-            text="Stuck(d):",
-            bg="#0f172a",
-            fg="#cbd5e1",
-            font=("Segoe UI", 8, "bold"),
-        ).pack(side=tk.LEFT)
-        self.recover_sec_var = tk.StringVar(value=str(int(round(self.auto_recover_stuck_seconds))))
-        self.recover_spin = ttk.Spinbox(
-            row_auto,
-            from_=0,
-            to=600,
-            width=4,
-            textvariable=self.recover_sec_var,
-            command=self._on_automation_changed,
-        )
-        self.recover_spin.pack(side=tk.LEFT, padx=(2, 4))
-        self.recover_spin.bind("<Return>", self._on_automation_changed)
-        self.recover_spin.bind("<FocusOut>", self._on_automation_changed)
-
-        self.shutdown_btn = tk.Button(
-            row_auto,
-            text="",
-            command=self._on_shutdown_btn_clicked,
-            font=("Segoe UI", 8, "bold"),
-            fg="#ffffff",
-            relief=tk.FLAT,
-            cursor="hand2",
-            padx=5,
-            pady=2,
-            width=13,
-        )
-        self.shutdown_btn.pack(side=tk.RIGHT)
-
-        # --- Row 5b: Auto-Switch Misi by Level + Crop & Mode Hemat ---
-        row_sw = tk.Frame(self.root, bg="#0f172a")
-        row_sw.pack(fill=tk.X, padx=10, pady=(0, 6))
-        self.switch_btn = tk.Button(
-            row_sw,
-            text="",
-            command=self._on_toggle_auto_switch,
-            font=("Segoe UI", 8, "bold"),
-            fg="#ffffff",
-            relief=tk.FLAT,
-            cursor="hand2",
-            padx=5,
-            pady=2,
-            width=10,
-        )
-        self.switch_btn.pack(side=tk.LEFT, padx=(0, 4))
-
-        tk.Label(
-            row_sw,
-            text="Lv",
-            bg="#0f172a",
-            fg="#cbd5e1",
-            font=("Segoe UI", 8),
-        ).pack(side=tk.LEFT)
-        self.switch_lv_var = tk.StringVar(value=str(self.auto_switch_at_level))
-        self.switch_lv_spin = ttk.Spinbox(
-            row_sw,
-            from_=45,
-            to=95,
-            width=3,
-            textvariable=self.switch_lv_var,
-            command=self._on_auto_switch_changed,
-        )
-        self.switch_lv_spin.pack(side=tk.LEFT, padx=(2, 4))
-        self.switch_lv_spin.bind("<Return>", self._on_auto_switch_changed)
-        self.switch_lv_spin.bind("<FocusOut>", self._on_auto_switch_changed)
-
-        self.switch_mission_var = tk.StringVar(
-            value=MISSION_MODE_LABELS.get(self.auto_switch_to_mission, MISSION_MODE_LABELS["assassins_plot"])
-        )
-        self.switch_mission_combo = ttk.Combobox(
-            row_sw,
-            textvariable=self.switch_mission_var,
-            values=[MISSION_MODE_LABELS[k] for k in MISSION_MODES],
-            state="readonly",
-            width=14,
-        )
-        self.switch_mission_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-        self.switch_mission_combo.bind("<<ComboboxSelected>>", self._on_auto_switch_changed)
-
-        self.crop_opt_btn = tk.Button(
-            row_sw,
-            text="",
-            command=self._on_toggle_resource_clicked,
-            font=("Segoe UI", 8, "bold"),
-            fg="#ffffff",
-            relief=tk.FLAT,
-            cursor="hand2",
-            padx=5,
-            pady=2,
-            width=13,
-        )
-        self.crop_opt_btn.pack(side=tk.RIGHT)
-
-        # --- Live Status, Timing & Target-Level ETA Panel ---
+        # ==================== LIVE STATUS & LOGS (PINNED) ====================
         self.status_lbl = tk.Label(
             self.root,
             text="",
-            bg="#1e293b",
-            fg="#e2e8f0",
+            bg=_BG_CARD,
+            fg=_FG_PRIMARY,
             font=("Segoe UI", 8),
             padx=10,
-            pady=6,
+            pady=5,
             justify=tk.LEFT,
             anchor=tk.W,
+            highlightthickness=1,
+            highlightbackground=_BORDER_CARD,
         )
-        self.status_lbl.pack(fill=tk.X, padx=10, pady=(0, 6))
+        self.status_lbl.pack(fill=tk.X, padx=10, pady=(0, 4))
 
-        # --- Built-in Live Log Box (pengganti CMD) ---
-        log_frame = tk.Frame(self.root, bg="#0f172a")
-        log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 6))
+        log_frame = tk.Frame(self.root, bg=_BG_ROOT)
+        log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 4))
         self.log_text = tk.Text(
             log_frame,
-            height=6,
+            height=5,
             width=46,
-            bg="#020617",
+            bg="#040710",
             fg="#cbd5e1",
             insertbackground="#cbd5e1",
             font=("Consolas", 8),
@@ -725,22 +970,19 @@ class MacroToggleHUD:
             wrap=tk.WORD,
             state=tk.DISABLED,
         )
+        self.log_text.tag_configure("WARN", foreground="#fbbf24")
+        self.log_text.tag_configure("ERR", foreground="#f87171")
+        self.log_text.tag_configure("OK", foreground="#4ade80")
         log_scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=log_scroll.set)
         self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
-        bottom = tk.Frame(self.root, bg="#0f172a")
+        bottom = tk.Frame(self.root, bg=_BG_ROOT)
         bottom.pack(fill=tk.X, padx=10, pady=(0, 8))
-
         tk.Label(
-            bottom,
-            text="Alt+X / F8 | Ctrl+Alt+Q",
-            bg="#0f172a",
-            fg="#94a3b8",
-            font=("Segoe UI", 8),
+            bottom, text="Alt+X / F8 | Ctrl+Alt+Q", bg=_BG_ROOT, fg=_FG_MUTED, font=("Segoe UI", 8)
         ).pack(side=tk.LEFT)
-
         tk.Button(
             bottom,
             text="STOP",
@@ -791,6 +1033,26 @@ class MacroToggleHUD:
         self.controller.add_listener(lambda _a, _s: self._schedule_refresh())
         self._refresh_ui()
 
+    def _configure_ttk_styles(self) -> None:
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Nshub.TNotebook", background=_BG_ROOT, borderwidth=0)
+        style.configure(
+            "Nshub.TNotebook.Tab",
+            background=_BG_SUB,
+            foreground=_FG_MUTED,
+            padding=(6, 3),
+            font=("Segoe UI", 8, "bold"),
+        )
+        style.map(
+            "Nshub.TNotebook.Tab",
+            background=[("selected", _BG_CARD)],
+            foreground=[("selected", _FG_GOLD)],
+        )
+
     def _build_friend_dropdown_values(self) -> list[str]:
         if self._eligible_cards:
             return [c.dropdown_label for c in self._eligible_cards]
@@ -830,6 +1092,55 @@ class MacroToggleHUD:
             if self.on_toggle_mission is not None:
                 self.on_toggle_mission(mode)
             self._refresh_ui()
+
+    def _on_subtarget_selected(self, _event: tk.Event | None = None) -> None:
+        lbl = self.subtarget_var.get()
+        if self.mission_mode == "turkey_pumpkin":
+            key = self._tg_label_to_key.get(lbl)
+            if key and key != self.thanksgiving_enemy:
+                self.thanksgiving_enemy = key
+                if self.on_select_thanksgiving_enemy is not None:
+                    self.on_select_thanksgiving_enemy(key)
+        elif self.mission_mode == "eudemon_garden":
+            key = self._eud_label_to_key.get(lbl)
+            if key and key != self.eudemon_monster:
+                self.eudemon_monster = key
+                if self.on_select_eudemon_monster is not None:
+                    self.on_select_eudemon_monster(key)
+        self._refresh_ui()
+
+    def _on_select_run_cap(self, cap_val: int | None) -> None:
+        self.max_runs = cap_val
+        if self.on_select_max_runs is not None:
+            self.on_select_max_runs(cap_val)
+        self._refresh_ui()
+
+    def _on_reset_runs_clicked(self) -> None:
+        self._last_runs = 0
+        if self.on_reset_runs is not None:
+            self.on_reset_runs()
+        self._refresh_ui()
+
+    def _on_monitor_changed(self, _event: tk.Event | None = None) -> None:
+        lbl = self.monitor_var.get()
+        idx = next((i for i, text in self._monitor_choices if text == lbl), self._selected_monitor_index)
+        self._selected_monitor_index = idx
+        self._browser_maximized = bool(self.max_browser_var.get())
+        if self.on_select_monitor is not None:
+            self.on_select_monitor(idx, self._browser_maximized)
+        self._refresh_ui()
+
+    def _on_char_slot_selected(self, _event: tk.Event | None = None) -> None:
+        slot = self._char_label_to_slot.get(self.char_slot_var.get(), self._character_slot)
+        self._character_slot = min(6, max(1, int(slot)))
+        if self.on_select_character_slot is not None:
+            self.on_select_character_slot(self._character_slot)
+        self._refresh_ui()
+
+    def _on_toggle_password_visibility(self) -> None:
+        self._password_visible = not self._password_visible
+        self.login_pass_entry.configure(show="" if self._password_visible else "*")
+        self.eye_btn.configure(text="🙈" if self._password_visible else "👁")
 
     def _on_toggle_recruit(self) -> None:
         self.auto_recruit_friends = not self.auto_recruit_friends
@@ -966,9 +1277,21 @@ class MacroToggleHUD:
             self.on_toggle_resource_opt(self.auto_crop_game_area)
         self._refresh_ui()
 
-    def _on_toggle_attack_mode(self) -> None:
-        self.manual_attack_override = not self.manual_attack_override
-        self._on_manual_attack_changed()
+    def _on_cycle_attack_mode(self) -> None:
+        """Cycle between SCRIPT -> MANUAL (Slot 1-8) -> UNIVERSAL (8 Basic + 3 Talent)."""
+        if not self.manual_attack_override and self.combat_skill_mode != "universal":
+            self.manual_attack_override = True
+            self.combat_skill_mode = "classic"
+        elif self.manual_attack_override:
+            self.manual_attack_override = False
+            self.combat_skill_mode = "universal"
+        else:
+            self.manual_attack_override = False
+            self.combat_skill_mode = "classic"
+        if self.on_change_manual_attack is not None:
+            self.on_change_manual_attack(self.manual_attack_override, self.manual_attack_order)
+        self._emit_universal_combat()
+        self._refresh_ui()
 
     def _on_manual_attack_changed(self, _event: tk.Event | None = None) -> None:
         picked = tuple(
@@ -979,6 +1302,231 @@ class MacroToggleHUD:
         if self.on_change_manual_attack is not None:
             self.on_change_manual_attack(self.manual_attack_override, self.manual_attack_order)
         self._refresh_ui()
+
+    def _emit_universal_combat(self) -> None:
+        self.universal_use_jutsu = bool(self.univ_use_jutsu_var.get())
+        self.universal_use_talent = bool(self.univ_use_talent_var.get())
+        picked_j = tuple(
+            self._univ_j_label_to_code.get(v.get(), DEFAULT_UNIVERSAL_JUTSU_PRIORITY[i])
+            for i, v in enumerate(self.univ_j_vars)
+        )
+        self.universal_jutsu_priority = (picked_j[0], picked_j[1], picked_j[2])
+        self.remaining_skills_random = bool(self.univ_random_var.get())
+        self.interleave_talent_basic = False
+        self.smart_hp_cp_awareness = bool(self.univ_hpcp_var.get())
+        if self.on_change_universal_combat is not None:
+            self.on_change_universal_combat(
+                {
+                    "combat_skill_mode": self.combat_skill_mode,
+                    "priority_skills": self.priority_skills,
+                    "universal_use_jutsu": self.universal_use_jutsu,
+                    "universal_use_talent": self.universal_use_talent,
+                    "universal_jutsu_priority": self.universal_jutsu_priority,
+                    "universal_talent_priority": self.universal_talent_priority,
+                    "remaining_skills_random": self.remaining_skills_random,
+                    "interleave_talent_basic": self.interleave_talent_basic,
+                    "smart_hp_cp_awareness": self.smart_hp_cp_awareness,
+                }
+            )
+
+    def _on_universal_combat_changed(self, _event: tk.Event | None = None) -> None:
+        self._emit_universal_combat()
+        self._refresh_ui()
+
+    def _reload_script_choices(self, select_name: str | None = None) -> None:
+        choices = list_combat_scripts(self.combat_scripts_dir)
+        target = select_name or self.combat_script_file
+        if target and target not in choices:
+            choices.insert(0, target)
+        if not choices:
+            choices = ["default.md"]
+        self.script_combo.configure(values=choices)
+        if target:
+            self.combat_script_file = target
+            self.script_var.set(target)
+
+    def _on_script_selected(self, _event: tk.Event | None = None) -> None:
+        picked = (self.script_var.get() or "").strip()
+        if not picked:
+            return
+        self.combat_script_file = picked
+        if self.on_change_combat_script is not None:
+            self.on_change_combat_script(picked)
+        self._last_action = f"Script aktif: {picked}"
+        self._refresh_ui()
+
+    def _open_script_editor(self) -> None:
+        """Open a natural-language Markdown preset editor with live rule-understanding preview."""
+        if self._script_editor_win is not None and self._script_editor_win.winfo_exists():
+            self._script_editor_win.lift()
+            self._script_editor_win.focus_force()
+            return
+
+        ensure_default_combat_scripts(self.combat_scripts_dir)
+        win = tk.Toplevel(self.root)
+        win.title("Editor Script Attack (.md) — Bahasa Natural")
+        win.geometry("600x520")
+        win.configure(bg=_BG_ROOT)
+        win.attributes("-topmost", True)
+        self._script_editor_win = win
+
+        top_bar = tk.Frame(win, bg=_BG_CARD, padx=10, pady=8)
+        top_bar.pack(fill=tk.X, padx=10, pady=(10, 6))
+        tk.Label(top_bar, text="Preset:", bg=_BG_CARD, fg=_FG_CYAN, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+
+        ed_choices = list_combat_scripts(self.combat_scripts_dir) or ["default.md"]
+        cur_name = self.combat_script_file if self.combat_script_file in ed_choices else ed_choices[0]
+        ed_file_var = tk.StringVar(value=cur_name)
+        ed_combo = ttk.Combobox(top_bar, textvariable=ed_file_var, values=ed_choices, state="readonly", width=24)
+        ed_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 8))
+
+        hint_lbl = tk.Label(
+            win,
+            text="Tulis bebas pakai kata-kata (contoh: 'Turn 1 pakai slot 8', 'Jika CP di bawah 25% charge dulu', 'Sisanya pakai semua talent lalu slot 1-8', 'Kalau semua cooldown attack biasa').",
+            bg=_BG_ROOT,
+            fg=_FG_MUTED,
+            font=("Segoe UI", 8),
+            wraplength=575,
+            justify=tk.LEFT,
+        )
+        hint_lbl.pack(fill=tk.X, padx=12, pady=(0, 6))
+
+        tk.Label(
+            win, text="Isi File Markdown (.md):", bg=_BG_ROOT, fg=_FG_GOLD, font=("Segoe UI", 8, "bold"), anchor=tk.W
+        ).pack(fill=tk.X, padx=12)
+        editor_txt = tk.Text(
+            win,
+            height=11,
+            bg="#0b1222",
+            fg=_FG_PRIMARY,
+            insertbackground=_FG_GOLD,
+            font=("Consolas", 9),
+            relief=tk.FLAT,
+            padx=8,
+            pady=6,
+            wrap=tk.WORD,
+        )
+        editor_txt.pack(fill=tk.BOTH, expand=True, padx=12, pady=(2, 8))
+
+        tk.Label(
+            win, text="Pemahaman Bot (Preview Live):", bg=_BG_ROOT, fg=_FG_CYAN, font=("Segoe UI", 8, "bold"), anchor=tk.W
+        ).pack(fill=tk.X, padx=12)
+        preview_txt = tk.Text(
+            win,
+            height=8,
+            bg="#0f172a",
+            fg="#a7f3d0",
+            font=("Segoe UI", 8),
+            relief=tk.FLAT,
+            padx=8,
+            pady=6,
+            wrap=tk.WORD,
+            state=tk.DISABLED,
+        )
+        preview_txt.pack(fill=tk.BOTH, expand=False, padx=12, pady=(2, 10))
+
+        def _update_preview_now() -> None:
+            self._script_preview_after_id = None
+            if not win.winfo_exists():
+                return
+            fname = ed_file_var.get().strip() or "default.md"
+            raw = editor_txt.get("1.0", tk.END)
+            parsed = parse_combat_script(raw, name=fname)
+            summary = format_script_preview(parsed)
+            preview_txt.configure(state=tk.NORMAL)
+            preview_txt.delete("1.0", tk.END)
+            preview_txt.insert("1.0", summary)
+            preview_txt.configure(state=tk.DISABLED)
+
+        def _schedule_preview(_ev: tk.Event | None = None) -> None:
+            if self._script_preview_after_id is not None:
+                try:
+                    win.after_cancel(self._script_preview_after_id)
+                except tk.TclError:
+                    pass
+            self._script_preview_after_id = win.after(180, _update_preview_now)
+
+        def _load_into_editor(fname: str) -> None:
+            target = self.combat_scripts_dir / Path(fname).name
+            content = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+            editor_txt.delete("1.0", tk.END)
+            editor_txt.insert("1.0", content)
+            _update_preview_now()
+
+        def _on_ed_combo_selected(_ev: tk.Event | None = None) -> None:
+            fname = ed_file_var.get().strip()
+            if fname:
+                _load_into_editor(fname)
+
+        def _on_new_preset() -> None:
+            raw_name = simpledialog.askstring(
+                "Preset Script Baru",
+                "Masukkan nama preset (contoh: raid_boss):",
+                parent=win,
+            )
+            if not raw_name or not raw_name.strip():
+                return
+            new_fname = sanitize_script_filename(raw_name)
+            starter = (
+                f"# {Path(new_fname).stem}\n"
+                "- Jika CP di bawah 20%, charge dulu\n"
+                "- Pakai semua talent dulu, lalu slot 1-8\n"
+                "- Kalau semua cooldown, attack biasa\n"
+            )
+            target = self.combat_scripts_dir / new_fname
+            if not target.exists():
+                save_combat_script_file(self.combat_scripts_dir, new_fname, starter)
+            choices = list_combat_scripts(self.combat_scripts_dir)
+            ed_combo.configure(values=choices)
+            ed_file_var.set(new_fname)
+            _load_into_editor(new_fname)
+
+        def _on_save_and_apply() -> None:
+            fname = ed_file_var.get().strip() or "default.md"
+            raw = editor_txt.get("1.0", tk.END)
+            saved_path = save_combat_script_file(self.combat_scripts_dir, fname, raw)
+            final_name = saved_path.name
+            choices = list_combat_scripts(self.combat_scripts_dir)
+            ed_combo.configure(values=choices)
+            ed_file_var.set(final_name)
+            self._reload_script_choices(final_name)
+            if self.on_change_combat_script is not None:
+                self.on_change_combat_script(final_name)
+            self._last_action = f"Script disimpan: {final_name}"
+            self._refresh_ui()
+            _update_preview_now()
+
+        tk.Button(
+            top_bar,
+            text="+ Baru",
+            command=_on_new_preset,
+            bg="#475569",
+            activebackground="#334155",
+            fg="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=8,
+            pady=2,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            top_bar,
+            text="Simpan & Pakai",
+            command=_on_save_and_apply,
+            bg="#16a34a",
+            activebackground="#15803d",
+            fg="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=10,
+            pady=2,
+        ).pack(side=tk.RIGHT)
+
+        ed_combo.bind("<<ComboboxSelected>>", _on_ed_combo_selected)
+        editor_txt.bind("<KeyRelease>", _schedule_preview)
+        _load_into_editor(cur_name)
 
     def sync_mission_mode(self, mode: str) -> None:
         """Thread-safe sync of active mission dropdown when auto-switch triggers."""
@@ -1010,6 +1558,13 @@ class MacroToggleHUD:
         manual_attack_override: bool,
         manual_attack_order: tuple[str, str, str],
         auto_shutdown_on_complete: bool,
+        combat_skill_mode: str | None = None,
+        remaining_skills_random: bool | None = None,
+        universal_use_talent: bool | None = None,
+        smart_hp_cp_awareness: bool | None = None,
+        thanksgiving_enemy: str | None = None,
+        eudemon_monster: str | None = None,
+        combat_script_file: str | None = None,
         auto_login_enabled: bool | None = None,
         login_username: str | None = None,
         login_password: str | None = None,
@@ -1029,6 +1584,23 @@ class MacroToggleHUD:
             for i, var in enumerate(self.atk_vars):
                 var.set(MANUAL_ATTACK_LABELS.get(manual_attack_order[i], "Attack Biasa"))
             self.auto_shutdown_on_complete = bool(auto_shutdown_on_complete)
+            if combat_skill_mode in ("classic", "universal"):
+                self.combat_skill_mode = combat_skill_mode
+            if remaining_skills_random is not None:
+                self.remaining_skills_random = bool(remaining_skills_random)
+                self.univ_random_var.set(self.remaining_skills_random)
+            if universal_use_talent is not None:
+                self.universal_use_talent = bool(universal_use_talent)
+                self.univ_use_talent_var.set(self.universal_use_talent)
+            if smart_hp_cp_awareness is not None:
+                self.smart_hp_cp_awareness = bool(smart_hp_cp_awareness)
+                self.univ_hpcp_var.set(self.smart_hp_cp_awareness)
+            if thanksgiving_enemy is not None:
+                self.thanksgiving_enemy = normalize_thanksgiving_enemy(thanksgiving_enemy)
+            if eudemon_monster is not None:
+                self.eudemon_monster = normalize_eudemon_monster(eudemon_monster)
+            if combat_script_file is not None:
+                self._reload_script_choices(combat_script_file)
             if auto_login_enabled is not None:
                 self.auto_login_enabled = bool(auto_login_enabled)
             if login_history is not None:
@@ -1211,152 +1783,141 @@ class MacroToggleHUD:
             self.on_toggle_auto_shutdown(self.auto_shutdown_on_complete)
         self._refresh_ui()
 
+    def _refresh_subtarget_row(self) -> None:
+        if self.mission_mode == "turkey_pumpkin":
+            self.subtarget_lbl.configure(text="Bos:")
+            self.subtarget_combo.configure(values=[lbl for _k, lbl, _t, _i in THANKSGIVING_ENEMIES])
+            self.subtarget_var.set(self._tg_key_to_label.get(self.thanksgiving_enemy, THANKSGIVING_ENEMIES[1][1]))
+            if not self.row_subtarget.winfo_ismapped():
+                self.row_subtarget.pack(fill=tk.X, pady=(0, 4))
+        elif self.mission_mode == "eudemon_garden":
+            self.subtarget_lbl.configure(text="Monster:")
+            self.subtarget_combo.configure(values=[lbl for _k, lbl, _t, _p, _r in EUDEMON_MONSTERS])
+            self.subtarget_var.set(self._eud_key_to_label.get(self.eudemon_monster, EUDEMON_MONSTERS[0][1]))
+            if not self.row_subtarget.winfo_ismapped():
+                self.row_subtarget.pack(fill=tk.X, pady=(0, 4))
+        else:
+            if self.row_subtarget.winfo_ismapped():
+                self.row_subtarget.pack_forget()
+
     def _refresh_ui(self) -> None:
         runs_cap = "∞" if self.max_runs is None else str(self.max_runs)
-        refills_cap = "∞" if self.max_refills is None else str(self.max_refills)
         self.header_lbl.configure(
             text=MISSION_MODE_LABELS.get(self.mission_mode, self.mission_mode)
         )
         self.error_lbl.configure(text=self._error_msg)
+        self._refresh_subtarget_row()
+
+        # Run cap pills & 3 visual boxes
+        for cap_val, btn in self.run_cap_btns.items():
+            selected = self.max_runs == cap_val
+            btn.configure(
+                bg="#0284c7" if selected else "#334155",
+                activebackground="#0369a1" if selected else "#475569",
+            )
+        for idx, box in enumerate(self.run_boxes, start=1):
+            done = self._last_runs >= idx
+            within_cap = self.max_runs is None or idx <= self.max_runs
+            if done:
+                box.configure(bg="#16a34a", fg="#ffffff")
+            elif within_cap:
+                box.configure(bg=_BG_SUB, fg=_FG_CYAN)
+            else:
+                box.configure(bg="#0b1222", fg="#475569")
 
         if self.controller.stop_requested:
             self.toggle_btn.configure(
-                text="BERHENTI",
-                bg="#475569",
-                activebackground="#475569",
-                state=tk.DISABLED,
+                text="BERHENTI", bg="#475569", activebackground="#475569", state=tk.DISABLED
             )
-            self.status_lbl.configure(
-                text=f"Misi: {self._last_runs}/{runs_cap} | Status: Selesai/Berhenti"
-            )
+            self.live_badge.configure(text="■ BERHENTI", fg="#f87171")
+            self.status_lbl.configure(text=f"Misi: {self._last_runs}/{runs_cap} | Status: Selesai/Berhenti")
             return
 
         if self.controller.is_active:
             self.toggle_btn.configure(
-                text="MACRO: ON  (Klik untuk OFF)",
-                bg="#16a34a",
-                activebackground="#15803d",
+                text="MACRO: ON  (Klik untuk OFF)", bg="#16a34a", activebackground="#15803d"
             )
+            self.live_badge.configure(text="● AKTIF", fg="#4ade80")
             state_txt = "AKTIF"
         else:
             self.toggle_btn.configure(
-                text="MACRO: OFF  (Klik untuk ON)",
-                bg="#d97706",
-                activebackground="#b45309",
+                text="MACRO: OFF  (Klik untuk ON)", bg="#d97706", activebackground="#b45309"
             )
+            self.live_badge.configure(text="● DIJEDA", fg=_FG_GOLD)
             state_txt = "DIJEDA (OFF)"
 
         if self.auto_recruit_friends:
-            self.recruit_btn.configure(
-                text="Recruit: ON",
-                bg="#0284c7",
-                activebackground="#0369a1",
-            )
+            self.recruit_btn.configure(text="Recruit: ON", bg="#0284c7", activebackground="#0369a1")
         else:
-            self.recruit_btn.configure(
-                text="Recruit: OFF",
-                bg="#475569",
-                activebackground="#334155",
-            )
+            self.recruit_btn.configure(text="Recruit: OFF", bg="#475569", activebackground="#334155")
 
         if self.recruit_mode == "smart":
-            self.recruit_mode_btn.configure(
-                text="Mode: SMART (Lv<=Aku)",
-                bg="#0d9488",
-                activebackground="#0f766e",
-            )
+            self.recruit_mode_btn.configure(text="Mode: SMART (Lv<=Aku)", bg="#0d9488", activebackground="#0f766e")
             self.friend1_combo.configure(state=tk.DISABLED)
             self.friend2_combo.configure(state=tk.DISABLED)
         else:
-            self.recruit_mode_btn.configure(
-                text="Mode: MANUAL",
-                bg="#7c3aed",
-                activebackground="#6d28d9",
-            )
+            self.recruit_mode_btn.configure(text="Mode: MANUAL", bg="#7c3aed", activebackground="#6d28d9")
             combo_state = "normal" if self.auto_recruit_friends else tk.DISABLED
             self.friend1_combo.configure(state=combo_state)
             self.friend2_combo.configure(state=combo_state)
 
-        if self.auto_switch_mission_enabled:
-            self.switch_btn.configure(
-                text="Switch: ON",
-                bg="#9333ea",
-                activebackground="#7e22ce",
+        # Attack mode contextual panel
+        if self.manual_attack_override:
+            self.attack_mode_btn.configure(
+                text="Attack: MANUAL (Slot 1-8)", bg="#ea580c", activebackground="#c2410c"
             )
+            self.row_atk_script.pack_forget()
+            self.row_atk_universal.pack_forget()
+            if not self.row_atk_manual.winfo_ismapped():
+                self.row_atk_manual.pack(fill=tk.X, pady=(0, 2))
+            for combo in self.atk_combos:
+                combo.configure(state="readonly")
+        elif self.combat_skill_mode == "universal":
+            self.attack_mode_btn.configure(
+                text="Attack: UNIVERSAL (8 Jutsu + 8 Talent)", bg="#0d9488", activebackground="#0f766e"
+            )
+            self.row_atk_script.pack_forget()
+            self.row_atk_manual.pack_forget()
+            if not self.row_atk_universal.winfo_ismapped():
+                self.row_atk_universal.pack(fill=tk.X, pady=(0, 2))
+            j_state = "readonly" if self.universal_use_jutsu else tk.DISABLED
+            for combo in self.univ_j_combos:
+                combo.configure(state=j_state)
+        else:
+            self.attack_mode_btn.configure(
+                text="Attack: SESUAI SCRIPT", bg="#334155", activebackground="#475569"
+            )
+            self.row_atk_manual.pack_forget()
+            self.row_atk_universal.pack_forget()
+            if not self.row_atk_script.winfo_ismapped():
+                self.row_atk_script.pack(fill=tk.X, pady=(0, 2))
+
+        if self.auto_switch_mission_enabled:
+            self.switch_btn.configure(text="Switch: ON", bg="#9333ea", activebackground="#7e22ce")
             self.switch_lv_spin.configure(state=tk.NORMAL)
             self.switch_mission_combo.configure(state="readonly")
         else:
-            self.switch_btn.configure(
-                text="Switch: OFF",
-                bg="#475569",
-                activebackground="#334155",
-            )
+            self.switch_btn.configure(text="Switch: OFF", bg="#475569", activebackground="#334155")
             self.switch_lv_spin.configure(state=tk.DISABLED)
             self.switch_mission_combo.configure(state=tk.DISABLED)
 
-        if self.manual_attack_override:
-            self.attack_mode_btn.configure(
-                text="Attack: MANUAL (Override)",
-                bg="#ea580c",
-                activebackground="#c2410c",
-            )
-            for combo in self.atk_combos:
-                combo.configure(state="readonly")
-        else:
-            self.attack_mode_btn.configure(
-                text="Attack: SESUAI SCRIPT",
-                bg="#334155",
-                activebackground="#475569",
-            )
-            for combo in self.atk_combos:
-                combo.configure(state=tk.DISABLED)
-
         if self.auto_crop_game_area:
-            self.crop_opt_btn.configure(
-                text="Crop+Hemat: ON",
-                bg="#0d9488",
-                activebackground="#0f766e",
-            )
+            self.crop_opt_btn.configure(text="Crop+Hemat: ON", bg="#0d9488", activebackground="#0f766e")
         else:
-            self.crop_opt_btn.configure(
-                text="Crop+Hemat: OFF",
-                bg="#475569",
-                activebackground="#334155",
-            )
+            self.crop_opt_btn.configure(text="Crop+Hemat: OFF", bg="#475569", activebackground="#334155")
 
         if self._shutdown_pending:
-            self.shutdown_btn.configure(
-                text="BATAL SHUTDOWN",
-                bg="#f59e0b",
-                activebackground="#d97706",
-            )
+            self.shutdown_btn.configure(text="BATAL SHUTDOWN", bg="#f59e0b", activebackground="#d97706")
         elif self.auto_shutdown_on_complete:
-            self.shutdown_btn.configure(
-                text="Shutdown: ON",
-                bg="#b91c1c",
-                activebackground="#991b1b",
-            )
+            self.shutdown_btn.configure(text="Shutdown: ON", bg="#b91c1c", activebackground="#991b1b")
         else:
-            self.shutdown_btn.configure(
-                text="Shutdown: OFF",
-                bg="#475569",
-                activebackground="#334155",
-            )
+            self.shutdown_btn.configure(text="Shutdown: OFF", bg="#475569", activebackground="#334155")
 
         if self.auto_login_enabled:
-            self.login_btn.configure(
-                text="Login: ON",
-                bg="#0284c7",
-                activebackground="#0369a1",
-            )
+            self.login_btn.configure(text="Login: ON", bg="#0284c7", activebackground="#0369a1")
         else:
-            self.login_btn.configure(
-                text="Login: OFF",
-                bg="#475569",
-                activebackground="#334155",
-            )
+            self.login_btn.configure(text="Login: OFF", bg="#475569", activebackground="#334155")
 
-        tok_txt = f"{self._last_refills}/{refills_cap}" if self.allow_token_refill else "OFF"
         p = self._progress
         last_t = format_duration_short(p.last_run_seconds)
         avg_t = format_duration_short(p.avg_run_seconds)
@@ -1416,7 +1977,18 @@ class MacroToggleHUD:
         try:
             self.log_text.configure(state=tk.NORMAL)
             for line in lines:
-                self.log_text.insert(tk.END, line + "\n")
+                tag = None
+                upper = line.upper()
+                if "[ERROR]" in upper or "GAGAL" in upper or "BERHENTI" in upper:
+                    tag = "ERR"
+                elif "[WARN" in upper or "PERINGATAN" in upper:
+                    tag = "WARN"
+                elif "SELESAI" in upper or "BERHASIL" in upper or "TERHUBUNG" in upper:
+                    tag = "OK"
+                if tag:
+                    self.log_text.insert(tk.END, line + "\n", tag)
+                else:
+                    self.log_text.insert(tk.END, line + "\n")
             total_lines = int(self.log_text.index("end-1c").split(".")[0])
             if total_lines > 220:
                 self.log_text.delete("1.0", f"{total_lines - 200}.0")

@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import os
+from pathlib import Path
+import socket
+import ssl
+import struct
 import threading
 import time
 import urllib.error
@@ -14,11 +20,17 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 
+from bot.combat_script import list_combat_scripts
 from bot.config import (
     BotConfig,
+    EUDEMON_MONSTERS,
     MANUAL_ATTACK_LABELS,
     MANUAL_ATTACK_OPTIONS,
     MISSION_MODE_LABELS,
+    MISSION_MODES,
+    THANKSGIVING_ENEMIES,
+    normalize_eudemon_monster,
+    normalize_thanksgiving_enemy,
     upsert_login_history,
 )
 from bot.discord_notify import _encode_jpeg
@@ -83,9 +95,11 @@ def send_discord_channel_message(
     description: str,
     color: int = 0x38BDF8,
     frame_bgr: np.ndarray | None = None,
+    fields: list[dict[str, Any]] | None = None,
+    components: list[dict[str, Any]] | None = None,
     timeout: float = 12.0,
 ) -> bool:
-    """Send an embed (with optional live JPEG screenshot) to a Discord channel as Bot."""
+    """Send an embed (with optional fields, components & JPEG screenshot) to a Discord channel."""
     cid = (channel_id or "").strip()
     tok = (bot_token or "").strip()
     if not cid or not tok:
@@ -96,8 +110,12 @@ def send_discord_channel_message(
         "description": description,
         "color": color,
     }
+    if fields:
+        embed["fields"] = fields
     img_bytes = _encode_jpeg(frame_bgr, max_width=1000)
     payload: dict[str, Any] = {"embeds": [embed]}
+    if components is not None:
+        payload["components"] = components
     if img_bytes is not None:
         embed["image"] = {"url": "attachment://screenshot.jpg"}
         payload["attachments"] = [{"id": 0, "filename": "screenshot.jpg"}]
@@ -124,14 +142,66 @@ def send_discord_channel_message(
         return False
 
 
+def _send_discord_interaction_callback(
+    interaction_id: str,
+    interaction_token: str,
+    result: "RemoteCommandResult",
+    *,
+    callback_type: int = 7,
+    timeout: float = 10.0,
+) -> bool:
+    """Respond to a Discord button/select interaction (type 7 = update existing panel in place)."""
+    embed: dict[str, Any] = {
+        "title": result.title,
+        "description": result.description,
+        "color": result.color,
+    }
+    if result.fields:
+        embed["fields"] = result.fields
+    data_obj: dict[str, Any] = {
+        "embeds": [embed],
+    }
+    if result.components is not None:
+        data_obj["components"] = result.components
+    img_bytes = _encode_jpeg(result.frame_bgr, max_width=1000)
+    if img_bytes is not None:
+        embed["image"] = {"url": "attachment://screenshot.jpg"}
+        data_obj["attachments"] = [{"id": 0, "filename": "screenshot.jpg"}]
+        payload = {"type": callback_type, "data": data_obj}
+        body, content_type = _build_channel_multipart(payload, img_bytes)
+    else:
+        data_obj["attachments"] = []
+        payload = {"type": callback_type, "data": data_obj}
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        content_type = "application/json"
+
+    req = urllib.request.Request(
+        f"{DISCORD_API_BASE}/interactions/{interaction_id}/{interaction_token}/callback",
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": content_type,
+            "User-Agent": USER_AGENT,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= int(resp.status) < 300
+    except Exception as exc:
+        logger.warning("Gagal membalas interaksi panel Discord: %s", exc)
+        return False
+
+
 @dataclass(frozen=True)
 class RemoteCommandResult:
-    """Reply returned by executing a chat command from Discord."""
+    """Reply returned by executing a chat command or panel interaction from Discord."""
 
     title: str
     description: str
     color: int = 0x38BDF8
     frame_bgr: np.ndarray | None = None
+    fields: list[dict[str, Any]] | None = None
+    components: list[dict[str, Any]] | None = None
 
 
 _MISSION_ALIASES: dict[str, str] = {
@@ -150,6 +220,10 @@ _MISSION_ALIASES: dict[str, str] = {
     "turkey_pumpkin": "turkey_pumpkin",
     "pumpkin": "turkey_pumpkin",
     "labu": "turkey_pumpkin",
+    "eudemon": "eudemon_garden",
+    "eudemon_garden": "eudemon_garden",
+    "hunting": "eudemon_garden",
+    "hh": "eudemon_garden",
 }
 
 
@@ -177,11 +251,14 @@ class DiscordRemoteBot:
         self.on_config_changed = on_config_changed
         self.on_shutdown_changed = on_shutdown_changed
         self.try_login_fn = try_login_fn
+        self.base_dir = Path(__file__).resolve().parent.parent
         self.poll_interval_seconds = max(1.2, float(poll_interval_seconds))
 
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._gateway_thread: threading.Thread | None = None
+        self._gateway_sock: ssl.SSLSocket | None = None
         self._bot_user_id: str | None = None
         self._active_channel_id: str | None = None
         self._last_message_id: str | None = None
@@ -285,6 +362,345 @@ class DiscordRemoteBot:
         cand = f"slot_{t}"
         return cand if cand in MANUAL_ATTACK_OPTIONS else None
 
+    def _attack_mode_label(self) -> str:
+        if self.config.manual_attack_override:
+            return "MANUAL"
+        if self.config.combat_skill_mode == "universal":
+            return "UNIVERSAL"
+        return "SCRIPT"
+
+    def _cycle_attack_mode(self) -> str:
+        if not self.config.manual_attack_override and self.config.combat_skill_mode != "universal":
+            self.config.manual_attack_override = True
+            self.config.combat_skill_mode = "classic"
+        elif self.config.manual_attack_override:
+            self.config.manual_attack_override = False
+            self.config.combat_skill_mode = "universal"
+        else:
+            self.config.manual_attack_override = False
+            self.config.combat_skill_mode = "classic"
+        return self._attack_mode_label()
+
+    def build_nshub_panel_payload(
+        self,
+        *,
+        include_screenshot: bool = False,
+        notice: str = "",
+    ) -> RemoteCommandResult:
+        """Build an interactive Discord Embed + 5-row Component panel mirroring the NSHUB HUD."""
+        st = self.get_status_fn()
+        snap = st.get("snap")
+        runs = int(st.get("runs", 0))
+        refills = int(st.get("refills", 0))
+        last_action = str(st.get("last_action") or "-")
+
+        if self.controller.stop_requested:
+            state_badge = "■ BERHENTI"
+            panel_color = 0xEF4444
+            toggle_btn_label = "BERHENTI"
+            toggle_btn_style = 4
+        elif self.controller.is_active:
+            state_badge = "● AKTIF (ON)"
+            panel_color = 0x16A34A
+            toggle_btn_label = "MACRO: ON"
+            toggle_btn_style = 3
+        else:
+            state_badge = "● DIJEDA (OFF)"
+            panel_color = 0xD97706
+            toggle_btn_label = "MACRO: OFF"
+            toggle_btn_style = 2
+
+        runs_cap = "∞" if self.config.max_runs is None else str(self.config.max_runs)
+        lv_str = f"Lv {snap.current_level}" if (snap and snap.current_level is not None) else "--"
+        if snap and snap.current_xp is not None and snap.max_xp is not None and snap.max_xp > 0:
+            pct = (snap.current_xp / float(snap.max_xp)) * 100.0
+            xp_str = f"{snap.current_xp:,} / {snap.max_xp:,} ({pct:.1f}%)"
+        else:
+            xp_str = "--"
+        avg_t = format_duration_short(snap.avg_run_seconds if snap else None)
+        sess_t = format_duration_short(snap.session_elapsed_seconds if snap else None)
+        xp_hr = f"{int(round(snap.xp_per_hour)):,}" if (snap and snap.xp_per_hour is not None) else "--"
+        g_hr = f"{int(round(snap.gold_per_hour)):,}" if (snap and snap.gold_per_hour is not None) else "--"
+        if self.config.target_level is not None:
+            if snap and snap.missions_to_target is not None:
+                eta_str = format_duration_short(snap.eta_seconds)
+                target_str = f"Lv {self.config.target_level} (~{snap.missions_to_target}x | ETA {eta_str})"
+            else:
+                target_str = f"Lv {self.config.target_level} (menghitung...)"
+        else:
+            target_str = "Tanpa Target"
+
+        if self.config.mission_mode == "turkey_pumpkin":
+            sub_lbl = dict((k, l) for k, l, _t, _i in THANKSGIVING_ENEMIES).get(
+                normalize_thanksgiving_enemy(self.config.thanksgiving_enemy), "2. Monster Pumpkin"
+            )
+            sub_desc = f"Bos: {sub_lbl}"
+        elif self.config.mission_mode == "eudemon_garden":
+            sub_lbl = dict((k, l) for k, l, _t, _p, _r in EUDEMON_MONSTERS).get(
+                normalize_eudemon_monster(self.config.eudemon_monster), "1. Kamaitachi"
+            )
+            sub_desc = f"Monster: {sub_lbl}"
+        else:
+            sub_desc = f"Script: `{self.config.combat_script_file or 'default.md'}`"
+
+        rec_state = "ON" if self.config.auto_recruit_friends else "OFF"
+        rec_mode = self.config.recruit_mode.upper()
+        atk_mode = self._attack_mode_label()
+        if self.config.manual_attack_override:
+            atk_detail = " → ".join(MANUAL_ATTACK_LABELS.get(k, k) for k in self.config.manual_attack_order)
+        elif self.config.combat_skill_mode == "universal":
+            atk_detail = " → ".join(
+                dict(
+                    [("B_ANY", "Auto"), ("NONE", "-"), ("attack", "Attack")]
+                    + [(f"B{i}", f"AT{i}") for i in range(1, 9)]
+                ).get(k, k)
+                for k in self.config.universal_jutsu_priority
+            )
+        else:
+            atk_detail = self.config.combat_script_file or "default.md"
+
+        fields: list[dict[str, Any]] = [
+            {
+                "name": "Status & Sesi",
+                "value": (
+                    f"**State:** `{state_badge}`\n"
+                    f"**Misi:** `{runs}/{runs_cap}` | **Token:** `{refills}`\n"
+                    f"**Avg:** `{avg_t}` | **Sesi:** `{sess_t}`\n"
+                    f"**Aksi:** `{last_action}`"
+                ),
+                "inline": True,
+            },
+            {
+                "name": f"Karakter ({self.config.character_name})",
+                "value": (
+                    f"**Level:** `{lv_str}`\n"
+                    f"**EXP:** `{xp_str}`\n"
+                    f"**Rate:** ~{xp_hr} XP/j | ~{g_hr} G/j\n"
+                    f"**Target:** {target_str}"
+                ),
+                "inline": True,
+            },
+            {
+                "name": "Kontrol Aktif (NSHUB)",
+                "value": (
+                    f"**Misi:** {MISSION_MODE_LABELS.get(self.config.mission_mode, self.config.mission_mode)} ({sub_desc})\n"
+                    f"**Recruit:** `{rec_state} ({rec_mode})` | **Attack:** `{atk_mode}` (`{atk_detail}`)\n"
+                    f"**Opsi Universal:** Random `{'ON' if self.config.remaining_skills_random else 'OFF'}` · "
+                    f"Talent `{'ON' if self.config.universal_use_talent else 'OFF'}` · "
+                    f"HP/CP `{'ON' if self.config.smart_hp_cp_awareness else 'OFF'}`\n"
+                    f"**Shutdown:** `{'ON' if self.config.auto_shutdown_on_complete else 'OFF'}` | "
+                    f"**Auto-Login:** `{'ON' if self.config.auto_login_enabled else 'OFF'}`"
+                ),
+                "inline": False,
+            },
+        ]
+
+        mission_options = [
+            {
+                "label": MISSION_MODE_LABELS[k][:100],
+                "value": k,
+                "default": (k == self.config.mission_mode),
+            }
+            for k in MISSION_MODES
+        ]
+
+        if self.config.mission_mode == "turkey_pumpkin":
+            cur_tg = normalize_thanksgiving_enemy(self.config.thanksgiving_enemy)
+            sub_placeholder = "Pilih Bos Event Turkey Boss..."
+            sub_options = [
+                {"label": lbl[:100], "value": f"tg:{key}", "default": (key == cur_tg)}
+                for key, lbl, _t, _i in THANKSGIVING_ENEMIES
+            ]
+        elif self.config.mission_mode == "eudemon_garden":
+            cur_eud = normalize_eudemon_monster(self.config.eudemon_monster)
+            sub_placeholder = "Pilih Monster Eudemon Garden..."
+            sub_options = [
+                {"label": lbl[:100], "value": f"eud:{key}", "default": (key == cur_eud)}
+                for key, lbl, _t, _pg, _r in EUDEMON_MONSTERS
+            ]
+        else:
+            scripts_dir = self.config.resolve_combat_scripts_dir(self.base_dir)
+            scripts = list_combat_scripts(scripts_dir) or [self.config.combat_script_file or "default.md"]
+            if self.config.combat_script_file and self.config.combat_script_file not in scripts:
+                scripts.insert(0, self.config.combat_script_file)
+            sub_placeholder = "Pilih Preset Script (.md)..."
+            sub_options = [
+                {
+                    "label": f"Script: {fname}"[:100],
+                    "value": f"scr:{fname}"[:100],
+                    "default": (fname == self.config.combat_script_file),
+                }
+                for fname in scripts[:25]
+            ]
+
+        components: list[dict[str, Any]] = [
+            {
+                "type": 1,
+                "components": [
+                    {"type": 2, "style": toggle_btn_style, "label": toggle_btn_label, "custom_id": "nshub_toggle_macro"},
+                    {"type": 2, "style": 1, "label": "📸 Screenshot", "custom_id": "nshub_screenshot"},
+                    {"type": 2, "style": 2, "label": "🔄 Refresh", "custom_id": "nshub_refresh_browser"},
+                    {"type": 2, "style": 2, "label": "🔁 Update Panel", "custom_id": "nshub_refresh_panel"},
+                ],
+            },
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 3,
+                        "custom_id": "nshub_mission",
+                        "placeholder": "Pilih Misi Aktif...",
+                        "options": mission_options,
+                    }
+                ],
+            },
+            {
+                "type": 1,
+                "components": [
+                    {"type": 2, "style": 1, "label": f"Attack: {atk_mode}", "custom_id": "nshub_cycle_attack"},
+                    {
+                        "type": 2,
+                        "style": (3 if self.config.remaining_skills_random else 2),
+                        "label": f"Random: {'ON' if self.config.remaining_skills_random else 'OFF'}",
+                        "custom_id": "nshub_toggle_random",
+                    },
+                    {
+                        "type": 2,
+                        "style": (3 if self.config.universal_use_talent else 2),
+                        "label": f"Talent: {'ON' if self.config.universal_use_talent else 'OFF'}",
+                        "custom_id": "nshub_toggle_talent",
+                    },
+                    {
+                        "type": 2,
+                        "style": (3 if self.config.smart_hp_cp_awareness else 2),
+                        "label": f"HP/CP: {'ON' if self.config.smart_hp_cp_awareness else 'OFF'}",
+                        "custom_id": "nshub_toggle_hpcp",
+                    },
+                ],
+            },
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": (3 if self.config.auto_recruit_friends else 2),
+                        "label": f"Recruit: {rec_state}",
+                        "custom_id": "nshub_toggle_recruit",
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": f"Mode: {rec_mode}",
+                        "custom_id": "nshub_toggle_recruit_mode",
+                    },
+                    {
+                        "type": 2,
+                        "style": (4 if self.config.auto_shutdown_on_complete else 2),
+                        "label": f"Shutdown: {'ON' if self.config.auto_shutdown_on_complete else 'OFF'}",
+                        "custom_id": "nshub_toggle_shutdown",
+                    },
+                    {"type": 2, "style": 4, "label": "🛑 STOP", "custom_id": "nshub_stop"},
+                ],
+            },
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 3,
+                        "custom_id": "nshub_subtarget",
+                        "placeholder": sub_placeholder,
+                        "options": sub_options,
+                    }
+                ],
+            },
+        ]
+
+        frame_bgr = self.capture_frame_fn() if include_screenshot else None
+        desc = notice.strip() or "Panel kontrol interaktif NSHUB — klik tombol/dropdown di bawah untuk mengatur bot."
+        return RemoteCommandResult(
+            title="🎮 NSHUB · Panel Kontrol Interaktif",
+            description=desc,
+            color=panel_color,
+            frame_bgr=frame_bgr,
+            fields=fields,
+            components=components,
+        )
+
+    def handle_component_interaction(
+        self,
+        custom_id: str,
+        values: list[str] | None = None,
+    ) -> RemoteCommandResult:
+        """Handle Discord button or dropdown interactions and return updated NSHUB panel."""
+        cid = (custom_id or "").strip()
+        val = (values[0] if values else "").strip()
+        notice = ""
+        include_ss = False
+
+        if cid == "nshub_toggle_macro":
+            new_state = not self.controller.is_active
+            self.controller.set_active(new_state, "Discord Panel")
+            notice = f"Macro diubah menjadi **{'AKTIF (ON)' if new_state else 'DIJEDA (OFF)'}**."
+        elif cid == "nshub_screenshot":
+            include_ss = True
+            notice = "Screenshot layar game live diperbarui."
+        elif cid == "nshub_refresh_browser":
+            ok = self.reload_browser_fn()
+            notice = "Tab browser di-reload via CDP." if ok else "Reload tidak tersedia (bukan mode browser_cdp)."
+        elif cid == "nshub_refresh_panel":
+            notice = "Panel NSHUB diperbarui."
+        elif cid == "nshub_mission" and val in MISSION_MODE_LABELS:
+            self.config.mission_mode = val
+            self.config.mission_name = MISSION_MODE_LABELS[val]
+            self.on_config_changed()
+            notice = f"Misi aktif diubah ke **{self.config.mission_name}**."
+        elif cid == "nshub_cycle_attack":
+            lbl = self._cycle_attack_mode()
+            self.on_config_changed()
+            notice = f"Mode Attack diubah ke **{lbl}**."
+        elif cid == "nshub_toggle_random":
+            self.config.remaining_skills_random = not self.config.remaining_skills_random
+            self.on_config_changed()
+            notice = f"Universal Random: **{'ON' if self.config.remaining_skills_random else 'OFF'}**."
+        elif cid == "nshub_toggle_talent":
+            self.config.universal_use_talent = not self.config.universal_use_talent
+            self.on_config_changed()
+            notice = f"Universal Talent: **{'ON' if self.config.universal_use_talent else 'OFF'}**."
+        elif cid == "nshub_toggle_hpcp":
+            self.config.smart_hp_cp_awareness = not self.config.smart_hp_cp_awareness
+            self.on_config_changed()
+            notice = f"Universal HP/CP Smart: **{'ON' if self.config.smart_hp_cp_awareness else 'OFF'}**."
+        elif cid == "nshub_toggle_recruit":
+            self.config.auto_recruit_friends = not self.config.auto_recruit_friends
+            self.on_config_changed()
+            notice = f"Auto-Recruit: **{'ON' if self.config.auto_recruit_friends else 'OFF'}**."
+        elif cid == "nshub_toggle_recruit_mode":
+            self.config.recruit_mode = "manual" if self.config.recruit_mode == "smart" else "smart"
+            self.on_config_changed()
+            notice = f"Mode Recruit: **{self.config.recruit_mode.upper()}**."
+        elif cid == "nshub_toggle_shutdown":
+            self.config.auto_shutdown_on_complete = not self.config.auto_shutdown_on_complete
+            self.on_config_changed()
+            notice = f"Auto-Shutdown: **{'ON' if self.config.auto_shutdown_on_complete else 'OFF'}**."
+        elif cid == "nshub_stop":
+            self.controller.request_stop("Discord Panel STOP")
+            notice = "Permintaan **STOP TOTAL** dikirim."
+        elif cid == "nshub_subtarget" and val:
+            if val.startswith("tg:"):
+                self.config.thanksgiving_enemy = normalize_thanksgiving_enemy(val[3:])
+                self.on_config_changed()
+                notice = f"Bos Event diubah ke **{self.config.thanksgiving_enemy}**."
+            elif val.startswith("eud:"):
+                self.config.eudemon_monster = normalize_eudemon_monster(val[4:])
+                self.on_config_changed()
+                notice = f"Monster Eudemon diubah ke **{self.config.eudemon_monster}**."
+            elif val.startswith("scr:"):
+                self.config.combat_script_file = val[4:]
+                self.on_config_changed()
+                notice = f"Preset Script diubah ke **{self.config.combat_script_file}**."
+
+        return self.build_nshub_panel_payload(include_screenshot=include_ss, notice=notice)
+
     def handle_command(self, raw_text: str) -> RemoteCommandResult | None:
         """Execute one `!command` string and return a Discord reply payload."""
         text = (raw_text or "").strip()
@@ -298,13 +714,14 @@ class DiscordRemoteBot:
             return RemoteCommandResult(
                 title="🤖 Perintah Remote Discord — Ninja Saga Macro",
                 description=(
+                    "`!panel` / `!hud` — **Buka tampilan interaktif NSHUB di Discord**\n"
                     "`!ss` / `!screenshot` — Ambil screenshot layar game live\n"
                     "`!status` — Lihat Level, XP, XP/jam, Gold/jam, ETA & setting\n"
                     "`!on` / `!off` — Nyalakan atau jeda macro\n"
                     "`!refresh` — Refresh tab browser game via CDP\n"
-                    "`!mission <blacksmith|assassins|rock|turkey>` — Ganti misi\n"
+                    "`!mission <blacksmith|assassins|rock|turkey|eudemon>` — Ganti misi\n"
                     "`!recruit <on|off|smart|manual>` — Atur Auto-Recruit\n"
-                    "`!attack <script|manual|8 4 attack>` — Atur Attack 1-3 (Slot 1-8 / attack)\n"
+                    "`!attack <script|universal|manual|8 4 attack>` — Atur Attack\n"
                     "`!target <level|off>` — Set Target Level auto-stop\n"
                     "`!shutdown <on|off|batal|now>` — Atur/batalkan Shutdown PC\n"
                     "`!login [user pass]` — Login otomatis / simpan akun baru\n"
@@ -313,6 +730,10 @@ class DiscordRemoteBot:
                 ),
                 color=0x38BDF8,
             )
+
+        if cmd in ("!panel", "!hud", "!nshub", "!ui"):
+            with_ss = bool(args and args[0].lower() in ("ss", "screenshot", "live"))
+            return self.build_nshub_panel_payload(include_screenshot=with_ss)
 
         if cmd in ("!ss", "!screenshot"):
             frame = self.capture_frame_fn()
@@ -369,14 +790,14 @@ class DiscordRemoteBot:
             if not args:
                 return RemoteCommandResult(
                     title="ℹ️ Pilih Misi",
-                    description="Contoh: `!mission blacksmith`, `!mission assassins`, `!mission rock`, atau `!mission turkey`.",
+                    description="Contoh: `!mission blacksmith`, `!mission assassins`, `!mission rock`, `!mission turkey`, atau `!mission eudemon`.",
                     color=0x38BDF8,
                 )
             key = _MISSION_ALIASES.get(args[0].lower())
             if not key:
                 return RemoteCommandResult(
                     title="❌ Nama Misi Tidak Dikenal",
-                    description="Pilihan valid: `blacksmith`, `assassins`, `rock`, `turkey`.",
+                    description="Pilihan valid: `blacksmith`, `assassins`, `rock`, `turkey`, `eudemon`.",
                     color=0xEF4444,
                 )
             self.config.mission_mode = key
@@ -764,16 +1185,219 @@ class DiscordRemoteBot:
                                 description=reply.description,
                                 color=reply.color,
                                 frame_bgr=reply.frame_bgr,
+                                fields=reply.fields,
+                                components=reply.components,
                             )
 
                 self._wake_event.wait(self.poll_interval_seconds)
 
             self._wake_event.clear()
 
+    @staticmethod
+    def _ws_recv_exact(sock: ssl.SSLSocket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("WebSocket closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    @classmethod
+    def _ws_read_frame(cls, sock: ssl.SSLSocket) -> tuple[int, bytes]:
+        while True:
+            b1, b2 = cls._ws_recv_exact(sock, 2)
+            fin = (b1 & 0x80) != 0
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", cls._ws_recv_exact(sock, 2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", cls._ws_recv_exact(sock, 8))[0]
+            mask_key = cls._ws_recv_exact(sock, 4) if masked else b""
+            payload = bytearray(cls._ws_recv_exact(sock, length))
+            if masked:
+                for i in range(length):
+                    payload[i] ^= mask_key[i % 4]
+            data = bytes(payload)
+            if opcode == 0x9:  # Ping -> send Pong
+                cls._ws_send_frame(sock, 0xA, data)
+                continue
+            if fin:
+                return opcode, data
+            acc = bytearray(data)
+            while True:
+                nb1, nb2 = cls._ws_recv_exact(sock, 2)
+                nfin = (nb1 & 0x80) != 0
+                nop = nb1 & 0x0F
+                nmasked = (nb2 & 0x80) != 0
+                nlen = nb2 & 0x7F
+                if nlen == 126:
+                    nlen = struct.unpack(">H", cls._ws_recv_exact(sock, 2))[0]
+                elif nlen == 127:
+                    nlen = struct.unpack(">Q", cls._ws_recv_exact(sock, 8))[0]
+                nmask = cls._ws_recv_exact(sock, 4) if nmasked else b""
+                ndata = bytearray(cls._ws_recv_exact(sock, nlen))
+                if nmasked:
+                    for i in range(nlen):
+                        ndata[i] ^= nmask[i % 4]
+                if nop == 0x9:
+                    cls._ws_send_frame(sock, 0xA, bytes(ndata))
+                    continue
+                acc.extend(ndata)
+                if nfin:
+                    return opcode, bytes(acc)
+
+    @staticmethod
+    def _ws_send_frame(sock: ssl.SSLSocket, opcode: int, data: bytes) -> None:
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        n = len(data)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack(">H", n))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack(">Q", n))
+        mask = os.urandom(4)
+        header.extend(mask)
+        masked_payload = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        sock.sendall(bytes(header) + masked_payload)
+
+    @staticmethod
+    def _ws_send_json(sock: ssl.SSLSocket, obj: dict[str, Any]) -> None:
+        DiscordRemoteBot._ws_send_frame(sock, 0x1, json.dumps(obj).encode("utf-8"))
+
+    def _connect_gateway_ws(self) -> ssl.SSLSocket:
+        raw_sock = socket.create_connection(("gateway.discord.gg", 443), timeout=15.0)
+        ctx = ssl.create_default_context()
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname="gateway.discord.gg")
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            "GET /?v=10&encoding=json HTTP/1.1\r\n"
+            "Host: gateway.discord.gg\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            f"User-Agent: {USER_AGENT}\r\n\r\n"
+        )
+        tls_sock.sendall(handshake.encode("ascii"))
+        resp_buf = bytearray()
+        while b"\r\n\r\n" not in resp_buf:
+            chunk = tls_sock.recv(1024)
+            if not chunk:
+                raise ConnectionError("Gateway handshake EOF")
+            resp_buf.extend(chunk)
+        status_line = resp_buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+        if "101" not in status_line:
+            raise ConnectionError(f"Gateway handshake failed: {status_line}")
+        tls_sock.settimeout(90.0)
+        return tls_sock
+
+    def _gateway_loop(self) -> None:
+        """Pure-stdlib Discord Gateway listener solely for live !panel Button/Dropdown clicks."""
+        while not self._stop_event.is_set():
+            tok = self.config.discord_bot_token.strip()
+            if not tok:
+                time.sleep(2.0)
+                continue
+
+            sock: ssl.SSLSocket | None = None
+            hb_stop = threading.Event()
+            try:
+                sock = self._connect_gateway_ws()
+                self._gateway_sock = sock
+
+                op_hello, raw_hello = self._ws_read_frame(sock)
+                if op_hello != 0x1:
+                    raise ConnectionError("Unexpected initial frame from Gateway")
+                hello_pkt = json.loads(raw_hello.decode("utf-8"))
+                hb_sec = max(5.0, float(hello_pkt.get("d", {}).get("heartbeat_interval", 41250)) / 1000.0)
+                seq_box: dict[str, int | None] = {"s": None}
+                ws_lock = threading.Lock()
+
+                def _heartbeat() -> None:
+                    while not hb_stop.wait(hb_sec) and not self._stop_event.is_set():
+                        try:
+                            with ws_lock:
+                                self._ws_send_json(sock, {"op": 1, "d": seq_box["s"]})
+                        except Exception:
+                            break
+
+                threading.Thread(target=_heartbeat, name="DiscordGatewayHB", daemon=True).start()
+
+                with ws_lock:
+                    self._ws_send_json(
+                        sock,
+                        {
+                            "op": 2,
+                            "d": {
+                                "token": tok,
+                                "intents": 0,
+                                "properties": {"os": "windows", "browser": "nshub", "device": "nshub"},
+                            },
+                        },
+                    )
+
+                while not self._stop_event.is_set():
+                    if self.config.discord_bot_token.strip() != tok:
+                        break
+                    opcode, raw_data = self._ws_read_frame(sock)
+                    if opcode == 0x8:
+                        break
+                    if opcode != 0x1:
+                        continue
+                    pkt = json.loads(raw_data.decode("utf-8"))
+                    if pkt.get("s") is not None:
+                        seq_box["s"] = int(pkt["s"])
+                    op = pkt.get("op")
+                    if op in (7, 9):
+                        break
+                    if op == 1:
+                        with ws_lock:
+                            self._ws_send_json(sock, {"op": 1, "d": seq_box["s"]})
+                        continue
+                    if op == 0 and pkt.get("t") == "INTERACTION_CREATE":
+                        d = pkt.get("d") or {}
+                        if d.get("type") != 3:
+                            continue
+                        user_obj = (d.get("member") or {}).get("user") or d.get("user") or {}
+                        uid = str(user_obj.get("id", "")).strip()
+                        if self.config.discord_allowed_user_ids and uid not in self.config.discord_allowed_user_ids:
+                            continue
+                        iid = str(d.get("id", "")).strip()
+                        itok = str(d.get("token", "")).strip()
+                        data_block = d.get("data") or {}
+                        cid = str(data_block.get("custom_id", "")).strip()
+                        vals = data_block.get("values") or []
+                        res = self.handle_component_interaction(cid, vals)
+                        if iid and itok:
+                            _send_discord_interaction_callback(iid, itok, res, callback_type=7)
+            except Exception as exc:
+                logger.debug("Discord Gateway listener reconnect: %s", exc)
+            finally:
+                hb_stop.set()
+                self._gateway_sock = None
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+            if not self._stop_event.is_set():
+                time.sleep(5.0)
+
     def reconfigure(self) -> None:
         """Wake the polling loop to apply updated token or channel settings immediately."""
         self._warned_empty_content = False
         self._wake_event.set()
+        if self._gateway_sock is not None:
+            try:
+                self._gateway_sock.close()
+            except Exception:
+                pass
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -786,9 +1410,22 @@ class DiscordRemoteBot:
             daemon=True,
         )
         self._thread.start()
+        self._gateway_thread = threading.Thread(
+            target=self._gateway_loop,
+            name="DiscordGatewayThread",
+            daemon=True,
+        )
+        self._gateway_thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        if self._gateway_sock is not None:
+            try:
+                self._gateway_sock.close()
+            except Exception:
+                pass
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+        if self._gateway_thread is not None and self._gateway_thread.is_alive():
+            self._gateway_thread.join(timeout=2.0)

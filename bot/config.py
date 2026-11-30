@@ -122,11 +122,29 @@ TEMPLATE_CATALOG: tuple[TemplateCatalogItem, ...] = (
         default_check_color=False,
     ),
     TemplateCatalogItem(
+        name="popup_max_friends",
+        title="0e2. Popup 'You cannot recruit more than 2 friends...'",
+        required=False,
+        instruction="Popup peringatan saat party sudah 2 teman ('You cannot recruit more than 2 friends at the same time.'); klik centang hijau lalu lanjut misi.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.35,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
         name="btn_recruit_error_ok",
         title="0f. Centang Hijau Popup Error Recruit",
         required=False,
         instruction="Tombol centang hijau di popup 'You cannot recruit new teammate while you are in team with friends or NPC.'",
         default_threshold=0.84,
+        default_brightness_tolerance=0.28,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="team_badge",
+        title="0g. Ikon Team (0/2 .. 2/2)",
+        required=False,
+        instruction="Ikon lingkaran Team di kiri atas HUD untuk memantau jumlah party 0/2 -> 2/2.",
+        default_threshold=0.76,
         default_brightness_tolerance=0.28,
         default_check_color=True,
     ),
@@ -599,6 +617,159 @@ TEMPLATE_CATALOG: tuple[TemplateCatalogItem, ...] = (
         default_brightness_tolerance=0.40,
         default_check_color=True,
     ),
+    TemplateCatalogItem(
+        name="enemy_turkey",
+        title="4-alt1. Kartu Musuh Turkey (Event Thanksgiving)",
+        required=False,
+        instruction="Gambar kartu bos Turkey di layar Event Thanksgiving.",
+        default_threshold=0.72,
+        default_brightness_tolerance=0.28,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="enemy_fairy",
+        title="4-alt3. Kartu Musuh Fairy Merah (Event Thanksgiving)",
+        required=False,
+        instruction="Gambar kartu bos Fairy Merah di layar Event Thanksgiving.",
+        default_threshold=0.72,
+        default_brightness_tolerance=0.28,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="enemy_yam",
+        title="4-alt4. Kartu Musuh Ubi Ungu (Event Thanksgiving)",
+        required=False,
+        instruction="Gambar kartu bos Ubi Ungu (Yams) di layar Event Thanksgiving.",
+        default_threshold=0.72,
+        default_brightness_tolerance=0.28,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="enemy_corn",
+        title="4-alt5. Kartu Musuh Monster Corn (Event Thanksgiving)",
+        required=False,
+        instruction="Gambar kartu bos Monster Corn di layar Event Thanksgiving.",
+        default_threshold=0.72,
+        default_brightness_tolerance=0.28,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="btn_hunting_house",
+        title="E1. Tombol Hunting House (Menu Desa)",
+        required=False,
+        instruction="Papan nama 'Hunting House' di layar utama desa Ninja Saga.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.28,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="btn_eudemon_garden",
+        title="E2. Tombol Eudemon Garden (Menu Hunting House)",
+        required=False,
+        instruction="Tombol hijau 'Eudemon Garden' di dalam popup Hunting House.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.28,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="eudemon_garden_header",
+        title="E3a. Header 'Eudemon Garden'",
+        required=False,
+        instruction="Ikon + judul 'Eudemon Garden' di pojok kiri atas jendela Eudemon Garden.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.28,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="btn_eudemon_page_next",
+        title="E3b. Panah '>' Halaman Eudemon Garden",
+        required=False,
+        instruction="Tombol panah '>' di sebelah tulisan 1/2 untuk pindah ke halaman 2/2.",
+        default_threshold=0.78,
+        default_brightness_tolerance=0.30,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="eudemon_kamaitachi",
+        title="E3c-1. Monster Kamaitachi (Lv 10 · C)",
+        required=False,
+        instruction="Teks nama monster 'Kamaitachi Level:10' di daftar kiri Eudemon Garden.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.35,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
+        name="eudemon_hell_horse",
+        title="E3c-2. Monster Hell Horse (Lv 20 · C)",
+        required=False,
+        instruction="Teks nama monster 'Hell Horse Level:20' di daftar kiri Eudemon Garden.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.35,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
+        name="eudemon_kabutomushi_musha",
+        title="E3c-3. Monster Kabutomushi Musha (Lv 25 · B)",
+        required=False,
+        instruction="Teks nama monster 'Kabutomushi Musha' di daftar kiri Eudemon Garden.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.35,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
+        name="eudemon_kinkaku_ginkaku",
+        title="E3c-4. Monster Kinkaku & Ginkaku (Lv 30 · B)",
+        required=False,
+        instruction="Teks nama monster 'Kinkaku & Ginkaku' di daftar kiri Eudemon Garden.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.35,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
+        name="eudemon_thunder_eagle",
+        title="E3c-5. Monster Thunder Eagle (Lv 40 · A)",
+        required=False,
+        instruction="Teks nama monster 'Thunder Eagle Level:40' di daftar kiri Eudemon Garden.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.35,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
+        name="btn_eudemon_battle",
+        title="E4. Tombol Battle Hijau (Eudemon Garden)",
+        required=False,
+        instruction="Tombol 'Battle' berwarna hijau (aktif, bukan abu-abu x0) di kanan bawah Eudemon Garden.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.25,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="popup_mission_success",
+        title="E5. Judul Popup 'Mission Success!'",
+        required=False,
+        instruction="Tulisan 'Mission Success!' di bagian atas jendela hasil kemenangan.",
+        default_threshold=0.78,
+        default_brightness_tolerance=0.32,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="popup_select_character",
+        title="00c. Banner 'Select Character' (Slot 1-6)",
+        required=False,
+        instruction="Banner judul 'Select Character' pada layar pemilihan 6 slot karakter.",
+        default_threshold=0.78,
+        default_brightness_tolerance=0.30,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="btn_play_character",
+        title="00d. Tombol 'Play' Select Character (Slot 1-6)",
+        required=False,
+        instruction="Tombol hijau 'Play' di bawah kotak pilihan 6 slot karakter.",
+        default_threshold=0.78,
+        default_brightness_tolerance=0.30,
+        default_check_color=True,
+    ),
 )
 
 CATALOG_BY_NAME: dict[str, TemplateCatalogItem] = {item.name: item for item in TEMPLATE_CATALOG}
@@ -649,14 +820,182 @@ DEFAULT_RECRUIT_FRIENDS: tuple[str, ...] = ("Wyz", "emdiphi")
 
 RECRUIT_MODES: tuple[str, ...] = ("smart", "manual")
 
-MISSION_MODES: tuple[str, ...] = ("turkey_pumpkin", "assassins_plot", "blacksmith_trouble", "rock_village")
+MISSION_MODES: tuple[str, ...] = (
+    "turkey_pumpkin",
+    "eudemon_garden",
+    "assassins_plot",
+    "blacksmith_trouble",
+    "rock_village",
+)
 
 MISSION_MODE_LABELS: dict[str, str] = {
-    "turkey_pumpkin": "Event Turkey Boss - Labu (Pumpkin)",
-    "assassins_plot": "Grade A - The Assassins' Plot",
-    "blacksmith_trouble": "Grade A - Blacksmith's Trouble",
-    "rock_village": "Grade A - Request from the Rock Village",
+    "turkey_pumpkin": "Event Turkey Boss",
+    "eudemon_garden": "Hunting House - Eudemon Garden",
+    "assassins_plot": "Grade A (Lv 54) - The Assassins' Plot",
+    "blacksmith_trouble": "Grade A (Lv 52) - Blacksmith's Trouble",
+    "rock_village": "Grade A (Lv 44) - Request from the Rock Village",
 }
+
+THANKSGIVING_ENEMIES: tuple[tuple[str, str, str, int], ...] = (
+    ("turkey", "1. Turkey", "enemy_turkey", 0),
+    ("pumpkin", "2. Monster Pumpkin", "enemy_pumpkin", 1),
+    ("fairy", "3. Fairy Merah", "enemy_fairy", 2),
+    ("yam", "4. Ubi Ungu (Yams)", "enemy_yam", 3),
+    ("corn", "5. Monster Corn", "enemy_corn", 4),
+)
+THANKSGIVING_ENEMY_BY_KEY: dict[str, tuple[str, str, str, int]] = {
+    key: (key, label, tmpl, idx) for key, label, tmpl, idx in THANKSGIVING_ENEMIES
+}
+VALID_THANKSGIVING_ENEMIES: tuple[str, ...] = tuple(item[0] for item in THANKSGIVING_ENEMIES)
+
+# All 10 Eudemon Garden bosses across Page 1/2 (rows 0..4) and Page 2/2 (rows 0..4).
+# Tuple format: (key, display_label, template_name, page_num, row_idx)
+EUDEMON_MONSTERS: tuple[tuple[str, str, str, int, int], ...] = (
+    ("kamaitachi", "1. Kamaitachi (Lv 10 · C)", "eudemon_kamaitachi", 1, 0),
+    ("hell_horse", "2. Hell Horse (Lv 20 · C)", "eudemon_hell_horse", 1, 1),
+    ("kabutomushi_musha", "3. Kabutomushi Musha (Lv 25 · B)", "eudemon_kabutomushi_musha", 1, 2),
+    ("kinkaku_ginkaku", "4. Kinkaku & Ginkaku (Lv 30 · B)", "eudemon_kinkaku_ginkaku", 1, 3),
+    ("thunder_eagle", "5. Thunder Eagle (Lv 40 · A)", "eudemon_thunder_eagle", 1, 4),
+    ("mammoth_king", "6. Mammoth King (Lv 50 · A) [Hal 2]", "eudemon_mammoth_king", 2, 0),
+    ("oceans_queen", "7. Oceans Queen (Lv 55 · S) [Hal 2]", "eudemon_oceans_queen", 2, 1),
+    ("ghost_soldier", "8. Ghost Soldier (Lv 60 · S) [Hal 2]", "eudemon_ghost_soldier", 2, 2),
+    ("battle_angel", "9. Battle Angel (Lv 70 · S) [Hal 2]", "eudemon_battle_angel", 2, 3),
+    ("infernal_chimera", "10. Infernal Chimera (Lv 80 · S) [Hal 2]", "eudemon_infernal_chimera", 2, 4),
+)
+EUDEMON_MONSTER_BY_KEY: dict[str, tuple[str, str, str, int, int]] = {
+    key: (key, label, tmpl, page_num, row_idx)
+    for key, label, tmpl, page_num, row_idx in EUDEMON_MONSTERS
+}
+VALID_EUDEMON_MONSTERS: tuple[str, ...] = tuple(item[0] for item in EUDEMON_MONSTERS)
+
+VALID_COMBAT_SKILL_MODES: tuple[str, ...] = ("classic", "universal")
+BASIC_SLOT_IDS: tuple[str, ...] = ("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8")
+TALENT_SLOT_IDS: tuple[str, ...] = ("T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8")
+TALENT_RING_LABELS: dict[str, str] = {
+    "T1": "T1 (Atas-Kiri)",
+    "T2": "T2 (Atas-Kanan)",
+    "T3": "T3 (Kiri-Atas)",
+    "T4": "T4 (Kanan-Atas)",
+    "T5": "T5 (Kiri-Bawah)",
+    "T6": "T6 (Kanan-Bawah)",
+    "T7": "T7 (Bawah-Kiri)",
+    "T8": "T8 (Bawah-Kanan)",
+}
+PRIORITY_SKILL_CHOICES: tuple[tuple[str, str], ...] = (
+    ("AUTO", "Auto (Slot 1-8 + Talent)"),
+    ("NONE", "Kosong (-)"),
+    ("T1", TALENT_RING_LABELS["T1"]),
+    ("T2", TALENT_RING_LABELS["T2"]),
+    ("T3", TALENT_RING_LABELS["T3"]),
+    ("T4", TALENT_RING_LABELS["T4"]),
+    ("T5", TALENT_RING_LABELS["T5"]),
+    ("T6", TALENT_RING_LABELS["T6"]),
+    ("T7", TALENT_RING_LABELS["T7"]),
+    ("T8", TALENT_RING_LABELS["T8"]),
+    ("T_ANY", "Talent (Semua T1-T8)"),
+    ("B1", "Slot 1 (B1)"),
+    ("B2", "Slot 2 (B2)"),
+    ("B3", "Slot 3 (B3)"),
+    ("B4", "Slot 4 (B4)"),
+    ("B5", "Slot 5 (B5)"),
+    ("B6", "Slot 6 (B6)"),
+    ("B7", "Slot 7 (B7)"),
+    ("B8", "Slot 8 (B8)"),
+    ("B_ANY", "Slot 1-8 (Mana Saja)"),
+)
+VALID_PRIORITY_SKILLS: tuple[str, ...] = tuple(code for code, _ in PRIORITY_SKILL_CHOICES)
+DEFAULT_PRIORITY_SKILLS: tuple[str, str, str] = ("T1", "B1", "B2")
+
+UNIVERSAL_JUTSU_CHOICES: tuple[tuple[str, str], ...] = (
+    ("B_ANY", "Auto (AT1-AT8)"),
+    ("NONE", "Kosong (-)"),
+    ("B1", "AT1"),
+    ("B2", "AT2"),
+    ("B3", "AT3"),
+    ("B4", "AT4"),
+    ("B5", "AT5"),
+    ("B6", "AT6"),
+    ("B7", "AT7"),
+    ("B8", "AT8"),
+    ("attack", "Attack Biasa"),
+)
+UNIVERSAL_TALENT_CHOICES: tuple[tuple[str, str], ...] = (
+    ("T_ANY", "Auto (T1-T8)"),
+    ("NONE", "Kosong (-)"),
+    ("T1", TALENT_RING_LABELS["T1"]),
+    ("T2", TALENT_RING_LABELS["T2"]),
+    ("T3", TALENT_RING_LABELS["T3"]),
+    ("T4", TALENT_RING_LABELS["T4"]),
+    ("T5", TALENT_RING_LABELS["T5"]),
+    ("T6", TALENT_RING_LABELS["T6"]),
+    ("T7", TALENT_RING_LABELS["T7"]),
+    ("T8", TALENT_RING_LABELS["T8"]),
+)
+DEFAULT_UNIVERSAL_JUTSU_PRIORITY: tuple[str, str, str] = ("B1", "B2", "B_ANY")
+DEFAULT_UNIVERSAL_TALENT_PRIORITY: tuple[str, str, str] = ("T1", "T2", "T_ANY")
+
+
+def normalize_thanksgiving_enemy(value: str | None) -> str:
+    text = str(value or "pumpkin").strip().lower()
+    if text in THANKSGIVING_ENEMY_BY_KEY:
+        return text
+    for key, label, _tmpl, idx in THANKSGIVING_ENEMIES:
+        if text == label.lower() or text == str(idx + 1) or key in text:
+            return key
+    return "pumpkin"
+
+
+def normalize_eudemon_monster(value: str | None) -> str:
+    text = str(value or "kamaitachi").strip().lower()
+    if text in EUDEMON_MONSTER_BY_KEY:
+        return text
+    slug = text.replace("-", "_").replace("&", " ").replace("  ", " ").replace(" ", "_")
+    if slug in EUDEMON_MONSTER_BY_KEY:
+        return slug
+    aliases = {
+        "kabuto": "kabutomushi_musha",
+        "kabutomushi": "kabutomushi_musha",
+        "musha": "kabutomushi_musha",
+        "kinkaku": "kinkaku_ginkaku",
+        "ginkaku": "kinkaku_ginkaku",
+        "eagle": "thunder_eagle",
+        "thunder": "thunder_eagle",
+        "horse": "hell_horse",
+        "hell": "hell_horse",
+        "mammoth": "mammoth_king",
+        "ocean": "oceans_queen",
+        "oceans": "oceans_queen",
+        "queen": "oceans_queen",
+        "ghost": "ghost_soldier",
+        "soldier": "ghost_soldier",
+        "angel": "battle_angel",
+        "chimera": "infernal_chimera",
+        "infernal": "infernal_chimera",
+    }
+    for alias, key in aliases.items():
+        if alias in text:
+            return key
+    for idx, (key, label, _tmpl, _pg, _row) in enumerate(EUDEMON_MONSTERS):
+        if text == label.lower() or text == str(idx + 1) or key in slug:
+            return key
+    return "kamaitachi"
+
+
+def normalize_priority_skill(value: str | None) -> str:
+    text = str(value or "AUTO").strip().upper()
+    if text in ("ATTACK", "ATTACK BIASA", "BASIC ATTACK"):
+        return "attack"
+    if len(text) == 3 and text.startswith("AT") and text[2].isdigit() and "1" <= text[2] <= "8":
+        return f"B{text[2]}"
+    if text in VALID_PRIORITY_SKILLS:
+        return text
+    for code, label in PRIORITY_SKILL_CHOICES:
+        if text == label.upper():
+            return code
+    for code, label in UNIVERSAL_JUTSU_CHOICES:
+        if text == label.upper():
+            return code
+    return "AUTO"
 
 
 @dataclass
@@ -701,7 +1040,7 @@ class TemplateSpec:
 class BotConfig:
     """Top-level configuration for Event Boss MissionRunner and Macro Recorder."""
 
-    mission_name: str = "Event Turkey Boss - Labu (Pumpkin)"
+    mission_name: str = "Event Turkey Boss"
     mission_mode: str = "turkey_pumpkin"
     templates_dir: str = "templates"
     recordings_dir: str = "recordings"
@@ -753,6 +1092,24 @@ class BotConfig:
     login_username: str = ""
     login_password: str = ""
     login_history: list[dict[str, str]] = field(default_factory=list)
+    thanksgiving_enemy: str = "pumpkin"
+    eudemon_monster: str = "kamaitachi"
+    combat_skill_mode: str = "classic"
+    priority_skills: tuple[str, str, str] = DEFAULT_PRIORITY_SKILLS
+    universal_use_jutsu: bool = True
+    universal_use_talent: bool = True
+    universal_jutsu_priority: tuple[str, str, str] = DEFAULT_UNIVERSAL_JUTSU_PRIORITY
+    universal_talent_priority: tuple[str, str, str] = DEFAULT_UNIVERSAL_TALENT_PRIORITY
+    remaining_skills_random: bool = True
+    interleave_talent_basic: bool = True
+    smart_hp_cp_awareness: bool = True
+    low_cp_threshold: float = 0.18
+    low_hp_threshold: float = 0.35
+    browser_monitor_index: int | None = None
+    browser_maximized: bool = False
+    character_slot: int = 1
+    combat_scripts_dir: str = "combat_scripts"
+    combat_script_file: str = "default.md"
     templates: dict[str, TemplateSpec] = field(default_factory=dict)
 
     def resolve_templates_dir(self, base_dir: Path) -> Path:
@@ -765,6 +1122,10 @@ class BotConfig:
 
     def resolve_browser_profile_dir(self, base_dir: Path) -> Path:
         path = Path(self.browser_profile_dir)
+        return path if path.is_absolute() else (base_dir / path)
+
+    def resolve_combat_scripts_dir(self, base_dir: Path) -> Path:
+        path = Path(self.combat_scripts_dir)
         return path if path.is_absolute() else (base_dir / path)
 
 
@@ -816,6 +1177,48 @@ def _parse_manual_attack_order(raw: Any) -> tuple[str, str, str]:
     if not isinstance(raw, (list, tuple)):
         return defaults
     parsed = [str(item) for item in raw if str(item) in MANUAL_ATTACK_OPTIONS]
+    while len(parsed) < 3:
+        parsed.append(defaults[len(parsed)])
+    return (parsed[0], parsed[1], parsed[2])
+
+
+def _parse_priority_skills(raw: Any) -> tuple[str, str, str]:
+    defaults = DEFAULT_PRIORITY_SKILLS
+    if not isinstance(raw, (list, tuple)):
+        return defaults
+    parsed = [normalize_priority_skill(str(item)) for item in list(raw)[:3]]
+    while len(parsed) < 3:
+        parsed.append(defaults[len(parsed)])
+    return (parsed[0], parsed[1], parsed[2])
+
+
+def _parse_universal_jutsu_priority(raw: Any) -> tuple[str, str, str]:
+    valid = {code for code, _ in UNIVERSAL_JUTSU_CHOICES}
+    defaults = DEFAULT_UNIVERSAL_JUTSU_PRIORITY
+    if not isinstance(raw, (list, tuple)):
+        return defaults
+    parsed: list[str] = []
+    for item in list(raw)[:3]:
+        norm = normalize_priority_skill(str(item))
+        if norm == "AUTO":
+            norm = "B_ANY"
+        parsed.append(norm if norm in valid else defaults[len(parsed)])
+    while len(parsed) < 3:
+        parsed.append(defaults[len(parsed)])
+    return (parsed[0], parsed[1], parsed[2])
+
+
+def _parse_universal_talent_priority(raw: Any) -> tuple[str, str, str]:
+    valid = {code for code, _ in UNIVERSAL_TALENT_CHOICES}
+    defaults = DEFAULT_UNIVERSAL_TALENT_PRIORITY
+    if not isinstance(raw, (list, tuple)):
+        return defaults
+    parsed: list[str] = []
+    for item in list(raw)[:3]:
+        norm = normalize_priority_skill(str(item))
+        if norm == "AUTO":
+            norm = "T_ANY"
+        parsed.append(norm if norm in valid else defaults[len(parsed)])
     while len(parsed) < 3:
         parsed.append(defaults[len(parsed)])
     return (parsed[0], parsed[1], parsed[2])
@@ -961,8 +1364,17 @@ def load_config(config_path: Path) -> BotConfig:
     if auto_switch_target not in MISSION_MODES:
         auto_switch_target = "assassins_plot"
 
+    combat_skill_mode = str(raw.get("combat_skill_mode", "classic")).strip().lower()
+    if combat_skill_mode not in VALID_COMBAT_SKILL_MODES:
+        combat_skill_mode = "classic"
+
+    raw_mon_idx = raw.get("browser_monitor_index", None)
+    parsed_mon_idx = int(raw_mon_idx) if raw_mon_idx is not None else None
+    if parsed_mon_idx is not None and parsed_mon_idx < 0:
+        parsed_mon_idx = None
+
     return BotConfig(
-        mission_name=str(raw.get("mission_name", MISSION_MODE_LABELS.get(mission_mode, "Event Turkey Boss - Labu (Pumpkin)"))),
+        mission_name=str(raw.get("mission_name", MISSION_MODE_LABELS.get(mission_mode, "Event Turkey Boss"))),
         mission_mode=mission_mode,
         templates_dir=str(raw.get("templates_dir", "templates")),
         recordings_dir=str(raw.get("recordings_dir", "recordings")),
@@ -1016,6 +1428,24 @@ def load_config(config_path: Path) -> BotConfig:
         login_username=str(raw.get("login_username", "")).strip(),
         login_password=str(raw.get("login_password", "")),
         login_history=_parse_login_history(raw.get("login_history")),
+        thanksgiving_enemy=normalize_thanksgiving_enemy(raw.get("thanksgiving_enemy")),
+        eudemon_monster=normalize_eudemon_monster(raw.get("eudemon_monster")),
+        combat_skill_mode=combat_skill_mode,
+        priority_skills=_parse_priority_skills(raw.get("priority_skills")),
+        universal_use_jutsu=bool(raw.get("universal_use_jutsu", True)),
+        universal_use_talent=bool(raw.get("universal_use_talent", True)),
+        universal_jutsu_priority=_parse_universal_jutsu_priority(raw.get("universal_jutsu_priority")),
+        universal_talent_priority=_parse_universal_talent_priority(raw.get("universal_talent_priority")),
+        remaining_skills_random=bool(raw.get("remaining_skills_random", True)),
+        interleave_talent_basic=bool(raw.get("interleave_talent_basic", True)),
+        smart_hp_cp_awareness=bool(raw.get("smart_hp_cp_awareness", True)),
+        low_cp_threshold=max(0.0, min(0.8, float(raw.get("low_cp_threshold", 0.18)))),
+        low_hp_threshold=max(0.0, min(0.8, float(raw.get("low_hp_threshold", 0.35)))),
+        browser_monitor_index=parsed_mon_idx,
+        browser_maximized=bool(raw.get("browser_maximized", False)),
+        character_slot=min(6, max(1, int(raw.get("character_slot", 1)))),
+        combat_scripts_dir=str(raw.get("combat_scripts_dir", "combat_scripts")).strip() or "combat_scripts",
+        combat_script_file=str(raw.get("combat_script_file", "default.md")).strip(),
         templates=templates,
     )
 
@@ -1079,6 +1509,24 @@ def save_config(config: BotConfig, config_path: Path) -> None:
             for item in config.login_history
             if isinstance(item, dict) and str(item.get("username", "")).strip()
         ],
+        "thanksgiving_enemy": normalize_thanksgiving_enemy(config.thanksgiving_enemy),
+        "eudemon_monster": normalize_eudemon_monster(config.eudemon_monster),
+        "combat_skill_mode": config.combat_skill_mode,
+        "priority_skills": list(config.priority_skills),
+        "universal_use_jutsu": config.universal_use_jutsu,
+        "universal_use_talent": config.universal_use_talent,
+        "universal_jutsu_priority": list(config.universal_jutsu_priority),
+        "universal_talent_priority": list(config.universal_talent_priority),
+        "remaining_skills_random": config.remaining_skills_random,
+        "interleave_talent_basic": config.interleave_talent_basic,
+        "smart_hp_cp_awareness": config.smart_hp_cp_awareness,
+        "low_cp_threshold": config.low_cp_threshold,
+        "low_hp_threshold": config.low_hp_threshold,
+        "browser_monitor_index": config.browser_monitor_index,
+        "browser_maximized": config.browser_maximized,
+        "character_slot": min(6, max(1, int(config.character_slot))),
+        "combat_scripts_dir": config.combat_scripts_dir,
+        "combat_script_file": config.combat_script_file,
         "templates": {
             name: {
                 "filename": spec.filename,

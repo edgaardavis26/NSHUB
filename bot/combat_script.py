@@ -1,0 +1,784 @@
+"""Natural-language Markdown (.md) combat script parser, preset manager, and turn evaluator."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import random
+import re
+from typing import Iterable
+
+from bot.combat_slots import BattleHudSnapshot, CombatDecision, SlotState
+from bot.config import BASIC_SLOT_IDS, TALENT_SLOT_IDS
+
+
+@dataclass(frozen=True)
+class CombatCondition:
+    """Optional battle/turn conditions attached to one natural-language rule."""
+
+    turn_exact: int | None = None
+    turn_min: int | None = None
+    turn_max: int | None = None
+    turn_every: int | None = None
+    turn_parity: str | None = None  # "odd" | "even"
+    cp_below: float | None = None
+    cp_above: float | None = None
+    hp_below: float | None = None
+    hp_above: float | None = None
+    when_restriction: bool = False
+    fallback_rank: int = 1  # 0=conditional, 1=general/sisanya, 2=cooldown/last-resort
+
+    @property
+    def has_explicit_condition(self) -> bool:
+        return any(
+            (
+                self.turn_exact is not None,
+                self.turn_min is not None,
+                self.turn_max is not None,
+                self.turn_every is not None,
+                self.turn_parity is not None,
+                self.cp_below is not None,
+                self.cp_above is not None,
+                self.hp_below is not None,
+                self.hp_above is not None,
+                self.when_restriction,
+            )
+        )
+
+
+@dataclass(frozen=True)
+class CombatRule:
+    """Single parsed combat instruction with condition + ordered target actions."""
+
+    raw_line: str
+    condition: CombatCondition
+    actions: tuple[str, ...]
+    random_order: bool = False
+
+
+@dataclass(frozen=True)
+class ParsedCombatScript:
+    """Full parsed result of a user's Markdown combat preset file."""
+
+    name: str
+    title: str
+    raw_text: str
+    rules: tuple[CombatRule, ...]
+    excluded_actions: frozenset[str] = frozenset()
+    allow_charge: bool = True
+    warnings: tuple[str, ...] = ()
+
+
+DEFAULT_COMBAT_SCRIPT_TEXTS: dict[str, str] = {
+    "default.md": """# Preset Default (Cepat & Hemat)
+# Tulis instruksi dengan bahasa Indonesia atau Inggris bebas:
+- Jika CP di bawah 20%, charge dulu
+- Jika kena restriction, attack biasa
+- Pakai semua talent dulu, lalu slot 1-8 secara berurutan
+- Kalau semua cooldown, attack biasa
+""",
+    "boss_burst.md": """# Boss Burst (Talent + Urutan Jutsu Kuat)
+- Turn 1 pakai slot 8, lalu slot 4
+- Jika CP di bawah 25%, charge dulu
+- Sisanya pakai semua talent lalu slot 1-8
+- Kalau semua cooldown, attack biasa
+""",
+    "hemat_cp.md": """# Hemat CP (Basic Attack + Talent Saja)
+- Jika darah di bawah 30%, pakai semua talent lalu charge
+- Turn ganjil pakai slot 1-8
+- Sisanya attack biasa
+- Jangan pakai charge kecuali CP di bawah 15%
+""",
+}
+
+_COMMA_CLAUSE_SPLIT_RE = re.compile(
+    r",\s*(?=(?:jika|kalau|bila|saat|ketika|apabila|turn|giliran|ronde|"
+    r"awal\s+battle|sisanya|selebihnya|terakhir|default|selanjutnya|"
+    r"jangan|tanpa|hindari|skip|dilarang|if|when|else|otherwise)\b)",
+    re.IGNORECASE,
+)
+
+_ACTION_TOKEN_RE = re.compile(
+    r"(?:"
+    r"(?:(?:pakai|gunakan|use)\s+)?(?:(?:all\s+)?slots?\s*1\s*(?:-|–|s/?d\.?|sampai|hingga|to)\s*8|semua\s+(?:slot|jutsu)(?:\s+(?:dasar|basic))?)"
+    r"|(?:(?:slot|slots)\s*8\s*(?:-|–|s/?d\.?|sampai|hingga|to)\s*1|(?:slot\s+)?kanan\s+ke\s+kiri)"
+    r"|(?:semua\s+talent|talent\s*(?:1\s*(?:-|–|sampai|hingga|s/?d\.?|to)\s*[38]|mana\s*saja|bebas|apa\s*saja|tersedia|apapun)|(?:pakai|gunakan)\s+talent(?!\s*[1-8]\b))"
+    r"|(?:semua\s+skill|\bauto(?:\s*skill)?\b)"
+    r"|\b(?:talent|tl|t)\s*([1-8])\b"
+    r"|\b(?:slot|jutsu|skill|s|b)\s*([1-8])\b"
+    r"|\b(?:charge|isi\s*(?:cp|mana)|cas|recharge)\b"
+    r"|\b(?:attack(?:\s*biasa)?|basic\s*attack|normal\s*attack|serang(?:an)?\s*biasa|pukul\s*biasa|hit\s*biasa)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_NEG_CLAUSE_RE = re.compile(
+    r"\b(?:jangan(?:\s+pernah)?(?:\s+pakai|\s+gunakan)?|tidak\s+usah(?:\s+pakai|\s+gunakan)?|"
+    r"tanpa|hindari|skip|kecuali\s+tidak|do\s+not\s+use|don't\s+use|never\s+use|no)\s+"
+    r"([^,.;\n]+)",
+    re.IGNORECASE,
+)
+
+_EXCEPT_IF_RE = re.compile(
+    r"\bkecuali\s+(?:(?:jika|kalau|bila|saat)\s+)?(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _clamp_ratio_pct(val: str) -> float:
+    num = float(val.replace(",", "."))
+    return max(0.01, min(0.99, num / 100.0))
+
+
+def _normalize_single_match_token(m: re.Match[str], random_hint: bool) -> str:
+    full = m.group(0).lower()
+    if m.group(1):
+        return f"T{m.group(1)}"
+    if m.group(2):
+        return f"B{m.group(2)}"
+    if "kanan ke kiri" in full or re.search(r"8\s*(?:-|–|s/?d|sampai|hingga|to)\s*1", full):
+        return "B_ALL_RL"
+    if "semua talent" in full or "talent" in full:
+        return "T_ANY"
+    if "semua skill" in full or full.strip().startswith("auto"):
+        return "AUTO"
+    if "1" in full and "8" in full or "semua slot" in full or "semua jutsu" in full:
+        return "B_ANY" if random_hint else "B_ALL_LR"
+    if any(k in full for k in ("charge", "isi cp", "isi mana", "cas", "recharge")):
+        return "charge"
+    return "attack"
+
+
+def _extract_tokens(text: str, *, random_hint: bool = False) -> tuple[str, ...]:
+    tokens: list[str] = []
+    for m in _ACTION_TOKEN_RE.finditer(text):
+        tok = _normalize_single_match_token(m, random_hint)
+        if tok not in tokens:
+            tokens.append(tok)
+    return tuple(tokens)
+
+
+def _strip_markdown_syntax(line: str) -> str:
+    s = line.strip()
+    s = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)", "", s)
+    s = s.replace("**", "").replace("__", "").replace("`", "")
+    return s.strip()
+
+
+def _parse_condition_and_strip(clause: str) -> tuple[CombatCondition, str]:
+    work = clause
+    turn_exact: int | None = None
+    turn_min: int | None = None
+    turn_max: int | None = None
+    turn_every: int | None = None
+    turn_parity: str | None = None
+    cp_below: float | None = None
+    cp_above: float | None = None
+    hp_below: float | None = None
+    hp_above: float | None = None
+    when_restriction = False
+    is_cooldown_fallback = False
+    is_general_fallback = False
+
+    def _sub_pattern(pattern: str, handler) -> None:
+        nonlocal work
+        work = re.sub(pattern, handler, work, flags=re.IGNORECASE)
+
+    # Turn range: "turn 1-3" or "giliran 2 sampai 4"
+    def _on_turn_range(m: re.Match[str]) -> str:
+        nonlocal turn_min, turn_max
+        a, b = int(m.group(1)), int(m.group(2))
+        turn_min, turn_max = min(a, b), max(a, b)
+        return " "
+
+    _sub_pattern(r"\b(?:turn|giliran|ronde)\s*(\d+)\s*(?:-|–|s/?d\.?|sampai|hingga|to)\s*(\d+)\b", _on_turn_range)
+
+    # Every N turns: "setiap 3 turn" / "tiap 2 giliran" / "every 3 turns"
+    def _on_turn_every(m: re.Match[str]) -> str:
+        nonlocal turn_every
+        turn_every = max(1, int(m.group(1)))
+        return " "
+
+    _sub_pattern(r"\b(?:setiap|tiap|every)\s*(\d+)\s*(?:turn|giliran|ronde)s?\b", _on_turn_every)
+
+    # Turn >= N / "mulai turn 2" / "setelah turn 1"
+    def _on_turn_min(m: re.Match[str]) -> str:
+        nonlocal turn_min
+        num = int(m.group(2))
+        op = (m.group(1) or "").lower()
+        turn_min = num + 1 if any(k in op for k in ("setelah", "after", "lewat")) else num
+        return " "
+
+    _sub_pattern(r"\b(mulai|dari|setelah|after)\s+(?:turn|giliran|ronde)\s*(?:ke[-\s]*)?(\d+)\b", _on_turn_min)
+
+    def _on_turn_ge(m: re.Match[str]) -> str:
+        nonlocal turn_min
+        turn_min = max(1, int(m.group(1)))
+        return " "
+
+    _sub_pattern(r"\b(?:turn|giliran|ronde)\s*>=\s*(\d+)\b", _on_turn_ge)
+
+    # Parity: turn ganjil / genap
+    def _on_parity(m: re.Match[str]) -> str:
+        nonlocal turn_parity
+        w = m.group(1).lower()
+        turn_parity = "odd" if w in ("ganjil", "odd") else "even"
+        return " "
+
+    _sub_pattern(r"\b(?:turn|giliran|ronde)\s+(ganjil|genap|odd|even)\b", _on_parity)
+
+    # "awal battle" / "giliran pertama" / "turn pertama"
+    def _on_turn_first(_m: re.Match[str]) -> str:
+        nonlocal turn_exact
+        turn_exact = 1
+        return " "
+
+    _sub_pattern(r"\b(?:awal\s+(?:battle|pertarungan|misi)|(?:turn|giliran|ronde)\s+pertama)\b", _on_turn_first)
+
+    # Exact turn: "turn 1" / "giliran ke-2"
+    def _on_turn_exact(m: re.Match[str]) -> str:
+        nonlocal turn_exact
+        if turn_min is None and turn_max is None:
+            turn_exact = max(1, int(m.group(1)))
+        return " "
+
+    _sub_pattern(r"\b(?:turn|giliran|ronde)\s*(?:ke[-\s]*)?(\d+)\b", _on_turn_exact)
+
+    # CP / Mana threshold
+    def _on_cp_cmp(m: re.Match[str]) -> str:
+        nonlocal cp_below, cp_above
+        op = m.group(1).lower()
+        ratio = _clamp_ratio_pct(m.group(2))
+        if any(k in op for k in ("bawah", "kurang", "below", "under", "<")):
+            cp_below = ratio
+        else:
+            cp_above = ratio
+        return " "
+
+    _sub_pattern(
+        r"\b(?:cp|mana|chakra)\s*(di\s*bawah|dibawah|kurang\s*dari|below|under|<=?|"
+        r"di\s*atas|diatas|lebih\s*dari|above|over|>=?)\s*(\d+(?:[.,]\d+)?)\s*%?",
+        _on_cp_cmp,
+    )
+
+    def _on_cp_word(m: re.Match[str]) -> str:
+        nonlocal cp_below, cp_above
+        w = m.group(1).lower()
+        if any(k in w for k in ("rendah", "habis", "low", "kritis", "kosong", "sedikit")):
+            cp_below = 0.20
+        else:
+            cp_above = 0.70
+        return " "
+
+    _sub_pattern(r"\b(?:cp|mana|chakra)\s*(rendah|habis|low|kritis|kosong|sedikit|penuh|full|tinggi)\b", _on_cp_word)
+
+    # HP / Darah threshold
+    def _on_hp_cmp(m: re.Match[str]) -> str:
+        nonlocal hp_below, hp_above
+        op = m.group(1).lower()
+        ratio = _clamp_ratio_pct(m.group(2))
+        if any(k in op for k in ("bawah", "kurang", "below", "under", "<")):
+            hp_below = ratio
+        else:
+            hp_above = ratio
+        return " "
+
+    _sub_pattern(
+        r"\b(?:hp|darah|nyawa)\s*(di\s*bawah|dibawah|kurang\s*dari|below|under|<=?|"
+        r"di\s*atas|diatas|lebih\s*dari|above|over|>=?)\s*(\d+(?:[.,]\d+)?)\s*%?",
+        _on_hp_cmp,
+    )
+
+    def _on_hp_word(m: re.Match[str]) -> str:
+        nonlocal hp_below, hp_above
+        w = m.group(1).lower()
+        if any(k in w for k in ("rendah", "sekarat", "kritis", "low", "tipis")):
+            hp_below = 0.35
+        else:
+            hp_above = 0.75
+        return " "
+
+    _sub_pattern(r"\b(?:hp|darah|nyawa)\s*(rendah|sekarat|kritis|low|tipis|penuh|full|tinggi)\b", _on_hp_word)
+
+    # Restriction
+    if re.search(r"\b(?:restriction|tidak\s+bisa\s+(?:skill|jutsu)|kena\s+silent|terkena\s+restriction)\b", work, re.IGNORECASE):
+        when_restriction = True
+        work = re.sub(
+            r"\b(?:jika|kalau|bila|saat|kena|terkena)?\s*(?:restriction|tidak\s+bisa\s+(?:skill|jutsu)|kena\s+silent)\b",
+            " ",
+            work,
+            flags=re.IGNORECASE,
+        )
+
+    if re.search(r"\b(?:(?:kalau|jika|bila|saat)\s+(?:semua\s+)?(?:cooldown|cd|habis)|terakhir|last\s+resort|fallback)\b", work, re.IGNORECASE):
+        is_cooldown_fallback = True
+    elif re.search(r"\b(?:sisanya|selebihnya|selainnya|default|else|otherwise)\b", work, re.IGNORECASE):
+        is_general_fallback = True
+
+    has_cond = any(
+        (
+            turn_exact is not None,
+            turn_min is not None,
+            turn_max is not None,
+            turn_every is not None,
+            turn_parity is not None,
+            cp_below is not None,
+            cp_above is not None,
+            hp_below is not None,
+            hp_above is not None,
+            when_restriction,
+        )
+    )
+    if is_cooldown_fallback:
+        fallback_rank = 2
+    elif is_general_fallback or not has_cond:
+        fallback_rank = 1
+    else:
+        fallback_rank = 0
+
+    cond = CombatCondition(
+        turn_exact=turn_exact,
+        turn_min=turn_min,
+        turn_max=turn_max,
+        turn_every=turn_every,
+        turn_parity=turn_parity,
+        cp_below=cp_below,
+        cp_above=cp_above,
+        hp_below=hp_below,
+        hp_above=hp_above,
+        when_restriction=when_restriction,
+        fallback_rank=fallback_rank,
+    )
+    return cond, work
+
+
+def parse_combat_script(text: str, *, name: str = "default.md") -> ParsedCombatScript:
+    """Parse free-form Markdown natural language instructions into ordered combat rules."""
+    title = name
+    rules: list[CombatRule] = []
+    excluded: set[str] = set()
+    allow_charge = True
+    warnings: list[str] = []
+    in_code_block = False
+
+    for raw_line in (text or "").splitlines():
+        stripped_line = raw_line.strip()
+        if stripped_line.startswith("```"):
+            in_code_block = not in_code_block
+            continue
+        if in_code_block or not stripped_line:
+            continue
+        if stripped_line.startswith("#"):
+            heading = stripped_line.lstrip("#").strip()
+            if heading and title == name:
+                title = heading
+            continue
+
+        body = _strip_markdown_syntax(stripped_line)
+        if not body:
+            continue
+
+        sentences = [
+            seg.strip()
+            for seg in re.split(r"(?<!\d)[.;]+(?!\d)", body)
+            if seg.strip()
+        ]
+        clauses: list[str] = []
+        for sent in sentences:
+            for sub in _COMMA_CLAUSE_SPLIT_RE.split(sent):
+                cleaned = sub.strip()
+                if cleaned:
+                    clauses.append(cleaned)
+
+        for clause in clauses:
+            # Handle "... kecuali jika <cond>" exception clauses cleanly (e.g. "Jangan pakai charge kecuali CP di bawah 15%")
+            except_cond_text = ""
+            m_exc = _EXCEPT_IF_RE.search(clause)
+            main_part = clause
+            if m_exc:
+                except_cond_text = m_exc.group(1).strip()
+                main_part = clause[: m_exc.start()].strip()
+
+            neg_matched = False
+            positive_part = main_part
+            for m_neg in _NEG_CLAUSE_RE.finditer(main_part):
+                neg_matched = True
+                neg_span = m_neg.group(1)
+                neg_toks = _extract_tokens(neg_span)
+                for tok in neg_toks:
+                    if tok == "charge":
+                        allow_charge = False
+                    elif tok == "T_ANY":
+                        excluded.update(TALENT_SLOT_IDS)
+                    elif tok in ("B_ALL_LR", "B_ALL_RL", "B_ANY"):
+                        excluded.update(BASIC_SLOT_IDS)
+                    elif tok == "AUTO":
+                        excluded.update(TALENT_SLOT_IDS)
+                        excluded.update(BASIC_SLOT_IDS)
+                    else:
+                        excluded.add(tok)
+                positive_part = positive_part.replace(m_neg.group(0), " ")
+
+            if m_exc and except_cond_text:
+                exc_cond, _ = _parse_condition_and_strip(except_cond_text)
+                exc_toks = _extract_tokens(main_part)
+                if exc_cond.has_explicit_condition and exc_toks:
+                    rules.append(
+                        CombatRule(
+                            raw_line=clause,
+                            condition=exc_cond,
+                            actions=exc_toks,
+                            random_order=False,
+                        )
+                    )
+                    continue
+
+            cond, remaining_text = _parse_condition_and_strip(positive_part)
+            random_hint = bool(re.search(r"\b(?:acak|random|ngacak)\b", remaining_text, re.IGNORECASE))
+            actions = _extract_tokens(remaining_text, random_hint=random_hint)
+            if actions:
+                rules.append(
+                    CombatRule(
+                        raw_line=clause,
+                        condition=cond,
+                        actions=actions,
+                        random_order=random_hint,
+                    )
+                )
+            elif not neg_matched:
+                warnings.append(clause)
+
+    return ParsedCombatScript(
+        name=name,
+        title=title,
+        raw_text=text or "",
+        rules=tuple(rules),
+        excluded_actions=frozenset(excluded),
+        allow_charge=allow_charge,
+        warnings=tuple(warnings),
+    )
+
+
+def _condition_matches(
+    cond: CombatCondition,
+    *,
+    turn_number: int,
+    hp_ratio: float | None,
+    cp_ratio: float | None,
+    restriction_active: bool,
+) -> bool:
+    if cond.when_restriction and not restriction_active:
+        return False
+    if cond.turn_exact is not None and turn_number != cond.turn_exact:
+        return False
+    if cond.turn_min is not None and turn_number < cond.turn_min:
+        return False
+    if cond.turn_max is not None and turn_number > cond.turn_max:
+        return False
+    if cond.turn_every is not None and (turn_number % cond.turn_every) != 0:
+        return False
+    if cond.turn_parity == "odd" and (turn_number % 2) == 0:
+        return False
+    if cond.turn_parity == "even" and (turn_number % 2) != 0:
+        return False
+    if cond.cp_below is not None:
+        if cp_ratio is None or cp_ratio >= cond.cp_below:
+            return False
+    if cond.cp_above is not None:
+        if cp_ratio is None or cp_ratio < cond.cp_above:
+            return False
+    if cond.hp_below is not None:
+        if hp_ratio is None or hp_ratio >= cond.hp_below:
+            return False
+    if cond.hp_above is not None:
+        if hp_ratio is None or hp_ratio < cond.hp_above:
+            return False
+    return True
+
+
+def _expand_rule_slots(
+    token: str,
+    hud: BattleHudSnapshot,
+    *,
+    excluded: frozenset[str],
+    blocked: set[str],
+    restriction_active: bool,
+    allow_charge: bool,
+    rng: random.Random,
+) -> list[tuple[str, SlotState, str]]:
+    out: list[tuple[str, SlotState, str]] = []
+
+    def _can_use_skill(slot_id: str, slot: SlotState | None) -> bool:
+        return bool(
+            not restriction_active
+            and slot is not None
+            and slot.status == "ready"
+            and slot_id not in excluded
+            and slot_id not in blocked
+        )
+
+    if token in hud.basic_slots:
+        s = hud.basic_slots[token]
+        if _can_use_skill(token, s):
+            out.append((token, s, "basic"))
+    elif token in hud.talent_slots:
+        s = hud.talent_slots[token]
+        if _can_use_skill(token, s):
+            out.append((token, s, "talent"))
+    elif token == "B_ALL_LR":
+        for sid in BASIC_SLOT_IDS:
+            s = hud.basic_slots.get(sid)
+            if _can_use_skill(sid, s) and s is not None:
+                out.append((sid, s, "basic"))
+    elif token == "B_ALL_RL":
+        for sid in reversed(BASIC_SLOT_IDS):
+            s = hud.basic_slots.get(sid)
+            if _can_use_skill(sid, s) and s is not None:
+                out.append((sid, s, "basic"))
+    elif token == "B_ANY":
+        pool = [
+            (sid, hud.basic_slots[sid], "basic")
+            for sid in BASIC_SLOT_IDS
+            if sid in hud.basic_slots and _can_use_skill(sid, hud.basic_slots[sid])
+        ]
+        rng.shuffle(pool)
+        out.extend(pool)
+    elif token == "T_ANY":
+        for tid in TALENT_SLOT_IDS:
+            s = hud.talent_slots.get(tid)
+            if _can_use_skill(tid, s) and s is not None:
+                out.append((tid, s, "talent"))
+    elif token == "AUTO":
+        for tid in TALENT_SLOT_IDS:
+            s = hud.talent_slots.get(tid)
+            if _can_use_skill(tid, s) and s is not None:
+                out.append((tid, s, "talent"))
+        for sid in BASIC_SLOT_IDS:
+            s = hud.basic_slots.get(sid)
+            if _can_use_skill(sid, s) and s is not None:
+                out.append((sid, s, "basic"))
+    elif token == "attack":
+        if (
+            hud.attack_slot.status == "ready"
+            and "attack" not in excluded
+            and "attack" not in blocked
+        ):
+            out.append(("attack", hud.attack_slot, "attack"))
+    elif token == "charge":
+        if (
+            allow_charge
+            and hud.charge_slot.status == "ready"
+            and "charge" not in excluded
+            and "charge" not in blocked
+        ):
+            out.append(("charge", hud.charge_slot, "charge"))
+    return out
+
+
+def evaluate_combat_script(
+    script: ParsedCombatScript,
+    hud: BattleHudSnapshot,
+    *,
+    turn_number: int = 1,
+    restriction_active: bool = False,
+    blocked_actions: Iterable[str] = (),
+    rng: random.Random | None = None,
+) -> CombatDecision | None:
+    """Evaluate parsed script rules in priority rank order against the current battle HUD."""
+    rand = rng or random.Random()
+    blocked = set(blocked_actions)
+
+    # Sort stably by fallback_rank: 0 (conditional) -> 1 (general/sisanya) -> 2 (cooldown/fallback)
+    ordered_rules = sorted(enumerate(script.rules), key=lambda pair: (pair[1].condition.fallback_rank, pair[0]))
+
+    for _idx, rule in ordered_rules:
+        if not _condition_matches(
+            rule.condition,
+            turn_number=max(1, int(turn_number)),
+            hp_ratio=hud.hp_ratio,
+            cp_ratio=hud.cp_ratio,
+            restriction_active=restriction_active,
+        ):
+            continue
+
+        rule_allow_charge = script.allow_charge or (rule.condition.has_explicit_condition and "charge" in rule.actions)
+        tokens = list(rule.actions)
+        if rule.random_order and len(tokens) > 1:
+            rand.shuffle(tokens)
+
+        for tok in tokens:
+            candidates = _expand_rule_slots(
+                tok,
+                hud,
+                excluded=script.excluded_actions,
+                blocked=blocked,
+                restriction_active=restriction_active,
+                allow_charge=rule_allow_charge,
+                rng=rand,
+            )
+            if candidates:
+                act_key, slot, skill_kind = candidates[0]
+                return CombatDecision(
+                    action_key=act_key,
+                    slot=slot,
+                    reason=f"script:{script.name}:{rule.raw_line[:40]}",
+                    skill_kind=skill_kind,
+                )
+
+    # Safety fallback so battle never stalls if every rule is on cooldown or restricted
+    if (
+        hud.attack_slot.status == "ready"
+        and "attack" not in script.excluded_actions
+        and "attack" not in blocked
+    ):
+        return CombatDecision(
+            action_key="attack",
+            slot=hud.attack_slot,
+            reason=f"script:{script.name}:fallback_attack",
+            skill_kind="attack",
+        )
+    if (
+        script.allow_charge
+        and hud.charge_slot.status == "ready"
+        and "charge" not in script.excluded_actions
+        and "charge" not in blocked
+    ):
+        return CombatDecision(
+            action_key="charge",
+            slot=hud.charge_slot,
+            reason=f"script:{script.name}:fallback_charge",
+            skill_kind="charge",
+        )
+    return None
+
+
+def _describe_condition(cond: CombatCondition) -> str:
+    parts: list[str] = []
+    if cond.turn_exact is not None:
+        parts.append(f"Turn == {cond.turn_exact}")
+    if cond.turn_min is not None and cond.turn_max is not None:
+        parts.append(f"Turn {cond.turn_min}-{cond.turn_max}")
+    elif cond.turn_min is not None:
+        parts.append(f"Turn >= {cond.turn_min}")
+    elif cond.turn_max is not None:
+        parts.append(f"Turn <= {cond.turn_max}")
+    if cond.turn_every is not None:
+        parts.append(f"Tiap {cond.turn_every} Turn")
+    if cond.turn_parity == "odd":
+        parts.append("Turn Ganjil")
+    elif cond.turn_parity == "even":
+        parts.append("Turn Genap")
+    if cond.cp_below is not None:
+        parts.append(f"CP < {int(round(cond.cp_below * 100))}%")
+    if cond.cp_above is not None:
+        parts.append(f"CP >= {int(round(cond.cp_above * 100))}%")
+    if cond.hp_below is not None:
+        parts.append(f"HP < {int(round(cond.hp_below * 100))}%")
+    if cond.hp_above is not None:
+        parts.append(f"HP >= {int(round(cond.hp_above * 100))}%")
+    if cond.when_restriction:
+        parts.append("Kena Restriction")
+    if parts:
+        return " & ".join(parts)
+    if cond.fallback_rank >= 2:
+        return "Fallback (Jika Semua Cooldown)"
+    return "Aturan Utama"
+
+
+_TOKEN_LABEL: dict[str, str] = {
+    "B1": "Slot 1",
+    "B2": "Slot 2",
+    "B3": "Slot 3",
+    "B4": "Slot 4",
+    "B5": "Slot 5",
+    "B6": "Slot 6",
+    "B7": "Slot 7",
+    "B8": "Slot 8",
+    "T1": "Talent 1",
+    "T2": "Talent 2",
+    "T3": "Talent 3",
+    "T4": "Talent 4",
+    "T5": "Talent 5",
+    "T6": "Talent 6",
+    "T7": "Talent 7",
+    "T8": "Talent 8",
+    "B_ALL_LR": "Slot 1→8",
+    "B_ALL_RL": "Slot 8→1",
+    "B_ANY": "Slot 1-8 (Acak)",
+    "T_ANY": "Semua Talent (T1-T8)",
+    "AUTO": "Semua Talent + Slot 1-8",
+    "attack": "Attack Biasa",
+    "charge": "Charge",
+}
+
+
+def format_script_preview(script: ParsedCombatScript) -> str:
+    """Format parsed script rules and warnings as a human-readable Indonesian summary."""
+    lines: list[str] = [f"Preset: {script.title} ({script.name})"]
+    if not script.rules and not script.excluded_actions and script.allow_charge:
+        lines.append("- Belum ada aturan aksi yang terbaca.")
+    else:
+        ordered = sorted(enumerate(script.rules), key=lambda pair: (pair[1].condition.fallback_rank, pair[0]))
+        for idx, (_orig, rule) in enumerate(ordered, start=1):
+            cond_lbl = _describe_condition(rule.condition)
+            act_lbl = " -> ".join(_TOKEN_LABEL.get(tok, tok) for tok in rule.actions)
+            if rule.random_order:
+                act_lbl += " (acak)"
+            lines.append(f"{idx}. [{cond_lbl}] => {act_lbl}")
+        if not script.allow_charge:
+            lines.append("• Larangan: Jangan pakai Charge (kecuali syarat khusus di atas)")
+        extra_excl = sorted(a for a in script.excluded_actions if a != "charge")
+        if extra_excl:
+            lbls = ", ".join(_TOKEN_LABEL.get(a, a) for a in extra_excl)
+            lines.append(f"• Dilewati (Skip): {lbls}")
+    if script.warnings:
+        lines.append("")
+        lines.append("Catatan (kalimat belum terbaca):")
+        for warn in script.warnings:
+            lines.append(f"  ? {warn}")
+    return "\n".join(lines)
+
+
+def ensure_default_combat_scripts(scripts_dir: Path) -> None:
+    """Ensure combat_scripts/ exists and contains starter Markdown preset files."""
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    for fname, content in DEFAULT_COMBAT_SCRIPT_TEXTS.items():
+        target = scripts_dir / fname
+        if not target.exists():
+            target.write_text(content, encoding="utf-8")
+
+
+def sanitize_script_filename(filename: str) -> str:
+    stem = Path(filename.strip()).stem
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")
+    if not cleaned:
+        cleaned = "custom_script"
+    return f"{cleaned}.md"
+
+
+def list_combat_scripts(scripts_dir: Path) -> list[str]:
+    """Return sorted list of Markdown combat preset filenames inside scripts_dir."""
+    if not scripts_dir.is_dir():
+        return []
+    return sorted(p.name for p in scripts_dir.glob("*.md") if p.is_file())
+
+
+def load_combat_script_file(scripts_dir: Path, filename: str) -> ParsedCombatScript | None:
+    """Read and parse one Markdown combat script file if it exists."""
+    if not filename or not filename.strip():
+        return None
+    target = scripts_dir / Path(filename.strip()).name
+    if not target.is_file():
+        return None
+    text = target.read_text(encoding="utf-8", errors="replace")
+    return parse_combat_script(text, name=target.name)
+
+
+def save_combat_script_file(scripts_dir: Path, filename: str, content: str) -> Path:
+    """Save Markdown combat script text safely inside scripts_dir and return its path."""
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = sanitize_script_filename(filename)
+    target = scripts_dir / safe_name
+    normalized = content.rstrip() + "\n"
+    target.write_text(normalized, encoding="utf-8")
+    return target

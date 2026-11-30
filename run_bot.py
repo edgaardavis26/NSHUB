@@ -15,9 +15,12 @@ from bot.browser_cdp import (
     CdpBrowserSession,
     CdpInputBackend,
     CdpScreenBackend,
+    find_monitor_index,
+    list_monitor_choices,
     pick_target_monitor,
 )
 from bot.cloud_web import CloudWebServer
+from bot.combat_script import ensure_default_combat_scripts
 from bot.config import (
     DEFAULT_COMBAT_PRIORITY,
     MANUAL_ATTACK_LABELS,
@@ -284,7 +287,18 @@ def main(argv: list[str] | None = None) -> int:
         config.browser_profile_dir = args.browser_profile_dir
 
     use_cdp = config.input_mode == "browser_cdp"
-    target_mon = pick_target_monitor(config.browser_prefer_monitor) if use_cdp else None
+    monitor_items = list_monitor_choices()
+    monitor_choices = [(idx, label) for idx, _mon, label in monitor_items]
+    target_mon = (
+        pick_target_monitor(config.browser_prefer_monitor, config.browser_monitor_index)
+        if use_cdp
+        else pick_target_monitor(config.browser_prefer_monitor, config.browser_monitor_index)
+    )
+    selected_monitor_idx = (
+        config.browser_monitor_index
+        if config.browser_monitor_index is not None and 0 <= config.browser_monitor_index < len(monitor_items)
+        else find_monitor_index([m for _i, m, _l in monitor_items], target_mon)
+    )
 
     missing = find_missing_required_templates(config, BASE_DIR)
     if missing:
@@ -336,6 +350,8 @@ def main(argv: list[str] | None = None) -> int:
             profile_dir=config.resolve_browser_profile_dir(BASE_DIR),
             target_url=config.browser_url,
             prefer_monitor=config.browser_prefer_monitor,
+            monitor_index=config.browser_monitor_index,
+            maximized=config.browser_maximized,
             auto_launch=True,
             auto_crop_game_area=config.auto_crop_game_area,
             low_resource_browser_mode=config.low_resource_browser_mode,
@@ -343,6 +359,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             cdp_session.ensure_connected(wait_seconds=18.0)
         except Exception as exc:
+            logging.getLogger("ninjasaga_boss_macro").error(
+                "Gagal membuka/terhubung ke browser CDP: %s", exc
+            )
             print(f"\n[!] Gagal membuka/terhubung ke browser CDP: {exc}")
             return 1
         print(
@@ -569,7 +588,23 @@ def main(argv: list[str] | None = None) -> int:
         order_lbl = " -> ".join(MANUAL_ATTACK_LABELS.get(k, k) for k in order)
         logging.getLogger("ninjasaga_boss_macro").info(
             "Preferensi Attack diubah: %s",
-            f"MANUAL ({order_lbl})" if override else "SESUAI SCRIPT",
+            f"MANUAL ({order_lbl})" if override else f"SESUAI SCRIPT ({config.combat_script_file or 'klasik'})",
+        )
+
+    combat_scripts_dir = config.resolve_combat_scripts_dir(BASE_DIR)
+    ensure_default_combat_scripts(combat_scripts_dir)
+
+    def _on_change_combat_script(script_name: str) -> None:
+        config.combat_script_file = script_name.strip() or "default.md"
+        if active_runner_box.get("runner") is not None:
+            active_runner_box["runner"]._cached_combat_script = None
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Preset Script Attack diubah ke: %s",
+            config.combat_script_file,
         )
 
     def _on_toggle_auto_shutdown(enabled: bool) -> None:
@@ -599,6 +634,103 @@ def main(argv: list[str] | None = None) -> int:
 
     remote_bot: DiscordRemoteBot | None = None
     active_runner_box: dict[str, BossMissionRunner | None] = {"runner": None}
+
+    def _on_select_thanksgiving_enemy(enemy_key: str) -> None:
+        config.thanksgiving_enemy = enemy_key
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        if active_runner_box.get("runner") is not None:
+            active_runner_box["runner"].pumpkin_selected_this_round = False
+        logging.getLogger("ninjasaga_boss_macro").info("Target Bos Thanksgiving diubah ke: %s", enemy_key)
+
+    def _on_select_eudemon_monster(monster_key: str) -> None:
+        config.eudemon_monster = monster_key
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        if active_runner_box.get("runner") is not None:
+            active_runner_box["runner"].monster_selected_this_round = False
+        logging.getLogger("ninjasaga_boss_macro").info("Target Monster Eudemon diubah ke: %s", monster_key)
+
+    def _on_select_max_runs(cap_val: int | None) -> None:
+        config.max_runs = cap_val
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Target jumlah battle diubah ke: %s", f"{cap_val}x" if cap_val is not None else "∞ (Tanpa Batas)"
+        )
+
+    def _on_reset_runs() -> None:
+        if active_runner_box.get("runner") is not None:
+            active_runner_box["runner"].reset_run_counter()
+        logging.getLogger("ninjasaga_boss_macro").info("Counter putaran misi di-reset ke 0.")
+
+    def _on_select_monitor(mon_idx: int, maximized: bool) -> None:
+        config.browser_monitor_index = mon_idx
+        config.browser_maximized = bool(maximized)
+        if 0 <= mon_idx < len(monitor_items):
+            mon_bounds = monitor_items[mon_idx][1]
+            config.browser_prefer_monitor = "primary" if mon_bounds.is_primary else "secondary"
+            if use_cdp and cdp_session is not None:
+                try:
+                    cdp_session.apply_monitor_bounds(
+                        mon_bounds, maximized=config.browser_maximized, monitor_index=mon_idx
+                    )
+                except Exception as exc:
+                    logging.getLogger("ninjasaga_boss_macro").warning("Gagal pindah monitor CDP: %s", exc)
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+
+    def _on_select_character_slot(slot_num: int) -> None:
+        config.character_slot = min(6, max(1, int(slot_num)))
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info("Slot Karakter Select Character diubah ke: #%d", config.character_slot)
+
+    def _on_change_universal_combat(opts: dict[str, object]) -> None:
+        mode = str(opts.get("combat_skill_mode", config.combat_skill_mode))
+        if mode in ("classic", "universal"):
+            config.combat_skill_mode = mode
+        prios = opts.get("priority_skills")
+        if isinstance(prios, (list, tuple)) and len(prios) == 3:
+            config.priority_skills = (str(prios[0]), str(prios[1]), str(prios[2]))
+        if "universal_use_jutsu" in opts:
+            config.universal_use_jutsu = bool(opts["universal_use_jutsu"])
+        if "universal_use_talent" in opts:
+            config.universal_use_talent = bool(opts["universal_use_talent"])
+        j_prios = opts.get("universal_jutsu_priority")
+        if isinstance(j_prios, (list, tuple)) and len(j_prios) == 3:
+            config.universal_jutsu_priority = (str(j_prios[0]), str(j_prios[1]), str(j_prios[2]))
+        t_prios = opts.get("universal_talent_priority")
+        if isinstance(t_prios, (list, tuple)) and len(t_prios) == 3:
+            config.universal_talent_priority = (str(t_prios[0]), str(t_prios[1]), str(t_prios[2]))
+        if "remaining_skills_random" in opts:
+            config.remaining_skills_random = bool(opts["remaining_skills_random"])
+        if "interleave_talent_basic" in opts:
+            config.interleave_talent_basic = bool(opts["interleave_talent_basic"])
+        if "smart_hp_cp_awareness" in opts:
+            config.smart_hp_cp_awareness = bool(opts["smart_hp_cp_awareness"])
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Mode Skill diperbarui: %s (Jutsu[%s]: %s | Talent[%s]: %s)",
+            config.combat_skill_mode.upper(),
+            "ON" if config.universal_use_jutsu else "OFF",
+            "->".join(config.universal_jutsu_priority),
+            "ON" if config.universal_use_talent else "OFF",
+            "->".join(config.universal_talent_priority),
+        )
 
     def _on_change_login(enabled: bool, username: str, password: str) -> None:
         config.auto_login_enabled = bool(enabled)
@@ -661,6 +793,18 @@ def main(argv: list[str] | None = None) -> int:
             on_scan_friends=_on_scan_friends,
             mission_mode=config.mission_mode,
             on_toggle_mission=_on_toggle_mission,
+            thanksgiving_enemy=config.thanksgiving_enemy,
+            eudemon_monster=config.eudemon_monster,
+            on_select_thanksgiving_enemy=_on_select_thanksgiving_enemy,
+            on_select_eudemon_monster=_on_select_eudemon_monster,
+            on_select_max_runs=_on_select_max_runs,
+            on_reset_runs=_on_reset_runs,
+            monitor_choices=monitor_choices,
+            selected_monitor_index=selected_monitor_idx,
+            browser_maximized=config.browser_maximized,
+            on_select_monitor=_on_select_monitor,
+            character_slot=config.character_slot,
+            on_select_character_slot=_on_select_character_slot,
             target_level=config.target_level,
             on_change_target_level=_on_change_target_level,
             discord_webhook_url=config.discord_webhook_url,
@@ -681,6 +825,19 @@ def main(argv: list[str] | None = None) -> int:
             manual_attack_override=config.manual_attack_override,
             manual_attack_order=config.manual_attack_order,
             on_change_manual_attack=_on_change_manual_attack,
+            combat_script_file=config.combat_script_file,
+            combat_scripts_dir=combat_scripts_dir,
+            on_change_combat_script=_on_change_combat_script,
+            combat_skill_mode=config.combat_skill_mode,
+            priority_skills=config.priority_skills,
+            universal_use_jutsu=config.universal_use_jutsu,
+            universal_use_talent=config.universal_use_talent,
+            universal_jutsu_priority=config.universal_jutsu_priority,
+            universal_talent_priority=config.universal_talent_priority,
+            remaining_skills_random=config.remaining_skills_random,
+            interleave_talent_basic=config.interleave_talent_basic,
+            smart_hp_cp_awareness=config.smart_hp_cp_awareness,
+            on_change_universal_combat=_on_change_universal_combat,
             auto_shutdown_on_complete=config.auto_shutdown_on_complete,
             on_toggle_auto_shutdown=_on_toggle_auto_shutdown,
             on_abort_shutdown=_on_abort_shutdown,
@@ -743,6 +900,13 @@ def main(argv: list[str] | None = None) -> int:
                 manual_attack_override=config.manual_attack_override,
                 manual_attack_order=config.manual_attack_order,
                 auto_shutdown_on_complete=config.auto_shutdown_on_complete,
+                combat_skill_mode=config.combat_skill_mode,
+                remaining_skills_random=config.remaining_skills_random,
+                universal_use_talent=config.universal_use_talent,
+                smart_hp_cp_awareness=config.smart_hp_cp_awareness,
+                thanksgiving_enemy=config.thanksgiving_enemy,
+                eudemon_monster=config.eudemon_monster,
+                combat_script_file=config.combat_script_file,
                 auto_login_enabled=config.auto_login_enabled,
                 login_username=config.login_username,
                 login_password=config.login_password,

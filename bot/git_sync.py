@@ -20,12 +20,32 @@ class GitSyncResult:
     commit_line: str = ""
 
 
+def _resolve_git_binary() -> str:
+    found = shutil.which("git")
+    if found:
+        return found
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        Path(local_app) / "Microsoft" / "WinGet" / "Links" / "git.exe" if local_app else None,
+        Path(r"C:\Program Files\Git\cmd\git.exe"),
+        Path(r"C:\Program Files (x86)\Git\cmd\git.exe"),
+        Path(local_app) / "Programs" / "Git" / "cmd" / "git.exe" if local_app else None,
+    ]
+    for cand in candidates:
+        if cand is not None and cand.is_file():
+            return str(cand)
+    return "git"
+
+
 def _run_cmd(args: list[str], cwd: Path, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+    resolved = list(args)
+    if resolved and resolved[0] == "git":
+        resolved[0] = _resolve_git_binary()
     kwargs: dict[str, object] = {}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     return subprocess.run(
-        args,
+        resolved,
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -65,7 +85,7 @@ def _current_branch(base_dir: Path) -> str:
 
 
 def _remote_branch_exists(base_dir: Path, branch: str) -> bool:
-    res = _run_cmd(["git", "ls-remote", "--heads", "origin", branch], base_dir, timeout=25.0)
+    res = _run_cmd(["git", "ls-remote", "--heads", "origin", branch], base_dir, timeout=120.0)
     if res.returncode != 0:
         return False
     target_ref = f"refs/heads/{branch}"
@@ -106,7 +126,7 @@ def pull_latest_from_github(base_dir: Path, *, install_requirements: bool = True
         )
 
     before_head = _head_hash(base_dir)
-    pull_res = _run_cmd(["git", "pull", "--rebase", "--autostash", "origin", branch], base_dir, timeout=90.0)
+    pull_res = _run_cmd(["git", "pull", "--rebase", "--autostash", "origin", branch], base_dir, timeout=120.0)
     if pull_res.returncode != 0:
         detail = (pull_res.stderr or pull_res.stdout).strip()
         return GitSyncResult(
@@ -150,6 +170,16 @@ def push_changes_to_github(base_dir: Path, commit_message: str = "Update macro")
     msg = (commit_message or "").strip() or "Update macro"
     branch = _current_branch(base_dir)
 
+    has_remote = _remote_branch_exists(base_dir, branch)
+    if has_remote and not _head_hash(base_dir):
+        fetch_res = _run_cmd(["git", "fetch", "origin", branch], base_dir, timeout=120.0)
+        if fetch_res.returncode != 0:
+            detail = (fetch_res.stderr or fetch_res.stdout).strip()
+            return GitSyncResult(ok=False, changed=False, message=f"Gagal mengambil histori dari GitHub:\n{detail}")
+        _run_cmd(["git", "reset", "--soft", f"origin/{branch}"], base_dir, timeout=15.0)
+        _run_cmd(["git", "reset"], base_dir, timeout=15.0)
+        _run_cmd(["git", "branch", f"--set-upstream-to=origin/{branch}", branch], base_dir, timeout=10.0)
+
     add_res = _run_cmd(["git", "add", "-A"], base_dir, timeout=30.0)
     if add_res.returncode != 0:
         detail = (add_res.stderr or add_res.stdout).strip()
@@ -172,9 +202,10 @@ def push_changes_to_github(base_dir: Path, commit_message: str = "Update macro")
                 )
             return GitSyncResult(ok=False, changed=False, message=f"Commit gagal:\n{detail}{hint}")
 
-    has_remote = _remote_branch_exists(base_dir, branch)
+    if not has_remote:
+        has_remote = _remote_branch_exists(base_dir, branch)
     if has_remote:
-        sync_res = _run_cmd(["git", "pull", "--rebase", "--autostash", "origin", branch], base_dir, timeout=90.0)
+        sync_res = _run_cmd(["git", "pull", "--rebase", "--autostash", "origin", branch], base_dir, timeout=120.0)
         if sync_res.returncode != 0:
             detail = (sync_res.stderr or sync_res.stdout).strip()
             return GitSyncResult(ok=False, changed=False, message=f"Konflik / gagal sinkronisasi sebelum push:\n{detail}")
@@ -194,7 +225,7 @@ def push_changes_to_github(base_dir: Path, commit_message: str = "Update macro")
                 message="Belum ada perubahan baru untuk di-upload.",
             )
 
-    push_res = _run_cmd(["git", "push", "-u", "origin", branch], base_dir, timeout=90.0)
+    push_res = _run_cmd(["git", "push", "-u", "origin", branch], base_dir, timeout=120.0)
     if push_res.returncode != 0:
         detail = (push_res.stderr or push_res.stdout).strip()
         return GitSyncResult(ok=False, changed=False, message=f"Push ke GitHub gagal:\n{detail}")

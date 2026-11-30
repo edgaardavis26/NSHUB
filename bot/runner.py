@@ -13,14 +13,38 @@ from typing import Callable, Protocol
 import cv2
 import numpy as np
 
+from bot.combat_script import (
+    ParsedCombatScript,
+    evaluate_combat_script,
+    load_combat_script_file,
+)
+from bot.combat_slots import (
+    CombatDecision,
+    choose_combat_action,
+    compute_character_slot_box,
+    detect_character_play_button,
+    detect_eudemon_monster_row,
+    detect_eudemon_page,
+    detect_eudemon_selected_row,
+    detect_team_party_status,
+    detect_thanksgiving_enemy_card,
+    inspect_battle_hud,
+    is_eudemon_battle_disabled,
+    locate_eudemon_header,
+    locate_eudemon_page_arrow,
+    locate_select_character_banner,
+)
 from bot.config import (
     BotConfig,
+    EUDEMON_MONSTER_BY_KEY,
     GameRegion,
     JUTSU_ACTIONS,
     MANUAL_ATTACK_LABELS,
     MANUAL_ATTACK_OPTIONS,
     MISSION_MODE_LABELS,
     SLOT_ACTIONS,
+    normalize_eudemon_monster,
+    normalize_thanksgiving_enemy,
 )
 from bot.discord_notify import send_discord_webhook_async
 from bot.dpi import is_emergency_stop_triggered
@@ -68,6 +92,7 @@ class StopReason(str, Enum):
     TARGET_LEVEL_REACHED = "target_level_reached"
     SESSION_TIME_REACHED = "session_time_reached"
     OUT_OF_HEARTS = "out_of_hearts"
+    OUT_OF_ATTEMPTS = "out_of_attempts"
     CAPTCHA_DETECTED = "captcha_detected"
     DEFEAT_DETECTED = "defeat_detected"
     BATTLE_TIMEOUT = "battle_timeout"
@@ -195,8 +220,10 @@ class BossMissionRunner:
         controller: MacroController | None = None,
         on_step: Callable[[StepOutcome, int, int], None] | None = None,
         on_mission_switched: Callable[[str, str], None] | None = None,
+        base_dir: Path | None = None,
     ) -> None:
         self.config = config
+        self.base_dir = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parent.parent
         self.templates = templates
         self.screen = screen
         self.inputs = inputs
@@ -269,6 +296,19 @@ class BossMissionRunner:
         self.last_real_progress_at: float = self.clock()
         self._last_login_check_at: float = 0.0
         self._warned_missing_login_creds_at: float = 0.0
+        self.monster_selected_this_round: bool = False
+        self._disabled_battle_since: float | None = None
+        self._char_slot_clicked_at: float | None = None
+        self._char_slot_clicked_num: int | None = None
+        self._last_universal_kind: str | None = None
+        self._team_count_before_recruit: int | None = None
+        self._cannot_recruit_dismiss_count: int = 0
+        self._recruited_x_this_round: list[int] = []
+        self._pending_recruit_box: tuple[int, int, int, int] | None = None
+        self._smart_retry_count: int = 0
+        self.battle_turn_count: int = 0
+        self._turn_counted_this_turn: bool = False
+        self._cached_combat_script: tuple[str, float, ParsedCombatScript] | None = None
 
         self.stop_reason: StopReason | None = None
 
@@ -374,14 +414,24 @@ class BossMissionRunner:
         self.restriction_seen_this_turn = False
         self.jutsu_menu_opened_this_turn = False
         self.drawer_close_attempted = False
+        self._turn_counted_this_turn = False
 
     def _reset_battle_state(self) -> None:
         self.in_battle = False
         self.battle_started_at = None
         self.last_battle_activity_at = None
         self.pumpkin_selected_this_round = False
+        self.monster_selected_this_round = False
+        self._disabled_battle_since = None
+        self._last_universal_kind = None
         self._forest_walk_attempts = 0
+        self.battle_turn_count = 0
         self._reset_turn_flags()
+
+    def reset_run_counter(self) -> None:
+        """Reset completed run counter (e.g. from HUD Reset button)."""
+        self.runs_completed = 0
+        self.run_counted_this_cycle = False
 
     def _reset_recruit_state(self) -> None:
         self.recruit_done_this_round = False
@@ -389,6 +439,24 @@ class BossMissionRunner:
         self.recruit_attempts_this_round.clear()
         self.pending_recruit_friend = None
         self.pending_recruit_at = 0.0
+        self._team_count_before_recruit = None
+        self._cannot_recruit_dismiss_count = 0
+        self._recruited_x_this_round.clear()
+        self._pending_recruit_box = None
+        self._smart_retry_count = 0
+
+    def _is_recruit_box_already_clicked(self, box: tuple[int, int, int, int] | None) -> bool:
+        if box is None:
+            return False
+        cx = box[0] + box[2] // 2
+        return any(abs(cx - rx) <= 28 for rx in self._recruited_x_this_round)
+
+    def _mark_recruit_box_clicked(self, box: tuple[int, int, int, int] | None) -> None:
+        if box is None:
+            return
+        cx = box[0] + box[2] // 2
+        if not any(abs(cx - rx) <= 28 for rx in self._recruited_x_this_round):
+            self._recruited_x_this_round.append(cx)
 
     def _maybe_click_enemy_target(self) -> None:
         if self.config.target_select_mode != "click_enemy" or self.dry_run:
@@ -532,6 +600,58 @@ class BossMissionRunner:
             return 0.0
         return float(blue_cols[-1] + 1) / float(bar.shape[1])
 
+    def _load_active_combat_script(self) -> ParsedCombatScript | None:
+        """Load & mtime-cache the active Markdown combat script so HUD edits apply live."""
+        fname = (self.config.combat_script_file or "").strip()
+        if not fname:
+            return None
+        scripts_dir = self.config.resolve_combat_scripts_dir(self.base_dir)
+        target = scripts_dir / Path(fname).name
+        if not target.is_file():
+            return None
+        try:
+            mtime = target.stat().st_mtime
+        except OSError:
+            return None
+        if (
+            self._cached_combat_script is not None
+            and self._cached_combat_script[0] == str(target)
+            and self._cached_combat_script[1] == mtime
+        ):
+            return self._cached_combat_script[2]
+        parsed = load_combat_script_file(scripts_dir, target.name)
+        if parsed is not None:
+            self._cached_combat_script = (str(target), mtime, parsed)
+        return parsed
+
+    def _execute_hud_decision(
+        self,
+        decision: CombatDecision,
+        *,
+        action_prefix: str,
+        log_label: str,
+    ) -> StepOutcome:
+        is_charge = decision.action_key == "charge"
+        pt = self._perform_click(
+            decision.slot.to_match_result(),
+            log_label,
+            unhover=(is_charge or self.config.target_select_mode == "auto"),
+        )
+        if not is_charge:
+            self._maybe_click_enemy_target()
+        self.action_taken_this_turn = True
+        self.last_turn_action_kind = decision.action_key
+        self.last_turn_action_at = self.clock()
+        self.last_battle_activity_at = self.last_turn_action_at
+        if decision.skill_kind in ("basic", "talent"):
+            self._last_universal_kind = decision.skill_kind
+        self.inputs.sleep(self.config.post_action_wait_seconds * 0.6)
+        return StepOutcome(
+            action=f"{action_prefix}_{decision.action_key}",
+            clicked_template=decision.slot.slot_id,
+            click_point=pt,
+        )
+
     def _handle_combat_turn(
         self,
         now: float,
@@ -566,6 +686,9 @@ class BossMissionRunner:
 
         self.unknown_since = None
         self._mark_in_battle(now)
+        if not self._turn_counted_this_turn:
+            self._turn_counted_this_turn = True
+            self.battle_turn_count += 1
 
         # Check Restriction / "You cannot..." banner: immediately block all Jutsus and try Attack;
         # if Attack still fails / cannot-act banner remains, fall back to Charge.
@@ -582,7 +705,10 @@ class BossMissionRunner:
             self.restriction_seen_this_turn = True
             self.blocked_actions_this_turn.update(JUTSU_ACTIONS)
             self.blocked_actions_this_turn.update(SLOT_ACTIONS)
-            if self.action_taken_this_turn and self.last_turn_action_kind in (*JUTSU_ACTIONS, *SLOT_ACTIONS):
+            if self.action_taken_this_turn and self.last_turn_action_kind and (
+                self.last_turn_action_kind in (*JUTSU_ACTIONS, *SLOT_ACTIONS)
+                or self.last_turn_action_kind.startswith(("B", "T"))
+            ):
                 self.action_taken_this_turn = False
 
         # Wait briefly for animation after a click; if UI remains unchanged past retry timeout
@@ -639,6 +765,63 @@ class BossMissionRunner:
             effective_priority = ("jutsu_2",) + tuple(
                 act for act in effective_priority if act != "jutsu_2"
             )
+
+        # Natural-Language Markdown Script Engine ('Attack: SESUAI SCRIPT' when .md preset exists)
+        if (
+            self.config.combat_skill_mode != "universal"
+            and not self.config.manual_attack_override
+            and not early_attack_only
+        ):
+            script = self._load_active_combat_script()
+            if script is not None and script.rules:
+                hud = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
+                if hud is not None:
+                    decision = evaluate_combat_script(
+                        script,
+                        hud,
+                        turn_number=max(1, self.battle_turn_count),
+                        restriction_active=self.restriction_seen_this_turn,
+                        blocked_actions=self.blocked_actions_this_turn,
+                        rng=self.rng,
+                    )
+                    if decision is not None:
+                        return self._execute_hud_decision(
+                            decision,
+                            action_prefix="script",
+                            log_label=f"Script [{script.name}] {decision.action_key} (T{max(1, self.battle_turn_count)}: {decision.reason})",
+                        )
+
+        # Universal Combat Engine (8 Basic + 3 Talent + HP/CP Smart + Interleaving)
+        if (
+            self.config.combat_skill_mode == "universal"
+            and not self.config.manual_attack_override
+            and not early_attack_only
+        ):
+            hud = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
+            if hud is not None:
+                decision = choose_combat_action(
+                    hud,
+                    priority_skills=self.config.priority_skills,
+                    use_jutsu=self.config.universal_use_jutsu,
+                    use_talent=self.config.universal_use_talent,
+                    jutsu_priority=self.config.universal_jutsu_priority,
+                    talent_priority=None,
+                    remaining_skills_random=self.config.remaining_skills_random,
+                    interleave_talent_basic=self.config.interleave_talent_basic,
+                    smart_hp_cp_awareness=self.config.smart_hp_cp_awareness,
+                    low_cp_threshold=self.config.low_cp_threshold,
+                    low_hp_threshold=self.config.low_hp_threshold,
+                    restriction_active=self.restriction_seen_this_turn,
+                    blocked_actions=self.blocked_actions_this_turn,
+                    last_skill_kind=self._last_universal_kind,
+                    rng=self.rng,
+                )
+                if decision is not None:
+                    return self._execute_hud_decision(
+                        decision,
+                        action_prefix="universal",
+                        log_label=f"Universal {decision.action_key} ({decision.reason})",
+                    )
 
         # Auto-Charge when blue Mana/CP bar is nearly empty (< ~200 CP / low_cp_charge_ratio)
         if not early_attack_only and self.config.low_cp_charge_ratio > 0.0:
@@ -872,6 +1055,13 @@ class BossMissionRunner:
         logger.warning("Heart kosong terdeteksi, tetapi template btn_heart_plus belum ditemukan.")
         return None
 
+    def _target_recruit_count(self) -> int:
+        if not self.config.auto_recruit_friends:
+            return 0
+        if self.config.recruit_mode == "smart":
+            return 2
+        return min(2, len(self.config.recruit_friends))
+
     def _handle_cannot_recruit_popup(
         self,
         now: float,
@@ -879,30 +1069,60 @@ class BossMissionRunner:
         ox: int,
         oy: int,
     ) -> StepOutcome | None:
-        """Dismiss 'You cannot recruit new teammate while you are in team with friends or NPC.'"""
-        popup = self._inspect("popup_cannot_recruit", frame, ox, oy)
-        if not (popup and popup.matched):
+        """Dismiss recruit-limit / already-in-team popups; keep recruiting if Team < target."""
+        popup_in_team = self._inspect("popup_cannot_recruit", frame, ox, oy)
+        popup_max = self._inspect("popup_max_friends", frame, ox, oy)
+        is_in_team = bool(popup_in_team and popup_in_team.matched)
+        is_max_friends = bool(popup_max and popup_max.matched)
+        if not is_in_team and not is_max_friends:
             return None
 
         self.unknown_since = None
-        self.pending_recruit_friend = None
-        self.recruit_done_this_round = True
+        if self.pending_recruit_friend is not None:
+            self.recruited_friends_this_round.add(self.pending_recruit_friend)
+            self.recruit_attempts_this_round[self.pending_recruit_friend] = 4
+            self._mark_recruit_box_clicked(self._pending_recruit_box)
+            self.pending_recruit_friend = None
+            self._pending_recruit_box = None
 
         if self.last_nav_click_name == "btn_recruit_error_ok" and (now - self.last_nav_click_at) < 0.7:
             self.inputs.sleep(self.config.poll_interval_seconds)
             return StepOutcome(action="debounce_nav")
+
+        target_count = self._target_recruit_count()
+        team_status = detect_team_party_status(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
+        if is_max_friends or (team_status is not None and target_count > 0 and team_status.current_count >= target_count):
+            self.recruit_done_this_round = True
+        elif (
+            team_status is not None
+            and target_count > 0
+            and team_status.current_count < target_count
+            and self._cannot_recruit_dismiss_count < 3
+        ):
+            self.recruit_done_this_round = False
+            self._cannot_recruit_dismiss_count += 1
+        else:
+            self.recruit_done_this_round = True
 
         for ok_name in ("btn_recruit_error_ok", "btn_token_ok", "btn_level_up_ok"):
             ok_btn = self._inspect(ok_name, frame, ox, oy)
             if ok_btn and ok_btn.matched:
                 pt = self._perform_click(
                     ok_btn,
-                    "tutup popup 'You cannot recruit new teammate...' (centang hijau)",
+                    "tutup popup recruit (centang hijau)",
                 )
                 self.last_nav_click_name = "btn_recruit_error_ok"
                 self.last_nav_click_at = self.clock()
                 self.inputs.sleep(self.config.post_action_wait_seconds)
-                logger.info("Party sudah penuh/aktif; lanjut langsung memilih misi.")
+                if self.recruit_done_this_round:
+                    logger.info("Party sudah penuh/aktif; lanjut langsung memilih misi.")
+                else:
+                    assert team_status is not None
+                    logger.info(
+                        "Popup recruit ditutup; Team masih %d/%d — lanjut invite teman berikutnya.",
+                        team_status.current_count,
+                        target_count,
+                    )
                 return StepOutcome(
                     action="dismiss_cannot_recruit",
                     clicked_template=ok_name,
@@ -943,24 +1163,46 @@ class BossMissionRunner:
         ox: int,
         oy: int,
     ) -> StepOutcome | None:
-        """Recruit configured friends (Wyz & emdiphi) on Main Menu before entering mission."""
+        """Recruit configured friends (Smart or Manual) on Main Menu until Team reaches target."""
         if not self.config.auto_recruit_friends or self.recruit_done_this_round or self.in_battle:
             return None
 
-        # Check if previous recruit click succeeded via '... joined your party!' banner.
+        target_count = self._target_recruit_count()
+        team_status = detect_team_party_status(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
+
+        # Check if previous recruit click succeeded via '... joined your party!' banner or Team X/2 counter rise.
         if self.pending_recruit_friend is not None:
             joined = self._inspect("banner_joined_party", frame, ox, oy)
-            if joined and joined.matched:
+            team_increased = bool(
+                team_status is not None
+                and self._team_count_before_recruit is not None
+                and team_status.current_count > self._team_count_before_recruit
+            )
+            if (joined and joined.matched) or team_increased:
                 fname = self.pending_recruit_friend
                 self.recruited_friends_this_round.add(fname)
+                self._mark_recruit_box_clicked(self._pending_recruit_box)
                 self.pending_recruit_friend = None
-                logger.info("Teman '%s' berhasil di-recruit ('joined your party!').", fname)
-            elif (now - self.pending_recruit_at) < 0.40:
+                self._pending_recruit_box = None
+                self._team_count_before_recruit = None
+                logger.info("Teman '%s' berhasil di-recruit.", fname)
+            elif (now - self.pending_recruit_at) < 0.75:
                 self.unknown_since = None
                 self.inputs.sleep(self.config.poll_interval_seconds)
                 return StepOutcome(action="wait_recruit_confirm")
             else:
                 self.pending_recruit_friend = None
+                self._pending_recruit_box = None
+                self._team_count_before_recruit = None
+
+        if team_status is not None and target_count > 0 and team_status.current_count >= target_count:
+            self.recruit_done_this_round = True
+            logger.info(
+                "Team sudah %d/%d — lanjut memilih misi.",
+                team_status.current_count,
+                team_status.max_count,
+            )
+            return None
 
         if self.config.recruit_mode == "smart":
             btn_tmpl = self.templates.get("btn_recruit")
@@ -977,11 +1219,11 @@ class BossMissionRunner:
                     self.progress.update_hud_stats(hud_stats)
                     my_level = hud_stats.level
 
-            cards = scan_friendlist_cards(frame, ox, oy, btn_tmpl, self.templates)
-            eligible = pick_smart_recruit_cards(cards, my_level, limit=2)
+            cards = scan_friendlist_cards(frame, ox, oy, btn_tmpl, self.templates, read_names=False)
+            eligible = pick_smart_recruit_cards(cards, my_level, limit=max(2, len(cards)))
             for idx, card in enumerate(eligible):
                 fkey = "".join(ch for ch in card.name.strip().lower() if ch.isalnum()) or f"smart{idx}"
-                if fkey in self.recruited_friends_this_round:
+                if fkey in self.recruited_friends_this_round or self._is_recruit_box_already_clicked(card.recruit_box):
                     continue
                 attempts = self.recruit_attempts_this_round.get(fkey, 0)
                 if attempts >= 2:
@@ -998,11 +1240,13 @@ class BossMissionRunner:
                 self.unknown_since = None
                 lv_desc = f"Lv {card.level}" if card.level is not None else "Lv?"
                 my_desc = f"Lv {my_level}" if my_level is not None else "Lv?"
+                self._team_count_before_recruit = team_status.current_count if team_status is not None else None
                 pt = self._perform_click(
                     rec_btn,
                     f"Smart Recruit '{card.name}' ({lv_desc} <= {my_desc})",
                 )
                 self.pending_recruit_friend = fkey
+                self._pending_recruit_box = card.recruit_box
                 self.pending_recruit_at = self.clock()
                 self.recruit_attempts_this_round[fkey] = attempts + 1
                 self.inputs.sleep(self.config.post_action_wait_seconds * 1.1)
@@ -1011,6 +1255,17 @@ class BossMissionRunner:
                     clicked_template="btn_recruit",
                     click_point=pt,
                 )
+
+            if (
+                team_status is not None
+                and target_count > 0
+                and team_status.current_count < target_count
+                and len(cards) == 0
+                and self._smart_retry_count < 3
+            ):
+                self._smart_retry_count += 1
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="wait_recruit_retry")
 
             self.recruit_done_this_round = True
             if self.recruited_friends_this_round:
@@ -1025,16 +1280,18 @@ class BossMissionRunner:
             self.recruit_done_this_round = True
             return None
 
+        max_attempts = 4
+        pending_retry_left = False
         for fname in target_friends:
             fkey = "".join(ch for ch in fname.strip().lower() if ch.isalnum())
             if not fkey or fkey in self.recruited_friends_this_round:
                 continue
             attempts = self.recruit_attempts_this_round.get(fkey, 0)
-            if attempts >= 2:
+            if attempts >= max_attempts:
                 continue
 
             if "btn_recruit" not in self.templates:
-                self.recruit_attempts_this_round[fkey] = 2
+                self.recruit_attempts_this_round[fkey] = max_attempts
                 continue
 
             tmpl_name = f"friend_{fkey}"
@@ -1043,8 +1300,8 @@ class BossMissionRunner:
                 f_res = self._inspect(tmpl_name, frame, ox, oy)
                 if f_res and f_res.matched:
                     rec_btn = self._find_recruit_button_for_friend(frame, ox, oy, f_res)
-            else:
-                # Dynamic search in bottom friendlist for any custom typed friend name!
+            if rec_btn is None:
+                # Dynamic search in bottom friendlist (bottom yellow & top white strips + WinRT OCR)
                 rec_btn = find_recruit_button_by_custom_name(
                     frame,
                     ox,
@@ -1053,13 +1310,17 @@ class BossMissionRunner:
                     self.templates.get("btn_recruit"),
                 )
 
-            if rec_btn is None:
+            if rec_btn is None or self._is_recruit_box_already_clicked(rec_btn.box):
                 self.recruit_attempts_this_round[fkey] = attempts + 1
+                if (attempts + 1) < max_attempts:
+                    pending_retry_left = True
                 continue
 
             self.unknown_since = None
+            self._team_count_before_recruit = team_status.current_count if team_status is not None else None
             pt = self._perform_click(rec_btn, f"Recruit teman '{fname}'")
             self.pending_recruit_friend = fkey
+            self._pending_recruit_box = rec_btn.box
             self.pending_recruit_at = self.clock()
             self.recruit_attempts_this_round[fkey] = attempts + 1
             self.inputs.sleep(self.config.post_action_wait_seconds * 1.1)
@@ -1069,6 +1330,21 @@ class BossMissionRunner:
                 click_point=pt,
             )
 
+        team_incomplete = bool(
+            target_count > len(self.recruited_friends_this_round)
+            or (team_status is not None and team_status.current_count < target_count)
+        )
+        if team_incomplete and pending_retry_left:
+            self.unknown_since = None
+            self.inputs.sleep(self.config.poll_interval_seconds)
+            return StepOutcome(action="wait_recruit_retry")
+
+        if team_status is not None and team_status.current_count < target_count:
+            logger.warning(
+                "Recruit belum penuh (Team %d/%d setelah percobaan maksimum); lanjut memilih misi.",
+                team_status.current_count,
+                target_count,
+            )
         self.recruit_done_this_round = True
         if self.recruited_friends_this_round:
             logger.info(
@@ -1126,6 +1402,237 @@ class BossMissionRunner:
         self.inputs.sleep(self.config.post_action_wait_seconds)
         return StepOutcome(action=action_label, clicked_template=tmpl_name, click_point=pt)
 
+    def _handle_character_select_grid(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Select character slot 1..6 on popup_select_character and click Play."""
+        char_hdr = locate_select_character_banner(
+            frame, self.matcher, self.templates, offset_x=ox, offset_y=oy
+        )
+        if char_hdr is None or char_hdr.box is None:
+            return None
+        self.unknown_since = None
+        slot = min(6, max(1, int(self.config.character_slot)))
+        if (
+            self._char_slot_clicked_at is None
+            or self._char_slot_clicked_num != slot
+            or (now - self._char_slot_clicked_at) > 6.0
+        ):
+            slot_box = compute_character_slot_box(char_hdr.box, slot)
+            slot_match = MatchResult(
+                name=f"character_slot_{slot}",
+                matched=True,
+                score=1.0,
+                box=slot_box,
+                center=(slot_box[0] + slot_box[2] // 2, slot_box[1] + slot_box[3] // 2),
+                reason="select_character_grid",
+            )
+            pt = self._perform_click(slot_match, f"pilih Karakter Slot #{slot}")
+            self._char_slot_clicked_at = self.clock()
+            self._char_slot_clicked_num = slot
+            self.inputs.sleep(max(0.25, self.config.post_action_wait_seconds))
+            return StepOutcome(
+                action=f"select_character_{slot}",
+                clicked_template=slot_match.name,
+                click_point=pt,
+            )
+
+        play_btn = detect_character_play_button(
+            frame,
+            self.matcher,
+            self.templates,
+            header_box=char_hdr.box,
+            offset_x=ox,
+            offset_y=oy,
+        )
+        if play_btn is not None:
+            if self.last_nav_click_name == "btn_play_character" and (now - self.last_nav_click_at) < 2.2:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="debounce_play_character")
+            self.left_main_menu = False
+            self._reset_recruit_state()
+            self._char_slot_clicked_at = None
+            pt = self._perform_click(play_btn, f"klik Play untuk Slot #{slot}")
+            self.last_nav_click_name = "btn_play_character"
+            self.last_nav_click_at = self.clock()
+            self.inputs.sleep(max(0.35, self.config.post_action_wait_seconds))
+            return StepOutcome(
+                action="click_play_character",
+                clicked_template="btn_play_character",
+                click_point=pt,
+            )
+        return None
+
+    def _handle_eudemon_navigation(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Navigate Village -> Hunting House -> Eudemon Garden -> Monster -> Green Battle."""
+        hdr_local = locate_eudemon_header(frame, self.matcher, self.templates, offset_x=0, offset_y=0)
+        if hdr_local is not None and hdr_local.box is not None:
+            self.unknown_since = None
+            monster_key = normalize_eudemon_monster(self.config.eudemon_monster)
+            _mk, monster_label, monster_tmpl, target_page, target_row = EUDEMON_MONSTER_BY_KEY[monster_key]
+
+            current_page = detect_eudemon_page(frame, self.matcher, self.templates, header_box=hdr_local.box)
+            if current_page is not None and current_page != target_page:
+                direction = "next" if target_page > current_page else "prev"
+                arrow = locate_eudemon_page_arrow(
+                    frame,
+                    self.matcher,
+                    self.templates,
+                    direction,
+                    header_box=hdr_local.box,
+                    offset_x=ox,
+                    offset_y=oy,
+                )
+                if arrow is not None:
+                    nav_key = f"eudemon_page_{direction}"
+                    if self.last_nav_click_name == nav_key and (now - self.last_nav_click_at) < 0.75:
+                        self.inputs.sleep(self.config.poll_interval_seconds)
+                        return StepOutcome(action="debounce_nav")
+                    pt = self._perform_click(
+                        arrow,
+                        f"pindah ke halaman {target_page}/2 Eudemon Garden",
+                    )
+                    self.monster_selected_this_round = False
+                    self._disabled_battle_since = None
+                    self.last_nav_click_name = nav_key
+                    self.last_nav_click_at = self.clock()
+                    self.inputs.sleep(self.config.post_action_wait_seconds)
+                    return StepOutcome(
+                        action=nav_key,
+                        clicked_template=arrow.name,
+                        click_point=pt,
+                    )
+
+            selected_row = detect_eudemon_selected_row(frame, hdr_local.box)
+            battle_res = self._inspect("btn_eudemon_battle", frame, ox, oy)
+            need_select = (
+                (selected_row is not None and selected_row != target_row)
+                or (selected_row is None and not self.monster_selected_this_round)
+            )
+            if need_select:
+                mon_res = detect_eudemon_monster_row(
+                    frame,
+                    self.matcher,
+                    self.templates,
+                    monster_key,
+                    header_box=hdr_local.box,
+                    offset_x=ox,
+                    offset_y=oy,
+                )
+                if mon_res.matched:
+                    if self.last_nav_click_name == monster_tmpl and (now - self.last_nav_click_at) < 0.70:
+                        self.inputs.sleep(self.config.poll_interval_seconds)
+                        return StepOutcome(action="debounce_nav")
+                    pt = self._perform_click(mon_res, f"pilih monster {monster_label}")
+                    self.monster_selected_this_round = True
+                    self._disabled_battle_since = None
+                    self.last_nav_click_name = monster_tmpl
+                    self.last_nav_click_at = self.clock()
+                    self.inputs.sleep(self.config.post_action_wait_seconds)
+                    return StepOutcome(
+                        action=f"select_monster_{monster_key}",
+                        clicked_template=monster_tmpl,
+                        click_point=pt,
+                    )
+            else:
+                self.monster_selected_this_round = True
+
+            if battle_res and battle_res.matched:
+                if self.last_nav_click_name == "btn_eudemon_battle" and (now - self.last_nav_click_at) < 0.90:
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="debounce_nav")
+                self._disabled_battle_since = None
+                self.recruit_done_this_round = True
+                self.left_main_menu = True
+                pt = self._perform_click(battle_res, f"mulai Battle vs {monster_label}")
+                self.last_nav_click_name = "btn_eudemon_battle"
+                self.last_nav_click_at = self.clock()
+                self.inputs.sleep(self.config.post_action_wait_seconds)
+                return StepOutcome(
+                    action="click_eudemon_battle",
+                    clicked_template="btn_eudemon_battle",
+                    click_point=pt,
+                )
+
+            if is_eudemon_battle_disabled(frame, self.matcher, self.templates, header_box=hdr_local.box):
+                if self._disabled_battle_since is None:
+                    self._disabled_battle_since = now
+                elif (now - self._disabled_battle_since) >= 2.5:
+                    logger.warning(
+                        "Kesempatan battle untuk %s habis (x0 / tombol Battle abu-abu).",
+                        monster_label,
+                    )
+                    self.stop_reason = StopReason.OUT_OF_ATTEMPTS
+                    return StepOutcome(action="stop", stop_reason=self.stop_reason)
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="wait_battle_button_ready")
+
+        for nav_name, desc, action_label in (
+            ("btn_eudemon_garden", "pilih Eudemon Garden", "click_eudemon_garden"),
+            ("btn_hunting_house", "pilih Hunting House", "click_hunting_house"),
+        ):
+            res = self._inspect(nav_name, frame, ox, oy)
+            if not (res and res.matched):
+                continue
+
+            if nav_name == "btn_hunting_house":
+                if self.left_main_menu:
+                    self.left_main_menu = False
+                    self._reset_recruit_state()
+                    if not self.dry_run and not self.run_counted_this_cycle and self.current_run_started_at is not None:
+                        self.runs_completed += 1
+                        self.run_counted_this_cycle = True
+                        dur = now - self.current_run_started_at
+                        self.current_run_started_at = None
+                        self.progress.record_mission_completed(self.config.mission_mode, dur)
+                        self._last_hud_scan_at = 0.0
+                        logger.info("Misi #%d selesai (kembali ke desa).", self.runs_completed)
+                if (
+                    not self.dry_run
+                    and self.config.auto_refresh_minutes > 0
+                    and (now - self.last_browser_refresh_at) >= self.config.auto_refresh_minutes * 60.0
+                ):
+                    if self._trigger_browser_reload(
+                        now,
+                        reason=f"Auto-Refresh berkala ({self.config.auto_refresh_minutes:g} menit) di sela misi",
+                        is_recovery=False,
+                        frame=frame,
+                    ):
+                        return StepOutcome(action="auto_refresh_reload")
+                recruit_outcome = self._handle_friend_recruit(now, frame, ox, oy)
+                if recruit_outcome is not None:
+                    return recruit_outcome
+                self.run_counted_this_cycle = False
+                if self.current_run_started_at is None:
+                    self.current_run_started_at = now
+            else:
+                self.recruit_done_this_round = True
+                self.left_main_menu = True
+
+            self.unknown_since = None
+            if self.last_nav_click_name == nav_name and (now - self.last_nav_click_at) < 0.85:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="debounce_nav")
+            self.monster_selected_this_round = False
+            self._disabled_battle_since = None
+            pt = self._perform_click(res, desc)
+            self.last_nav_click_name = nav_name
+            self.last_nav_click_at = self.clock()
+            self.inputs.sleep(self.config.post_action_wait_seconds)
+            return StepOutcome(action=action_label, clicked_template=nav_name, click_point=pt)
+
+        return None
+
     def _handle_story_continue(
         self,
         now: float,
@@ -1134,19 +1641,28 @@ class BossMissionRunner:
         oy: int,
     ) -> StepOutcome | None:
         """Click story cutscene 'click anywhere to continue' banner rapidly with short debounce."""
-        cont = self._inspect("banner_click_continue", frame, ox, oy)
+        tmpl = self.templates.get("banner_click_continue")
+        if tmpl is None:
+            return None
+        fh = frame.shape[0]
+        cont: MatchResult | None = None
+        if fh >= 240 and tmpl.height < (fh - fh // 2):
+            y0 = fh // 2
+            cont = self.matcher.inspect(frame[y0:, :], tmpl, offset_x=ox, offset_y=oy + y0)
+        if not (cont and cont.matched):
+            cont = self.matcher.inspect(frame, tmpl, offset_x=ox, offset_y=oy)
         if not (cont and cont.matched):
             return None
         self.unknown_since = None
         fast_story = self.config.mission_mode in ("blacksmith_trouble", "rock_village")
-        cont_debounce = 0.06 if fast_story else 0.12
+        cont_debounce = 0.02 if fast_story else 0.04
         if self.last_nav_click_name == "banner_click_continue" and (now - self.last_nav_click_at) < cont_debounce:
             self.inputs.sleep(self.config.poll_interval_seconds)
             return StepOutcome(action="debounce_nav")
         pt = self._perform_click(cont, "klik layar cerita ('click anywhere to continue')")
         self.last_nav_click_name = "banner_click_continue"
         self.last_nav_click_at = self.clock()
-        self.inputs.sleep(self.config.post_action_wait_seconds * 0.35)
+        self.inputs.sleep(min(0.05, self.config.post_action_wait_seconds * 0.15))
         return StepOutcome(
             action="click_story_continue",
             clicked_template="banner_click_continue",
@@ -1390,6 +1906,19 @@ class BossMissionRunner:
             self.stop_reason = StopReason.DEFEAT_DETECTED
             return StepOutcome(action="stop", stop_reason=self.stop_reason)
 
+        # 1-fast. Ultra-fast consecutive story cutscene path: skip heavy popup/victory scans while advancing cutscenes
+        checked_story_early = False
+        if (
+            self.config.mission_mode in GRADE_A_MISSION_MODES
+            and not self.in_battle
+            and self.last_nav_click_name == "banner_click_continue"
+            and (now - self.last_nav_click_at) < 2.5
+        ):
+            checked_story_early = True
+            story_outcome = self._handle_story_continue(now, frame, ox, oy)
+            if story_outcome is not None:
+                return story_outcome
+
         # 1a. Auto-Recovery on prolonged stuck / repeat-click loop (runs only AFTER CAPTCHA/Defeat safety checks)
         repeat_stuck = (
             not self.in_battle
@@ -1533,9 +2062,9 @@ class BossMissionRunner:
                         )
 
         # 1d. Fast-path story cutscene ('click anywhere to continue') before scanning all 12 combat templates
-        checked_story_early = False
         if (
-            self.config.mission_mode in GRADE_A_MISSION_MODES
+            not checked_story_early
+            and self.config.mission_mode in GRADE_A_MISSION_MODES
             and not self.in_battle
         ):
             checked_story_early = True
@@ -1693,6 +2222,9 @@ class BossMissionRunner:
                         )
 
             # 4d. Grade A Mission navigation + Main Menu + Select Character
+            char_grid_outcome = self._handle_character_select_grid(now, frame, ox, oy)
+            if char_grid_outcome is not None:
+                return char_grid_outcome
             target_mission_map = {
                 "blacksmith_trouble": ("mission_blacksmith_trouble", "pilih misi 'Blacksmith's Trouble'", "select_blacksmith_trouble"),
                 "rock_village": ("mission_rock_village", "pilih misi 'Request from the Rock Village'", "select_rock_village"),
@@ -1768,30 +2300,118 @@ class BossMissionRunner:
                 self.last_nav_click_at = self.clock()
                 self.inputs.sleep(self.config.post_action_wait_seconds)
                 return StepOutcome(action=action_label, clicked_template=nav_name, click_point=pt)
+        elif self.config.mission_mode == "eudemon_garden":
+            eud_win = self._inspect("popup_mission_success", frame, ox, oy)
+            if eud_win and eud_win.matched:
+                self.unknown_since = None
+                if self.last_nav_click_name == "eudemon_win_close" and (now - self.last_nav_click_at) < 0.55:
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="debounce_nav")
+                for ok_name in ("btn_win_close", "btn_mission_success_ok", "btn_level_up_ok"):
+                    ok_btn = self._inspect(ok_name, frame, ox, oy)
+                    if ok_btn and ok_btn.matched:
+                        self._reset_battle_state()
+                        self._reset_recruit_state()
+                        pt = self._perform_click(ok_btn, "tutup popup 'Mission Success!' Eudemon Garden")
+                        self.last_nav_click_name = "eudemon_win_close"
+                        self.last_nav_click_at = self.clock()
+                        if not self.dry_run and not self.run_counted_this_cycle:
+                            self.runs_completed += 1
+                            self.run_counted_this_cycle = True
+                            dur = (now - self.current_run_started_at) if self.current_run_started_at is not None else None
+                            self.current_run_started_at = None
+                            self.progress.record_mission_completed(self.config.mission_mode, dur)
+                            self._last_hud_scan_at = 0.0
+                            logger.info(
+                                "Misi #%d selesai (%s).",
+                                self.runs_completed,
+                                self.config.mission_name,
+                            )
+                        if (
+                            not self.dry_run
+                            and self.config.max_runs is not None
+                            and self.runs_completed >= self.config.max_runs
+                        ):
+                            self.stop_reason = StopReason.MAX_RUNS_REACHED
+                            logger.info("Target %d putaran tercapai. Bot selesai.", self.config.max_runs)
+                            return StepOutcome(
+                                action="eudemon_success_and_stop",
+                                clicked_template=ok_name,
+                                click_point=pt,
+                                stop_reason=self.stop_reason,
+                            )
+                        self.inputs.sleep(self.config.post_action_wait_seconds)
+                        return StepOutcome(
+                            action="click_eudemon_win_close",
+                            clicked_template=ok_name,
+                            click_point=pt,
+                        )
+
+            eud_outcome = self._handle_eudemon_navigation(now, frame, ox, oy)
+            if eud_outcome is not None:
+                return eud_outcome
+
+            char_grid_outcome = self._handle_character_select_grid(now, frame, ox, oy)
+            if char_grid_outcome is not None:
+                return char_grid_outcome
+
+            for nav_name, desc, action_label in (
+                ("btn_char_play", "masuk desa dengan karakter (Play)", "click_char_play"),
+                ("char_edgaar", "pilih karakter 'edgaar'", "select_char_edgaar"),
+                ("char_slot_level", "pilih karakter pertama (Select Character)", "select_char_slot"),
+            ):
+                res = self._inspect(nav_name, frame, ox, oy)
+                if not (res and res.matched):
+                    continue
+                self.unknown_since = None
+                debounce_sec = 0.8 if nav_name == "btn_char_play" else 0.25
+                if self.last_nav_click_name == nav_name and (now - self.last_nav_click_at) < debounce_sec:
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="debounce_nav")
+                if nav_name == "btn_char_play":
+                    self.left_main_menu = False
+                    self._reset_recruit_state()
+                pt = self._perform_click(res, desc)
+                self.last_nav_click_name = nav_name
+                self.last_nav_click_at = self.clock()
+                self.inputs.sleep(self.config.post_action_wait_seconds)
+                return StepOutcome(action=action_label, clicked_template=nav_name, click_point=pt)
         else:
             # 4. Step 3: Heart check & 30-Token refill before entering battle
             heart_outcome = self._handle_heart_refill(now, frame, ox, oy)
             if heart_outcome is not None:
                 return heart_outcome
 
-            # 5. Pre-battle navigation (Steps 4, 5, 2, 1)
+            # 5. Pre-battle navigation (Steps 4, 5, 2, 1) — supports all 5 Thanksgiving bosses
             if not self.pumpkin_selected_this_round:
-                pumpkin = self._inspect("enemy_pumpkin", frame, ox, oy)
-                if pumpkin and pumpkin.matched:
+                boss_res = detect_thanksgiving_enemy_card(
+                    frame,
+                    self.matcher,
+                    self.templates,
+                    self.config.thanksgiving_enemy,
+                    offset_x=ox,
+                    offset_y=oy,
+                )
+                if boss_res.matched:
                     self.unknown_since = None
-                    if self.last_nav_click_name == "enemy_pumpkin" and (now - self.last_nav_click_at) < 0.40:
+                    if self.last_nav_click_name == boss_res.name and (now - self.last_nav_click_at) < 0.40:
                         self.inputs.sleep(self.config.poll_interval_seconds)
                         return StepOutcome(action="debounce_nav")
-                    pt = self._perform_click(pumpkin, "pilih musuh Labu (Pumpkin)")
+                    boss_key = normalize_thanksgiving_enemy(self.config.thanksgiving_enemy)
+                    pt = self._perform_click(boss_res, f"pilih bos Thanksgiving ({boss_key})")
                     self.pumpkin_selected_this_round = True
-                    self.last_nav_click_name = "enemy_pumpkin"
+                    self.last_nav_click_name = boss_res.name
                     self.last_nav_click_at = self.clock()
                     self.inputs.sleep(self.config.post_action_wait_seconds)
                     return StepOutcome(
-                        action="select_pumpkin",
-                        clicked_template="enemy_pumpkin",
+                        action=f"select_{boss_key}",
+                        clicked_template=boss_res.name,
                         click_point=pt,
                     )
+
+            char_grid_outcome = self._handle_character_select_grid(now, frame, ox, oy)
+            if char_grid_outcome is not None:
+                return char_grid_outcome
 
             for nav_name, desc, action_label in (
                 ("btn_battle_green", "mulai battle melawan Labu (Hijau)", "click_battle_green"),
@@ -1944,6 +2564,8 @@ class BossMissionRunner:
                         self.unknown_since = None
                         now_resumed = self.clock()
                         self.last_activity_at = now_resumed
+                        self.last_real_progress_at = now_resumed
+                        self._repeat_click_since = now_resumed
                         self.last_discord_alert_at = 0.0
                         if self.in_battle:
                             self.battle_started_at = now_resumed

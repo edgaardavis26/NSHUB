@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import difflib
 import math
+import re
+import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -36,6 +41,7 @@ DEFAULT_MISSION_XP: dict[str, int] = {
     "blacksmith_trouble": 11630,
     "rock_village": 6880,
     "turkey_pumpkin": 15000,
+    "eudemon_garden": 0,
 }
 
 DEFAULT_MISSION_GOLD: dict[str, int] = {
@@ -43,6 +49,7 @@ DEFAULT_MISSION_GOLD: dict[str, int] = {
     "blacksmith_trouble": 2200,
     "rock_village": 1400,
     "turkey_pumpkin": 0,
+    "eudemon_garden": 0,
 }
 
 KNOWN_FRIEND_PRESETS: tuple[str, ...] = (
@@ -380,19 +387,51 @@ FRIEND_DISPLAY_NAMES: dict[str, str] = {
     "hfsif": "hfsif",
 }
 
+FRIEND_NAME_ALIASES: dict[str, tuple[str, ...]] = {
+    "siim": ("opang67", "opang7"),
+    "opang67": ("siim",),
+    "opang7": ("siim",),
+    "mrdng": ("bangdanz", "Mr.DNG"),
+    "mr.dng": ("bangdanz", "mrdng"),
+    "bangdanz": ("Mr.DNG", "mrdng"),
+    "edgaardavis": ("edgaar", "edqaar"),
+    "edgaar": ("edgaardavis",),
+    "edqaar": ("edgaardavis", "edgaar"),
+    "rama": ("Angelic War", "Anqelic War"),
+    "angelicwar": ("rama",),
+    "anqelicwar": ("rama",),
+}
+
+
+def _friend_candidate_names(friend_name: str) -> tuple[str, ...]:
+    """Return the user-entered friend name plus any known top/bottom display aliases."""
+    raw = friend_name.strip()
+    if not raw:
+        return ()
+    norm = "".join(ch for ch in raw.lower() if ch.isalnum())
+    candidates: list[str] = [raw]
+    seen = {raw.lower()}
+    for key in (raw.lower(), norm):
+        for alias in FRIEND_NAME_ALIASES.get(key, ()):
+            if alias.lower() not in seen:
+                seen.add(alias.lower())
+                candidates.append(alias)
+    return tuple(candidates)
+
 
 @lru_cache(maxsize=1)
 def _load_italic_digit_refs() -> tuple[tuple[str, np.ndarray, float], ...]:
+    """Load upright Flash-matching digit references (Verdana/Tahoma/Arial) for friend card levels."""
     refs: list[tuple[str, np.ndarray, float]] = []
     for fp in (
-        r"C:\Windows\Fonts\ariali.ttf",
+        r"C:\Windows\Fonts\verdana.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
         r"C:\Windows\Fonts\arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ):
         if not Path(fp).exists():
             continue
-        font = ImageFont.truetype(fp, 18)
+        font = ImageFont.truetype(fp, 20)
         for ch in "0123456789":
             tmp = Image.new("L", (32, 32), 0)
             ImageDraw.Draw(tmp).text((6, 4), ch, fill=255, font=font)
@@ -451,12 +490,98 @@ def read_friend_card_level(frame: np.ndarray, lx: int, ly: int, bw: int) -> int 
     return None
 
 
+def _preprocess_name_crop_for_ocr(strip: np.ndarray, *, top_white: bool = False) -> np.ndarray:
+    """Isolate bright yellow/white friend name text on black-on-white 4x upscaled canvas."""
+    hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+    if top_white:
+        mask = ((hsv[:, :, 2] > 190) & (hsv[:, :, 1] < 55)).astype(np.uint8) * 255
+    else:
+        mask = ((hsv[:, :, 2] > 165) & (hsv[:, :, 1] < 130)).astype(np.uint8) * 255
+    inv = 255 - mask
+    padded = cv2.copyMakeBorder(inv, 16, 16, 24, 24, cv2.BORDER_CONSTANT, value=255)
+    return cv2.resize(padded, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+
+
+def _sanitize_ocr_username(text: str) -> str:
+    """Strip OCR noise/bullet symbols while preserving valid Ninja Saga username characters."""
+    cleaned = re.sub(r"[^A-Za-z0-9 ._' -]", "", (text or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._-'")
+    if len(cleaned) < 2:
+        return ""
+    return cleaned
+
+
+def _batch_ocr_windows_winrt(images: list[np.ndarray]) -> list[str]:
+    """Run Windows built-in WinRT OCR over a batch of preprocessed crops in one PowerShell call."""
+    if not images or sys.platform != "win32":
+        return [""] * len(images)
+    results = [""] * len(images)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            paths: list[str] = []
+            for idx, img in enumerate(images):
+                p = tmp_dir / f"ocr_{idx}.png"
+                cv2.imwrite(str(p), img)
+                paths.append(str(p))
+
+            ps_dir = str(tmp_dir).replace("'", "''")
+            ps_script = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+                "$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]; "
+                "$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]; "
+                "$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]; "
+                "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { "
+                "$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and "
+                "$_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation*' })[0]; "
+                "function Await($op, $t) { $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(); $task.Result }; "
+                "$eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); "
+                "if ($null -eq $eng) { exit 0 }; "
+                f"$files = Get-ChildItem -LiteralPath '{ps_dir}' -Filter 'ocr_*.png' | Sort-Object {{ [int]($_.BaseName -replace 'ocr_','') }}; "
+                "foreach ($f in $files) { "
+                "$idx = $f.BaseName -replace 'ocr_',''; "
+                "try { "
+                "$sf = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($f.FullName)) ([Windows.Storage.StorageFile]); "
+                "$st = Await ($sf.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); "
+                "$dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($st)) ([Windows.Graphics.Imaging.BitmapDecoder]); "
+                "$bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); "
+                "$res = Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]); "
+                "Write-Output (\"$idx|\" + $res.Text); "
+                "$st.Dispose() "
+                "} catch { Write-Output \"$idx|\" } }"
+            )
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8.0,
+                creationflags=creation_flags,
+            )
+            for line in (proc.stdout or "").splitlines():
+                if "|" not in line:
+                    continue
+                idx_str, txt = line.split("|", 1)
+                if idx_str.strip().isdigit():
+                    pos = int(idx_str.strip())
+                    if 0 <= pos < len(results):
+                        results[pos] = _sanitize_ocr_username(txt)
+    except Exception:
+        pass
+    return results
+
+
 def scan_friendlist_cards(
     frame: np.ndarray,
     ox: int,
     oy: int,
     btn_recruit_tmpl: LoadedTemplate | None,
     templates: dict[str, LoadedTemplate],
+    *,
+    read_names: bool = True,
 ) -> list[FriendCard]:
     """Scan all visible friend cards in the bottom bar and read each friend's name & level."""
     if btn_recruit_tmpl is None:
@@ -470,15 +595,22 @@ def scan_friendlist_cards(
         for k, v in templates.items()
         if k.startswith("friend_")
     }
-    cards: list[FriendCard] = []
-    for idx, btn in enumerate(buttons, start=1):
+    levels: list[int | None] = []
+    matched_names: list[str | None] = []
+    ocr_indices: list[int] = []
+    ocr_bottom_crops: list[np.ndarray] = []
+
+    for idx, btn in enumerate(buttons):
         assert btn.box is not None
         lx = btn.box[0] - ox
         ly = btn.box[1] - oy
         bw = btn.box[2]
-        lv = read_friend_card_level(frame, lx, ly, bw)
+        levels.append(read_friend_card_level(frame, lx, ly, bw))
 
-        # Identify friend name from the username strip directly above Recruit
+        if not read_names:
+            matched_names.append(None)
+            continue
+
         strip = frame[
             max(0, ly - 26) : max(1, ly + 2),
             max(0, lx - 10) : min(frame.shape[1], lx + bw + 10),
@@ -491,10 +623,49 @@ def scan_friendlist_cards(
                 if sc > best_sc:
                     best_sc = sc
                     matched_name = FRIEND_DISPLAY_NAMES.get(fkey, fkey)
+        matched_names.append(matched_name)
+        if matched_name is None:
+            bot_crop = frame[
+                max(0, ly - 23) : max(1, ly - 2),
+                max(0, lx - 10) : min(frame.shape[1], lx + bw + 10),
+            ]
+            if bot_crop.shape[0] >= 8 and bot_crop.shape[1] >= 16:
+                ocr_indices.append(idx)
+                ocr_bottom_crops.append(_preprocess_name_crop_for_ocr(bot_crop, top_white=False))
+
+    if read_names and ocr_bottom_crops:
+        bot_texts = _batch_ocr_windows_winrt(ocr_bottom_crops)
+        fallback_indices: list[int] = []
+        fallback_crops: list[np.ndarray] = []
+        for pos, text in zip(ocr_indices, bot_texts):
+            if text:
+                matched_names[pos] = text
+            else:
+                btn_box = buttons[pos].box
+                assert btn_box is not None
+                lx = btn_box[0] - ox
+                ly = btn_box[1] - oy
+                bw = btn_box[2]
+                top_crop = frame[
+                    max(0, ly - 126) : max(1, ly - 104),
+                    max(0, lx - 10) : min(frame.shape[1], lx + bw + 10),
+                ]
+                if top_crop.shape[0] >= 8 and top_crop.shape[1] >= 16:
+                    fallback_indices.append(pos)
+                    fallback_crops.append(_preprocess_name_crop_for_ocr(top_crop, top_white=True))
+        if fallback_crops:
+            top_texts = _batch_ocr_windows_winrt(fallback_crops)
+            for pos, text in zip(fallback_indices, top_texts):
+                if text:
+                    matched_names[pos] = text
+
+    cards: list[FriendCard] = []
+    for idx, btn in enumerate(buttons, start=1):
+        assert btn.box is not None
         cards.append(
             FriendCard(
-                name=matched_name or f"Teman #{idx}",
-                level=lv,
+                name=matched_names[idx - 1] or f"Teman #{idx}",
+                level=levels[idx - 1],
                 recruit_box=btn.box,
             )
         )
@@ -544,13 +715,14 @@ def find_recruit_button_by_custom_name(
     friend_name: str,
     btn_recruit_tmpl: LoadedTemplate | None,
 ) -> MatchResult | None:
-    """Dynamically locate a custom friend's Recruit button by matching rendered text above each button."""
+    """Dynamically locate a custom friend's Recruit button by matching rendered text & OCR above each button."""
     if btn_recruit_tmpl is None or not friend_name.strip():
         return None
     buttons = find_all_recruit_buttons(frame, ox, oy, btn_recruit_tmpl)
     if not buttons:
         return None
 
+    candidate_names = _friend_candidate_names(friend_name)
     rw = btn_recruit_tmpl.width
     scored: list[tuple[float, MatchResult]] = []
     for btn in buttons:
@@ -559,28 +731,84 @@ def find_recruit_button_by_custom_name(
         ly = btn.box[1] - oy
         # Inspect both the bottom yellow name (just above Recruit) and top white name (above avatar)
         strips = [
-            frame[max(0, ly - 24) : max(1, ly - 1), max(0, lx - 6) : min(frame.shape[1], lx + rw + 6)],
-            frame[max(0, ly - 122) : max(1, ly - 96), max(0, lx - 6) : min(frame.shape[1], lx + rw + 6)],
+            (
+                False,
+                frame[max(0, ly - 24) : max(1, ly - 1), max(0, lx - 6) : min(frame.shape[1], lx + rw + 6)],
+            ),
+            (
+                True,
+                frame[max(0, ly - 126) : max(1, ly - 96), max(0, lx - 6) : min(frame.shape[1], lx + rw + 6)],
+            ),
         ]
         best_for_btn = 0.0
-        for strip in strips:
+        for is_top, strip in strips:
             if strip.shape[0] < 10 or strip.shape[1] < 20:
                 continue
             hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
-            smask = (hsv[:, :, 2] > 155).astype(np.uint8) * 255
-            for fsz in (11, 12, 13, 14):
-                tmask = _render_name_mask(friend_name.strip(), fsz)
-                if tmask.shape[0] <= smask.shape[0] and tmask.shape[1] <= smask.shape[1]:
-                    sc = float(cv2.matchTemplate(smask, tmask, cv2.TM_CCOEFF_NORMED).max())
-                    if sc > best_for_btn:
-                        best_for_btn = sc
+            if is_top:
+                smask = ((hsv[:, :, 2] > 185) & (hsv[:, :, 1] < 65)).astype(np.uint8) * 255
+            else:
+                smask = (hsv[:, :, 2] > 155).astype(np.uint8) * 255
+            for cname in candidate_names:
+                for fsz in (11, 12, 13, 14):
+                    tmask = _render_name_mask(cname, fsz)
+                    if tmask.shape[0] <= smask.shape[0] and tmask.shape[1] <= smask.shape[1]:
+                        sc = float(cv2.matchTemplate(smask, tmask, cv2.TM_CCOEFF_NORMED).max())
+                        if sc > best_for_btn:
+                            best_for_btn = sc
         scored.append((best_for_btn, btn))
 
     scored.sort(key=lambda item: item[0], reverse=True)
     top_score, top_btn = scored[0]
     runner_up = scored[1][0] if len(scored) > 1 else 0.0
-    if top_score >= 0.34 and (len(scored) == 1 or (top_score - runner_up) >= 0.03):
+    if top_score >= 0.42 and (len(scored) == 1 or (top_score - runner_up) >= 0.05):
         return top_btn
+
+    # OCR fallback: batch-OCR both bottom yellow & top white username strips for all visible cards
+    if candidate_names and sys.platform == "win32":
+        ocr_meta: list[int] = []
+        ocr_crops: list[np.ndarray] = []
+        for idx, btn in enumerate(buttons):
+            assert btn.box is not None
+            lx = btn.box[0] - ox
+            ly = btn.box[1] - oy
+            bot_crop = frame[max(0, ly - 24) : max(1, ly - 1), max(0, lx - 10) : min(frame.shape[1], lx + rw + 10)]
+            top_crop = frame[max(0, ly - 126) : max(1, ly - 104), max(0, lx - 10) : min(frame.shape[1], lx + rw + 10)]
+            if bot_crop.shape[0] >= 8 and bot_crop.shape[1] >= 16:
+                ocr_meta.append(idx)
+                ocr_crops.append(_preprocess_name_crop_for_ocr(bot_crop, top_white=False))
+            if top_crop.shape[0] >= 8 and top_crop.shape[1] >= 16:
+                ocr_meta.append(idx)
+                ocr_crops.append(_preprocess_name_crop_for_ocr(top_crop, top_white=True))
+
+        if ocr_crops:
+            ocr_texts = _batch_ocr_windows_winrt(ocr_crops)
+            best_idx: int | None = None
+            best_ratio = 0.0
+            for btn_idx, txt in zip(ocr_meta, ocr_texts):
+                obs_low = txt.strip().lower()
+                obs_alnum = "".join(ch for ch in obs_low if ch.isalnum())
+                if not obs_alnum or obs_low.startswith("teman #"):
+                    continue
+                for cname in candidate_names:
+                    tgt_low = cname.strip().lower()
+                    tgt_alnum = "".join(ch for ch in tgt_low if ch.isalnum())
+                    if not tgt_alnum:
+                        continue
+                    if obs_alnum == tgt_alnum:
+                        ratio = 1.0
+                    elif tgt_alnum in obs_alnum or obs_alnum in tgt_alnum:
+                        ratio = 0.92
+                    else:
+                        ratio = max(
+                            difflib.SequenceMatcher(None, tgt_low, obs_low).ratio(),
+                            difflib.SequenceMatcher(None, tgt_alnum, obs_alnum).ratio(),
+                        )
+                    if ratio > best_ratio:
+                        best_ratio = ratio
+                        best_idx = btn_idx
+            if best_idx is not None and best_ratio >= 0.72:
+                return buttons[best_idx]
     return None
 
 

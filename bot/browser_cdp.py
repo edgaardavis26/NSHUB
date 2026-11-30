@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,11 +75,50 @@ def get_monitors() -> list[MonitorBounds]:
     return [MonitorBounds(left=0, top=0, width=sw, height=sh, is_primary=True)]
 
 
-def pick_target_monitor(prefer: str = "secondary") -> MonitorBounds:
-    """Pick the secondary (non-primary / right-hand) or primary monitor."""
+def format_monitor_label(index: int, mon: MonitorBounds, total: int) -> str:
+    """Create a human-readable monitor label showing position and resolution."""
+    if mon.is_primary:
+        tag = "Utama"
+    elif total > 1 and index == 0 and mon.left < 0:
+        tag = "Kiri"
+    elif total > 1 and index == total - 1 and mon.left > 0:
+        tag = "Kanan"
+    else:
+        tag = "Sekunder"
+    return f"Layar {index + 1} ({tag}): {mon.width}x{mon.height} ({mon.left},{mon.top})"
+
+
+def list_monitor_choices() -> list[tuple[int, MonitorBounds, str]]:
+    """Return [(index, MonitorBounds, label), ...] for all detected monitors."""
+    monitors = get_monitors()
+    total = len(monitors)
+    return [(idx, mon, format_monitor_label(idx, mon, total)) for idx, mon in enumerate(monitors)]
+
+
+def find_monitor_index(monitors: list[MonitorBounds], target: MonitorBounds) -> int:
+    """Return the index of `target` inside `monitors` (or 0 if not matched)."""
+    for idx, mon in enumerate(monitors):
+        if (
+            mon.left == target.left
+            and mon.top == target.top
+            and mon.width == target.width
+            and mon.height == target.height
+        ):
+            return idx
+    return 0
+
+
+def pick_target_monitor(
+    prefer: str = "secondary",
+    monitor_index: int | None = None,
+) -> MonitorBounds:
+    """Pick monitor by explicit index when set, else secondary (right-hand) or primary."""
     monitors = get_monitors()
     if not monitors:
         return MonitorBounds(left=0, top=0, width=1100, height=1650, is_primary=True)
+
+    if monitor_index is not None and 0 <= int(monitor_index) < len(monitors):
+        return monitors[int(monitor_index)]
 
     if prefer == "secondary" and len(monitors) > 1:
         non_primary = [m for m in monitors if not m.is_primary]
@@ -243,8 +283,56 @@ def list_cdp_targets(host: str = "127.0.0.1", port: int = 9222, timeout: float =
     return [item for item in data if isinstance(item, dict)]
 
 
-def select_game_page_target(targets: list[dict[str, Any]], url_hint: str = "ninjasaga") -> dict[str, Any] | None:
-    """Prefer the Ninja Saga tab, falling back to any normal web page tab."""
+def extract_url_hint(target_url: str, default: str = "ninjasaga") -> str:
+    """Extract a stable domain hint from target_url for matching existing CDP tabs."""
+    raw = (target_url or "").strip().lower()
+    if default in raw:
+        return default
+    parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
+    host = (parsed.hostname or "").strip().lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host or default
+
+
+def is_tcp_port_available(host: str, port: int) -> bool:
+    """Return True only when no process is listening on (host, port)."""
+    try:
+        with socket.create_connection((host, port), timeout=0.15):
+            return False
+    except OSError:
+        pass
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def find_free_cdp_port(host: str, preferred_port: int, scan_count: int = 40) -> int:
+    """Return preferred_port if free, otherwise pick the next free localhost TCP port."""
+    start = max(1024, int(preferred_port))
+    for offset in range(scan_count + 1):
+        cand = start + offset
+        if cand <= 65535 and is_tcp_port_available(host, cand):
+            return cand
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+
+
+def select_game_page_target(
+    targets: list[dict[str, Any]],
+    url_hint: str = "ninjasaga",
+    *,
+    require_hint_match: bool = False,
+) -> dict[str, Any] | None:
+    """Prefer the Ninja Saga tab, optionally rejecting unrelated webview/app tabs."""
     pages = [
         t
         for t in targets
@@ -257,6 +345,8 @@ def select_game_page_target(targets: list[dict[str, Any]], url_hint: str = "ninj
         for t in pages:
             if hint in str(t.get("url", "")).lower():
                 return t
+        if require_hint_match:
+            return None
     for t in pages:
         url = str(t.get("url", "")).lower()
         if not url.startswith(("devtools://", "chrome://", "edge://", "chrome-extension://")):
@@ -275,6 +365,8 @@ class CdpBrowserSession:
         profile_dir: Path | None = None,
         target_url: str = "https://ninjasaga.cc/play",
         prefer_monitor: str = "secondary",
+        monitor_index: int | None = None,
+        maximized: bool = False,
         auto_launch: bool = True,
         browser_exe: Path | None = None,
         auto_crop_game_area: bool = False,
@@ -285,6 +377,8 @@ class CdpBrowserSession:
         self.profile_dir = profile_dir
         self.target_url = target_url
         self.prefer_monitor = prefer_monitor
+        self.monitor_index = int(monitor_index) if monitor_index is not None else None
+        self.maximized = bool(maximized)
         self.auto_launch = auto_launch
         self.browser_exe = browser_exe
         self.auto_crop_game_area = bool(auto_crop_game_area)
@@ -301,22 +395,72 @@ class CdpBrowserSession:
         self._crop_probe_at: float = 0.0
         self._reloaded_at: float = 0.0
         self._launched_proc: subprocess.Popen[bytes] | None = None
+        self._owns_port: bool = False
+        self._auto_scrolled_startup: bool = False
 
-    def _connect_existing(self) -> bool:
+    def _url_hint(self) -> str:
+        return extract_url_hint(self.target_url)
+
+    def _saved_port_file(self) -> Path | None:
+        if self.profile_dir is None:
+            return None
+        return self.profile_dir / ".cdp_port"
+
+    def _read_saved_port(self) -> int | None:
+        port_file = self._saved_port_file()
+        if port_file is None or not port_file.exists():
+            return None
         try:
-            targets = list_cdp_targets(self.host, self.port, timeout=0.6)
+            val = int(port_file.read_text(encoding="utf-8").strip())
+            if 1024 <= val <= 65535:
+                return val
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _write_saved_port(self, port: int) -> None:
+        port_file = self._saved_port_file()
+        if port_file is None:
+            return
+        try:
+            port_file.parent.mkdir(parents=True, exist_ok=True)
+            port_file.write_text(str(int(port)), encoding="utf-8")
+        except OSError as exc:
+            logger.debug("Gagal menyimpan .cdp_port: %s", exc)
+
+    def _connect_existing(
+        self,
+        *,
+        port: int | None = None,
+        require_hint_match: bool = True,
+    ) -> bool:
+        probe_port = self.port if port is None else int(port)
+        try:
+            targets = list_cdp_targets(self.host, probe_port, timeout=0.6)
         except Exception:
             return False
-        target = select_game_page_target(targets)
+        target = select_game_page_target(
+            targets,
+            url_hint=self._url_hint(),
+            require_hint_match=require_hint_match,
+        )
         if target is None:
+            if require_hint_match and targets:
+                sample_urls = [str(t.get("url", "")) for t in targets if t.get("type") == "page"][:2]
+                logger.info(
+                    "Port CDP %d dipakai aplikasi lain (%s), bukan Ninja Saga — diabaikan.",
+                    probe_port,
+                    ", ".join(sample_urls) or "tanpa tab game",
+                )
             return False
 
         ws_url = str(target["webSocketDebuggerUrl"])
         ws_host, ws_port, ws_path = _parse_ws_url(ws_url)
         ws = CdpWebSocket(ws_host, ws_port, ws_path, timeout=15.0)
         self._ws = ws
+        self.port = probe_port
         self._last_shot_shape = None
-        logger.info("Terhubung ke tab browser CDP: %s", target.get("url", ws_url))
+        logger.info("Terhubung ke tab browser CDP (port %d): %s", self.port, target.get("url", ws_url))
         try:
             self._call_locked("Emulation.setFocusEmulationEnabled", {"enabled": True})
         except Exception as exc:
@@ -325,13 +469,25 @@ class CdpBrowserSession:
 
     def _launch_browser(self) -> None:
         exe = self.browser_exe or find_browser_executable()
-        mon = pick_target_monitor(self.prefer_monitor)
+        mon = pick_target_monitor(self.prefer_monitor, self.monitor_index)
         # Keep window tall enough for the full Ninja Saga stage while staying inside monitor height
         win_w = min(mon.width, max(1060, mon.width))
         win_h = min(mon.height, 1600)
 
         profile = self.profile_dir or (Path.cwd() / "browser_profile")
         profile.mkdir(parents=True, exist_ok=True)
+        self.profile_dir = profile
+
+        if not is_tcp_port_available(self.host, self.port):
+            old_port = self.port
+            self.port = find_free_cdp_port(self.host, old_port + 1)
+            logger.info(
+                "Port CDP %d sudah dipakai aplikasi lain — otomatis pindah ke port %d.",
+                old_port,
+                self.port,
+            )
+        self._write_saved_port(self.port)
+        self._owns_port = True
 
         cmd = [
             str(exe),
@@ -347,6 +503,8 @@ class CdpBrowserSession:
             "--disable-features=CalculateNativeWinOcclusion",
             "--new-window",
         ]
+        if self.maximized:
+            cmd.append("--start-maximized")
         if self.low_resource_browser_mode:
             cmd.extend(
                 [
@@ -362,12 +520,13 @@ class CdpBrowserSession:
                 cmd.append("--no-sandbox")
         cmd.append(self.target_url)
         logger.info(
-            "Membuka browser khusus di monitor %s (%dx%d di %d,%d)...",
+            "Membuka browser khusus di monitor %s (%dx%d di %d,%d, port CDP %d)...",
             self.prefer_monitor,
             win_w,
             win_h,
             mon.left,
             mon.top,
+            self.port,
         )
         self._launched_proc = subprocess.Popen(
             cmd,
@@ -375,20 +534,197 @@ class CdpBrowserSession:
             stderr=subprocess.DEVNULL,
         )
 
+    def _apply_monitor_bounds_locked(
+        self,
+        mon: MonitorBounds,
+        *,
+        maximized: bool | None = None,
+    ) -> None:
+        if self._ws is None:
+            return
+        use_max = self.maximized if maximized is None else bool(maximized)
+        try:
+            win_info = self._call_locked("Browser.getWindowForTarget", {})
+        except Exception as exc:
+            logger.debug("Browser.getWindowForTarget tidak tersedia: %s", exc)
+            return
+        wid = win_info.get("windowId")
+        if wid is None:
+            return
+
+        try:
+            self._call_locked(
+                "Browser.setWindowBounds",
+                {"windowId": wid, "bounds": {"windowState": "normal"}},
+            )
+            if use_max:
+                safe_x = mon.left + max(40, mon.width // 8)
+                safe_y = mon.top + max(40, mon.height // 8)
+                safe_w = min(960, max(640, mon.width // 2))
+                safe_h = min(720, max(480, mon.height // 2))
+                self._call_locked(
+                    "Browser.setWindowBounds",
+                    {
+                        "windowId": wid,
+                        "bounds": {"left": safe_x, "top": safe_y, "width": safe_w, "height": safe_h},
+                    },
+                )
+                self._call_locked(
+                    "Browser.setWindowBounds",
+                    {"windowId": wid, "bounds": {"windowState": "maximized"}},
+                )
+            else:
+                self._call_locked(
+                    "Browser.setWindowBounds",
+                    {
+                        "windowId": wid,
+                        "bounds": {
+                            "left": mon.left,
+                            "top": mon.top,
+                            "width": max(800, mon.width),
+                            "height": max(600, mon.height),
+                        },
+                    },
+                )
+        except Exception as exc:
+            logger.debug("Browser.setWindowBounds dilewati: %s", exc)
+            return
+        self._last_shot_shape = None
+        self._cached_crop_css = None
+        self._cached_crop_viewport = None
+        logger.info(
+            "Jendela browser dipindahkan ke layar %dx%d di (%d, %d) [maximized=%s].",
+            mon.width,
+            mon.height,
+            mon.left,
+            mon.top,
+            use_max,
+        )
+
+    def apply_monitor_bounds(
+        self,
+        mon: MonitorBounds,
+        *,
+        maximized: bool | None = None,
+        monitor_index: int | None = None,
+    ) -> None:
+        """Move and resize/maximize the CDP browser window onto `mon`."""
+        if monitor_index is not None:
+            self.monitor_index = int(monitor_index)
+        if maximized is not None:
+            self.maximized = bool(maximized)
+        self.ensure_connected()
+        with self._lock:
+            self._apply_monitor_bounds_locked(mon, maximized=self.maximized)
+
+    def _scroll_bottom_expr(self, *, only_if_needed: bool = False) -> str:
+        cond = "maxScroll >= 8 && curY < maxScroll - 6"
+        if only_if_needed:
+            cond += " && curY < 160"
+        return (
+            "(() => {"
+            " const doc = document.documentElement;"
+            " const body = document.body;"
+            " const sh = Math.max(doc ? doc.scrollHeight : 0, body ? body.scrollHeight : 0);"
+            " const ih = window.innerHeight || (doc ? doc.clientHeight : 0) || 0;"
+            " const maxScroll = Math.max(0, sh - ih);"
+            " const curY = window.scrollY || window.pageYOffset || 0;"
+            f" if ({cond}) {{"
+            "  window.scrollTo({ top: maxScroll, behavior: 'instant' });"
+            "  return { scrolled: true, maxScroll: maxScroll, ready: document.readyState };"
+            " }"
+            " return { scrolled: false, maxScroll: maxScroll, ready: document.readyState };"
+            "})()"
+        )
+
+    def _schedule_startup_scroll(self) -> None:
+        if self._auto_scrolled_startup:
+            return
+        try:
+            res = self._call_locked(
+                "Runtime.evaluate",
+                {"expression": self._scroll_bottom_expr(only_if_needed=False), "returnByValue": True},
+            )
+            val = res.get("result", {}).get("value") or {}
+            if isinstance(val, dict) and val.get("scrolled") and val.get("ready") == "complete":
+                self._auto_scrolled_startup = True
+                logger.info("Browser otomatis scroll ke bawah agar area game terlihat penuh.")
+                return
+        except Exception:
+            pass
+
+        def _wait_and_scroll() -> None:
+            for _ in range(18):
+                time.sleep(0.45)
+                try:
+                    with self._lock:
+                        if self._ws is None or self._auto_scrolled_startup:
+                            return
+                        res = self._call_locked(
+                            "Runtime.evaluate",
+                            {"expression": self._scroll_bottom_expr(only_if_needed=False), "returnByValue": True},
+                        )
+                    val = res.get("result", {}).get("value") or {}
+                    if isinstance(val, dict) and val.get("ready") == "complete":
+                        if val.get("scrolled"):
+                            self._auto_scrolled_startup = True
+                            return
+                        if int(val.get("maxScroll") or 0) > 0:
+                            self._auto_scrolled_startup = True
+                            return
+                except Exception:
+                    return
+
+        threading.Thread(target=_wait_and_scroll, name="BrowserStartupScroll", daemon=True).start()
+
+    def scroll_game_into_view_if_needed(self) -> bool:
+        """Scroll Ninja Saga /play to bottom so game canvas & bottom bar stay completely visible."""
+        try:
+            res = self.call(
+                "Runtime.evaluate",
+                {
+                    "expression": self._scroll_bottom_expr(only_if_needed=True),
+                    "returnByValue": True,
+                },
+            )
+            val = res.get("result", {}).get("value") or {}
+            return bool(isinstance(val, dict) and val.get("scrolled"))
+        except Exception as exc:
+            logger.debug("Scroll game viewport dilewati: %s", exc)
+            return False
+
     def ensure_connected(self, wait_seconds: float = 15.0) -> None:
         with self._lock:
             if self._ws is not None:
                 return
-            if self._connect_existing():
+            if self._connect_existing(require_hint_match=True):
+                self._owns_port = True
+                if self.monitor_index is not None or self.maximized:
+                    target_mon = pick_target_monitor(self.prefer_monitor, self.monitor_index)
+                    self._apply_monitor_bounds_locked(target_mon, maximized=self.maximized)
+                self._schedule_startup_scroll()
                 return
+            saved_port = self._read_saved_port()
+            if saved_port is not None and saved_port != self.port:
+                if self._connect_existing(port=saved_port, require_hint_match=True):
+                    self._owns_port = True
+                    if self.monitor_index is not None or self.maximized:
+                        target_mon = pick_target_monitor(self.prefer_monitor, self.monitor_index)
+                        self._apply_monitor_bounds_locked(target_mon, maximized=self.maximized)
+                    self._schedule_startup_scroll()
+                    return
             if not self.auto_launch:
                 raise ConnectionError(
-                    f"Tidak ada browser CDP di {self.host}:{self.port} dan auto_launch dimatikan"
+                    f"Tidak ada tab Ninja Saga CDP di {self.host}:{self.port} dan auto_launch dimatikan"
                 )
             self._launch_browser()
             deadline = time.monotonic() + wait_seconds
             while time.monotonic() < deadline:
-                if self._connect_existing():
+                if self._connect_existing(require_hint_match=False):
+                    if self.maximized:
+                        target_mon = pick_target_monitor(self.prefer_monitor, self.monitor_index)
+                        self._apply_monitor_bounds_locked(target_mon, maximized=True)
+                    self._schedule_startup_scroll()
                     return
                 time.sleep(0.2)
             raise TimeoutError(
@@ -424,7 +760,7 @@ class CdpBrowserSession:
                         self._ws = None
                     if attempt < 3:
                         time.sleep(0.25)
-                        self._connect_existing()
+                        self._connect_existing(require_hint_match=not self._owns_port)
                         if self._ws is not None:
                             continue
             assert last_exc is not None

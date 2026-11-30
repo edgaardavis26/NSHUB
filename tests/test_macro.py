@@ -21,6 +21,8 @@ from bot.browser_cdp import (
     CdpBrowserSession,
     CdpInputBackend,
     CdpScreenBackend,
+    find_free_cdp_port,
+    is_tcp_port_available,
     select_game_page_target,
 )
 from bot.cloud_web import CloudWebServer
@@ -882,6 +884,45 @@ class CdpBrowserBackendTests(unittest.TestCase):
             self.assertEqual(reloaded.input_mode, "browser_cdp")
             self.assertEqual(reloaded.browser_cdp_port, 9333)
             self.assertEqual(reloaded.browser_prefer_monitor, "secondary")
+
+    def test_rejects_unrelated_webview_and_auto_picks_free_cdp_port(self) -> None:
+        vantage_only = [
+            {
+                "type": "page",
+                "url": "https://vantage.csw.lenovo.com/v1/web/containerwidget/default/",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/vantage",
+            }
+        ]
+        self.assertIsNone(select_game_page_target(vantage_only, url_hint="ninjasaga", require_hint_match=True))
+
+        class VantageHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = json.dumps(vantage_only).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), VantageHandler)
+        busy_port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.assertFalse(is_tcp_port_available("127.0.0.1", busy_port))
+            free_port = find_free_cdp_port("127.0.0.1", busy_port)
+            self.assertNotEqual(free_port, busy_port)
+            self.assertTrue(is_tcp_port_available("127.0.0.1", free_port))
+
+            session = CdpBrowserSession(port=busy_port, auto_launch=False)
+            with self.assertRaises(ConnectionError):
+                session.ensure_connected(wait_seconds=1.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_cdp_screen_grab_css_scaling_and_cursor_free_clicks(self) -> None:
         png_frame = np.full((150, 250, 3), 60, dtype=np.uint8)
@@ -2853,6 +2894,728 @@ class LongSessionAutomationTests(unittest.TestCase):
                 self.assertFalse(r_pull2.changed)
                 self.assertTrue((repo_a / "config.json").exists())
                 self.assertIn("login_username", (repo_a / "config.json").read_text(encoding="utf-8"))
+
+
+class UnifiedNshubIntegrationTests(unittest.TestCase):
+    def _synth_patch(self, h: int, w: int, color: tuple[int, int, int], shape: str) -> np.ndarray:
+        bgr = np.zeros((h, w, 3), dtype=np.uint8)
+        bgr[:, :] = color
+        cv2.rectangle(bgr, (2, 2), (w - 3, h - 3), (240, 240, 240), 2)
+        if shape == "circle":
+            cv2.circle(bgr, (w // 2, h // 2), min(w, h) // 3, (30, 30, 220), -1)
+        elif shape == "cross":
+            cv2.line(bgr, (4, 4), (w - 5, h - 5), (20, 220, 220), 3)
+            cv2.line(bgr, (w - 5, 4), (4, h - 5), (20, 220, 220), 3)
+        elif shape == "box":
+            cv2.rectangle(bgr, (8, 8), (w - 9, h - 9), (220, 40, 200), -1)
+        elif shape == "tri":
+            pts = np.array([[w // 2, 5], [5, h - 5], [w - 5, h - 5]], dtype=np.int32)
+            cv2.fillPoly(bgr, [pts], (40, 220, 80))
+        else:
+            cv2.rectangle(bgr, (6, h // 3), (w - 6, (2 * h) // 3), (235, 235, 235), -1)
+        return bgr
+
+    def test_unified_config_roundtrip_and_character_slot_grid(self) -> None:
+        from bot.combat_slots import compute_character_slot_box
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            cfg = BotConfig(
+                mission_mode="eudemon_garden",
+                thanksgiving_enemy="corn",
+                eudemon_monster="infernal_chimera",
+                combat_skill_mode="universal",
+                priority_skills=("T2", "B3", "B1"),
+                remaining_skills_random=False,
+                interleave_talent_basic=False,
+                smart_hp_cp_awareness=True,
+                character_slot=4,
+                browser_monitor_index=1,
+                browser_maximized=True,
+            )
+            save_config(cfg, path)
+            reloaded = load_config(path)
+            self.assertEqual(reloaded.mission_mode, "eudemon_garden")
+            self.assertEqual(reloaded.thanksgiving_enemy, "corn")
+            self.assertEqual(reloaded.eudemon_monster, "infernal_chimera")
+            self.assertEqual(reloaded.combat_skill_mode, "universal")
+            self.assertEqual(reloaded.priority_skills, ("T2", "B3", "B1"))
+            self.assertFalse(reloaded.remaining_skills_random)
+            self.assertFalse(reloaded.interleave_talent_basic)
+            self.assertEqual(reloaded.character_slot, 4)
+            self.assertEqual(reloaded.browser_monitor_index, 1)
+            self.assertTrue(reloaded.browser_maximized)
+
+        hdr_box = (100, 60, 240, 40)
+        b1 = compute_character_slot_box(hdr_box, 1)
+        b2 = compute_character_slot_box(hdr_box, 2)
+        b6 = compute_character_slot_box(hdr_box, 6)
+        self.assertGreater(b2[0], b1[0])
+        self.assertEqual(b2[1], b1[1])
+        self.assertGreater(b6[1], b2[1])
+
+    def test_thanksgiving_5_boss_selection_turkey_and_corn(self) -> None:
+        from bot.combat_slots import detect_thanksgiving_enemy_card
+
+        real_tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
+        self.assertIn("enemy_turkey", real_tmpls)
+        self.assertIn("enemy_corn", real_tmpls)
+        matcher = TemplateMatcher()
+
+        scr = np.full((600, 960, 3), 20, dtype=np.uint8)
+        place_patch(scr, real_tmpls["enemy_turkey"].bgr, 55, 160)
+        place_patch(scr, real_tmpls["enemy_corn"].bgr, 739, 160)
+
+        res_turkey = detect_thanksgiving_enemy_card(scr, matcher, real_tmpls, "turkey")
+        res_corn = detect_thanksgiving_enemy_card(scr, matcher, real_tmpls, "corn")
+        self.assertTrue(res_turkey.matched)
+        self.assertTrue(res_corn.matched)
+        assert res_turkey.center is not None and res_corn.center is not None
+        self.assertLess(res_turkey.center[0], 250)
+        self.assertGreater(res_corn.center[0], 700)
+
+    def test_eudemon_garden_flow_page2_and_out_of_attempts(self) -> None:
+        tmpls: dict[str, LoadedTemplate] = {}
+        patches = {
+            "btn_hunting_house": self._synth_patch(40, 90, (40, 120, 40), "box"),
+            "btn_eudemon_garden": self._synth_patch(40, 120, (30, 160, 50), "tri"),
+            "eudemon_garden_header": self._synth_patch(42, 180, (120, 90, 40), "bars"),
+            "btn_eudemon_page_next": self._synth_patch(36, 40, (180, 130, 40), "cross"),
+            "btn_eudemon_battle": self._synth_patch(34, 110, (30, 190, 60), "circle"),
+            "popup_mission_success": self._synth_patch(36, 170, (40, 160, 180), "box"),
+            "btn_win_close": self._synth_patch(28, 28, (30, 30, 210), "cross"),
+            "btn_attack": self._synth_patch(52, 52, (40, 120, 200), "tri"),
+        }
+        for name, img in patches.items():
+            tmpls[name] = load_template_from_array(
+                TemplateSpec(name=name, filename=f"{name}.png", threshold=0.78, brightness_tolerance=0.28, check_color=True),
+                img,
+            )
+
+        # Page 1 screen with header + next arrow
+        f_hh = np.full((600, 960, 3), 22, dtype=np.uint8)
+        place_patch(f_hh, patches["btn_hunting_house"], 420, 200)
+
+        f_eg_menu = np.full((600, 960, 3), 22, dtype=np.uint8)
+        place_patch(f_eg_menu, patches["btn_eudemon_garden"], 400, 240)
+
+        f_page1 = np.full((600, 960, 3), 22, dtype=np.uint8)
+        place_patch(f_page1, patches["eudemon_garden_header"], 80, 40)
+        place_patch(f_page1, patches["btn_eudemon_page_next"], 282, 488)
+
+        # Page 2 screen: prev arrow region non-flat, next arrow region flat parchment, monster row 0 non-flat, battle green
+        f_page2 = np.full((600, 960, 3), 22, dtype=np.uint8)
+        place_patch(f_page2, patches["eudemon_garden_header"], 80, 40)
+        f_page2[488:534, 132:188] = self._synth_patch(46, 56, (170, 130, 40), "cross")  # prev arrow
+        f_page2[488:534, 282:338] = (200, 195, 180)  # flat parchment (no '>' arrow -> Page 2)
+        f_page2[108:156, 116:336] = self._synth_patch(48, 220, (80, 90, 110), "bars")  # Mammoth King row 0
+        place_patch(f_page2, patches["btn_eudemon_battle"], 702, 514)
+
+        f_battle = np.full((600, 960, 3), 22, dtype=np.uint8)
+        place_patch(f_battle, patches["btn_attack"], 436, 358)
+
+        f_win = np.full((600, 960, 3), 22, dtype=np.uint8)
+        place_patch(f_win, patches["popup_mission_success"], 380, 120)
+        place_patch(f_win, patches["btn_win_close"], 640, 120)
+
+        cfg = BotConfig(
+            mission_mode="eudemon_garden",
+            eudemon_monster="mammoth_king",
+            max_runs=1,
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            manual_attack_override=False,
+            combat_skill_mode="classic",
+            post_action_wait_seconds=0.02,
+            poll_interval_seconds=0.02,
+        )
+        clk = FakeClock()
+        scr = FakeScreenBackend([f_hh, f_eg_menu, f_page1, f_page2, f_page2, f_battle, f_win])
+        inp = FakeInputBackend(clk)
+        runner = BossMissionRunner(cfg, tmpls, scr, inp, clock=clk)
+        reason = runner.run_forever(max_seconds=30.0)
+        self.assertEqual(reason, StopReason.MAX_RUNS_REACHED)
+        self.assertEqual(runner.runs_completed, 1)
+
+        # Verify grey/disabled Eudemon Battle button triggers StopReason.OUT_OF_ATTEMPTS
+        f_disabled = f_page2.copy()
+        grey_btn = cv2.cvtColor(cv2.cvtColor(patches["btn_eudemon_battle"], cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+        place_patch(f_disabled, grey_btn, 702, 514)
+        f_disabled[132 - 16 : 132 + 16, 62:114] = (20, 130, 240)  # orange selection arrow at row 0
+
+        clk2 = FakeClock()
+        scr2 = FakeScreenBackend([f_disabled] * 30)
+        inp2 = FakeInputBackend(clk2)
+        runner2 = BossMissionRunner(cfg, tmpls, scr2, inp2, clock=clk2)
+        runner2.monster_selected_this_round = True
+        for _ in range(30):
+            out = runner2.step()
+            clk2.advance(0.25)
+            if out.stop_reason is not None:
+                break
+        self.assertEqual(runner2.stop_reason, StopReason.OUT_OF_ATTEMPTS)
+
+    def test_universal_combat_talent_and_basic_priority(self) -> None:
+        from bot.combat_slots import BattleHudSnapshot, SlotState, choose_combat_action
+
+        def _mk_slot(sid: str, kind: str, status: str) -> SlotState:
+            return SlotState(sid, kind, (100, 100, 47, 47), (123, 123), status)
+
+        hud = BattleHudSnapshot(
+            anchor_box=(436, 358, 52, 53),
+            anchor_source="btn_attack",
+            hp_ratio=0.90,
+            cp_ratio=0.80,
+            basic_slots={"B1": _mk_slot("B1", "basic", "cooldown"), "B2": _mk_slot("B2", "basic", "ready")},
+            talent_slots={"T1": _mk_slot("T1", "talent", "ready")},
+            ring_slots={},
+            attack_slot=_mk_slot("attack", "attack", "ready"),
+            charge_slot=_mk_slot("charge", "charge", "ready"),
+        )
+        d1 = choose_combat_action(hud, priority_skills=("T1", "B1", "B2"))
+        assert d1 is not None
+        self.assertEqual(d1.action_key, "T1")
+        d2 = choose_combat_action(hud, priority_skills=("T1", "B1", "B2"), blocked_actions=("T1",))
+        assert d2 is not None
+        self.assertEqual(d2.action_key, "B2")
+
+    def test_popup_max_friends_clicks_green_checkmark_and_proceeds(self) -> None:
+        tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
+        self.assertIn("popup_max_friends", tmpls)
+        self.assertIn("btn_recruit_error_ok", tmpls)
+
+        f_popup = np.full((520, 800, 3), 24, dtype=np.uint8)
+        place_patch(f_popup, tmpls["popup_max_friends"].bgr, 150, 120)
+        place_patch(f_popup, tmpls["btn_recruit_error_ok"].bgr, 360, 270)
+
+        f_menu = np.full((520, 800, 3), 24, dtype=np.uint8)
+        place_patch(f_menu, tmpls["btn_event_turkey"].bgr, 60, 120)
+
+        cfg = BotConfig(
+            mission_mode="turkey_pumpkin",
+            auto_recruit_friends=True,
+            recruit_mode="smart",
+            auto_login_enabled=False,
+        )
+        clk = FakeClock()
+        scr = FakeScreenBackend([f_popup, f_menu])
+        inp = FakeInputBackend(clk)
+        runner = BossMissionRunner(cfg, tmpls, scr, inp, clock=clk)
+
+        out1 = runner.step()
+        self.assertEqual(out1.action, "dismiss_cannot_recruit")
+        self.assertEqual(out1.clicked_template, "btn_recruit_error_ok")
+        self.assertTrue(runner.recruit_done_this_round)
+
+        out2 = runner.step()
+        self.assertEqual(out2.action, "click_event_turkey")
+
+    def test_friend_level_upright_digits_and_sanitize_ocr_name(self) -> None:
+        from PIL import Image, ImageDraw, ImageFont
+        from bot.progress import _sanitize_ocr_username, read_friend_card_level
+
+        self.assertEqual(_sanitize_ocr_username("• wyz \n"), "wyz")
+        self.assertEqual(_sanitize_ocr_username("Angelic War!"), "Angelic War")
+        self.assertEqual(_sanitize_ocr_username("."), "")
+
+        # Render upright yellow '58' & '59' in Verdana onto a blue level strip above Recruit
+        frame = np.full((180, 120, 3), 30, dtype=np.uint8)
+        for expected_lv in (58, 59):
+            strip = np.full((20, 50, 3), (140, 90, 20), dtype=np.uint8)
+            pil_img = Image.fromarray(strip)
+            font_path = Path(r"C:\Windows\Fonts\verdana.ttf")
+            if font_path.exists():
+                fnt = ImageFont.truetype(str(font_path), 15)
+                ImageDraw.Draw(pil_img).text((6, 1), str(expected_lv), font=fnt, fill=(40, 215, 245))
+                frame[120 - 44 : 120 - 24, 20 + 22 : 20 + 72] = np.asarray(pil_img, dtype=np.uint8)
+                got = read_friend_card_level(frame, 20, 120, 61)
+                self.assertEqual(got, expected_lv)
+
+    def test_cannot_recruit_popup_with_team_1_of_2_continues_to_second_friend(self) -> None:
+        from unittest.mock import patch
+        from bot.combat_slots import TeamPartyStatus
+        from bot.progress import FriendCard
+
+        tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
+        self.assertIn("popup_cannot_recruit", tmpls)
+        self.assertIn("btn_recruit_error_ok", tmpls)
+        self.assertIn("team_badge", tmpls)
+
+        f_popup = np.full((520, 800, 3), 24, dtype=np.uint8)
+        place_patch(f_popup, tmpls["popup_cannot_recruit"].bgr, 150, 120)
+        place_patch(f_popup, tmpls["btn_recruit_error_ok"].bgr, 360, 270)
+
+        f_menu = np.full((520, 800, 3), 24, dtype=np.uint8)
+        place_patch(f_menu, tmpls["btn_event_turkey"].bgr, 40, 120)
+        place_patch(f_menu, tmpls["btn_recruit"].bgr, 240, 340)
+        place_patch(f_menu, tmpls["btn_recruit"].bgr, 340, 340)
+
+        cfg = BotConfig(
+            mission_mode="turkey_pumpkin",
+            auto_recruit_friends=True,
+            recruit_mode="smart",
+            auto_login_enabled=False,
+        )
+        clk = FakeClock()
+        scr = FakeScreenBackend([f_popup, f_menu, f_menu])
+        inp = FakeInputBackend(clk)
+        runner = BossMissionRunner(cfg, tmpls, scr, inp, clock=clk)
+        runner.pending_recruit_friend = "wyz"
+
+        fake_cards = [
+            FriendCard(name="Wyz", level=48, recruit_box=(240, 340, 61, 29)),
+            FriendCard(name="bangdanz", level=46, recruit_box=(340, 340, 61, 29)),
+        ]
+        team_1_of_2 = TeamPartyStatus(badge_box=(80, 20, 51, 35), current_count=1, max_count=2)
+        team_2_of_2 = TeamPartyStatus(badge_box=(80, 20, 51, 35), current_count=2, max_count=2)
+
+        with patch("bot.runner.scan_friendlist_cards", return_value=fake_cards):
+            with patch("bot.runner.detect_team_party_status", return_value=team_1_of_2):
+                out1 = runner.step()
+                self.assertEqual(out1.action, "dismiss_cannot_recruit")
+                self.assertFalse(runner.recruit_done_this_round)
+                self.assertIn("wyz", runner.recruited_friends_this_round)
+
+                out2 = runner.step()
+                self.assertEqual(out2.action, "recruit_bangdanz")
+
+            # Once Team reaches 2/2, bot stops recruiting and enters mission immediately
+            runner.pending_recruit_friend = None
+            with patch("bot.runner.detect_team_party_status", return_value=team_2_of_2):
+                out3 = runner.step()
+                self.assertEqual(out3.action, "click_event_turkey")
+                self.assertTrue(runner.recruit_done_this_round)
+
+    def test_universal_combat_canonicalizes_nshub_38x39_attack_to_52x53_8slots_and_talents(self) -> None:
+        from bot.combat_slots import (
+            SLOT_SIZE,
+            inspect_battle_hud,
+            locate_battle_anchor_with_scale,
+        )
+        from bot.runner import SLOT_DX_FROM_ATTACK, SLOT_DY_FROM_ATTACK
+        from bot.vision import TemplateMatcher
+
+        tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
+        t_atk = tmpls["btn_attack"]
+        self.assertEqual((t_atk.width, t_atk.height), (38, 39))
+
+        frame = np.full((660, 1280, 3), 30, dtype=np.uint8)
+        atk_x, atk_y = 613, 490  # center = (632, 509)
+        atk_cx, atk_cy = atk_x + t_atk.width // 2, atk_y + t_atk.height // 2
+        place_patch(frame, t_atk.bgr, atk_x, atk_y)
+        if "btn_charge" in tmpls:
+            place_patch(frame, tmpls["btn_charge"].bgr, atk_x, atk_y + 55)
+
+        # Draw vibrant 45x45 jutsu icons centered cleanly at NSHUB's 8-slot offsets relative to btn_attack.center
+        for slot_i, dx in enumerate(SLOT_DX_FROM_ATTACK):
+            scx = atk_cx + dx
+            scy = atk_cy + SLOT_DY_FROM_ATTACK
+            cv2.rectangle(frame, (scx - 21, scy - 21), (scx + 21, scy + 21), (40 + slot_i * 20, 210, 235), -1)
+            cv2.rectangle(frame, (scx - 23, scy - 23), (scx + 23, scy + 23), (45, 45, 45), 2)
+
+        matcher = TemplateMatcher()
+        found = locate_battle_anchor_with_scale(frame, matcher, tmpls)
+        self.assertIsNotNone(found)
+        assert found is not None
+        anchor_box, _src, scale = found
+        self.assertEqual(scale, 1.0)
+        self.assertEqual((anchor_box[2], anchor_box[3]), (52, 53))
+
+        hud = inspect_battle_hud(frame, matcher, tmpls)
+        self.assertIsNotNone(hud)
+        assert hud is not None
+        for idx, slot_id in enumerate(("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8")):
+            slot = hud.basic_slots[slot_id]
+            exp_x = atk_cx + SLOT_DX_FROM_ATTACK[idx]
+            exp_y = atk_cy + SLOT_DY_FROM_ATTACK
+            self.assertLessEqual(abs(slot.center[0] - exp_x), 2)
+            self.assertLessEqual(abs(slot.center[1] - exp_y), 2)
+            self.assertEqual(slot.status, "ready")
+
+    def test_cutscene_consecutive_fast_path_skips_heavy_popup_scans(self) -> None:
+        from unittest.mock import patch
+
+        tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
+        cont = tmpls["banner_click_continue"]
+        frame = np.full((600, 960, 3), 24, dtype=np.uint8)
+        place_patch(frame, cont.bgr, 320, 480)
+
+        cfg = BotConfig(
+            mission_mode="blacksmith_trouble",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+        )
+        clk = FakeClock()
+        scr = FakeScreenBackend([frame, frame])
+        inp = FakeInputBackend(clk)
+        runner = BossMissionRunner(cfg, tmpls, scr, inp, clock=clk)
+
+        out1 = runner.step()
+        self.assertEqual(out1.action, "click_story_continue")
+
+        clk.advance(0.10)
+        with patch.object(runner, "_handle_cannot_recruit_popup") as mock_popup:
+            out2 = runner.step()
+        self.assertEqual(out2.action, "click_story_continue")
+        mock_popup.assert_not_called()
+
+    def test_manual_recruit_enforces_2_friends_and_allows_1_friend_when_configured(self) -> None:
+        from unittest.mock import patch
+        from bot.combat_slots import TeamPartyStatus
+
+        tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
+        f_menu = np.full((520, 800, 3), 24, dtype=np.uint8)
+        place_patch(f_menu, tmpls["btn_event_turkey"].bgr, 40, 120)
+        place_patch(f_menu, tmpls["btn_recruit"].bgr, 240, 340)
+
+        team_1_of_2 = TeamPartyStatus(badge_box=(80, 20, 51, 35), current_count=1, max_count=2)
+
+        # Case A: 2 manual friends configured, Team is only 1/2 -> must wait_recruit_retry, NOT enter mission
+        cfg2 = BotConfig(
+            mission_mode="turkey_pumpkin",
+            auto_recruit_friends=True,
+            recruit_mode="manual",
+            recruit_friends=("siim", "Mr.DNG"),
+            auto_login_enabled=False,
+        )
+        clk2 = FakeClock()
+        runner2 = BossMissionRunner(cfg2, tmpls, FakeScreenBackend([f_menu]), FakeInputBackend(clk2), clock=clk2)
+        runner2.recruited_friends_this_round.add("mrdng")
+        with (
+            patch("bot.runner.detect_team_party_status", return_value=team_1_of_2),
+            patch("bot.runner.find_recruit_button_by_custom_name", return_value=None),
+        ):
+            out2 = runner2.step()
+        self.assertEqual(out2.action, "wait_recruit_retry")
+        self.assertFalse(runner2.recruit_done_this_round)
+
+        # Case B: ONLY 1 manual friend configured, Team is 1/2 -> target reached (1/1), enters mission immediately
+        cfg1 = BotConfig(
+            mission_mode="turkey_pumpkin",
+            auto_recruit_friends=True,
+            recruit_mode="manual",
+            recruit_friends=("Mr.DNG",),
+            auto_login_enabled=False,
+        )
+        clk1 = FakeClock()
+        runner1 = BossMissionRunner(cfg1, tmpls, FakeScreenBackend([f_menu]), FakeInputBackend(clk1), clock=clk1)
+        runner1.recruited_friends_this_round.add("mrdng")
+        with patch("bot.runner.detect_team_party_status", return_value=team_1_of_2):
+            out1 = runner1.step()
+        self.assertEqual(out1.action, "click_event_turkey")
+        self.assertTrue(runner1.recruit_done_this_round)
+
+
+class CombatScriptEngineTests(unittest.TestCase):
+    def _make_sample_hud(
+        self,
+        *,
+        ready_basic: tuple[str, ...] = ("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8"),
+        ready_talents: tuple[str, ...] = ("T1", "T2", "T3"),
+        hp_ratio: float | None = 0.85,
+        cp_ratio: float | None = 0.80,
+        attack_ready: bool = True,
+        charge_ready: bool = True,
+    ):
+        from bot.combat_slots import BattleHudSnapshot, SlotState
+
+        basic_slots = {
+            f"B{i}": SlotState(
+                slot_id=f"B{i}",
+                kind="basic",
+                box=(100 + i * 50, 520, 47, 47),
+                center=(123 + i * 50, 543),
+                status="ready" if f"B{i}" in ready_basic else "cooldown",
+            )
+            for i in range(1, 9)
+        }
+        talent_slots = {
+            f"T{i}": SlotState(
+                slot_id=f"T{i}",
+                kind="talent",
+                box=(700 + i * 50, 260, 47, 47),
+                center=(723 + i * 50, 283),
+                status="ready" if f"T{i}" in ready_talents else "empty",
+                ring_index=i - 1,
+            )
+            for i in range(1, 4)
+        }
+        return BattleHudSnapshot(
+            anchor_box=(906, 483, 52, 53),
+            anchor_source="btn_attack",
+            hp_ratio=hp_ratio,
+            cp_ratio=cp_ratio,
+            basic_slots=basic_slots,
+            talent_slots=talent_slots,
+            ring_slots={},
+            attack_slot=SlotState(
+                slot_id="attack",
+                kind="attack",
+                box=(906, 483, 52, 53),
+                center=(932, 509),
+                status="ready" if attack_ready else "cooldown",
+            ),
+            charge_slot=SlotState(
+                slot_id="charge",
+                kind="charge",
+                box=(906, 538, 52, 56),
+                center=(932, 566),
+                status="ready" if charge_ready else "cooldown",
+            ),
+        )
+
+    def test_natural_language_indonesian_script_parses_conditions_actions_and_preview(self) -> None:
+        from bot.combat_script import format_script_preview, parse_combat_script
+
+        raw = (
+            "# Strategi Farm Cepat\n"
+            "- Turn 1 pakai slot 8, jika CP di bawah 25% charge dulu, "
+            "sisanya pakai talent 1 lalu slot 1-8, kalau semua cooldown attack biasa\n"
+            "- Jangan pakai slot 2\n"
+        )
+        parsed = parse_combat_script(raw, name="farm.md")
+        self.assertEqual(parsed.title, "Strategi Farm Cepat")
+        self.assertIn("B2", parsed.excluded_actions)
+        self.assertEqual(len(parsed.rules), 4)
+        self.assertEqual(parsed.rules[0].condition.turn_exact, 1)
+        self.assertEqual(parsed.rules[0].actions, ("B8",))
+        self.assertAlmostEqual(parsed.rules[1].condition.cp_below or 0.0, 0.25, places=3)
+        self.assertEqual(parsed.rules[1].actions, ("charge",))
+        self.assertEqual(parsed.rules[2].actions, ("T1", "B_ALL_LR"))
+        self.assertEqual(parsed.rules[3].condition.fallback_rank, 2)
+        self.assertEqual(parsed.rules[3].actions, ("attack",))
+
+        preview = format_script_preview(parsed)
+        self.assertIn("Turn == 1", preview)
+        self.assertIn("CP < 25%", preview)
+        self.assertIn("Slot 2", preview)
+        self.assertEqual(parsed.warnings, ())
+
+    def test_evaluate_combat_script_respects_turns_cp_exclusions_and_restriction(self) -> None:
+        from bot.combat_script import evaluate_combat_script, parse_combat_script
+
+        parsed = parse_combat_script(
+            "# Preset Uji\n"
+            "- Jangan pakai charge kecuali CP di bawah 15%\n"
+            "- Turn 1 pakai slot 8\n"
+            "- Jangan pakai slot 2\n"
+            "- Sisanya pakai semua talent lalu slot 1-8\n"
+            "- Kalau semua cooldown, attack biasa\n",
+            name="uji.md",
+        )
+
+        # Turn 1 with healthy CP -> B8
+        d_t1 = evaluate_combat_script(parsed, self._make_sample_hud(cp_ratio=0.70), turn_number=1)
+        self.assertIsNotNone(d_t1)
+        assert d_t1 is not None
+        self.assertEqual(d_t1.action_key, "B8")
+
+        # Turn 2 with CP 10% -> exception triggers Charge even though "Jangan pakai charge" was set
+        d_low_cp = evaluate_combat_script(parsed, self._make_sample_hud(cp_ratio=0.10), turn_number=2)
+        self.assertIsNotNone(d_low_cp)
+        assert d_low_cp is not None
+        self.assertEqual(d_low_cp.action_key, "charge")
+
+        # Turn 2 with healthy CP, talents ready -> T1
+        d_t2 = evaluate_combat_script(parsed, self._make_sample_hud(cp_ratio=0.60), turn_number=2)
+        assert d_t2 is not None
+        self.assertEqual(d_t2.action_key, "T1")
+
+        # Turn 2 with talents & B1 cooldown -> skips B2 (excluded!) and picks B3
+        d_skip_b2 = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(ready_talents=(), ready_basic=("B1", "B2", "B3"), cp_ratio=0.60),
+            turn_number=2,
+            blocked_actions=("B1",),
+        )
+        assert d_skip_b2 is not None
+        self.assertEqual(d_skip_b2.action_key, "B3")
+
+        # Restriction active -> skips all skills, falls back to attack
+        d_restr = evaluate_combat_script(
+            parsed,
+            self._make_sample_hud(cp_ratio=0.60),
+            turn_number=2,
+            restriction_active=True,
+        )
+        assert d_restr is not None
+        self.assertEqual(d_restr.action_key, "attack")
+
+    def test_runner_executes_selected_markdown_script_preset_on_battle_frame(self) -> None:
+        from bot.combat_script import save_combat_script_file
+        from bot.runner import SLOT_DX_FROM_ATTACK, SLOT_DY_FROM_ATTACK
+
+        tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
+        t_atk = tmpls["btn_attack"]
+
+        frame = np.full((660, 1280, 3), 30, dtype=np.uint8)
+        atk_x, atk_y = 613, 490
+        atk_cx, atk_cy = atk_x + t_atk.width // 2, atk_y + t_atk.height // 2
+        place_patch(frame, t_atk.bgr, atk_x, atk_y)
+        if "btn_charge" in tmpls:
+            place_patch(frame, tmpls["btn_charge"].bgr, atk_x, atk_y + 55)
+        for slot_i, dx in enumerate(SLOT_DX_FROM_ATTACK):
+            scx = atk_cx + dx
+            scy = atk_cy + SLOT_DY_FROM_ATTACK
+            cv2.rectangle(frame, (scx - 21, scy - 21), (scx + 21, scy + 21), (40 + slot_i * 20, 210, 235), -1)
+            cv2.rectangle(frame, (scx - 23, scy - 23), (scx + 23, scy + 23), (45, 45, 45), 2)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_base = Path(tmp_dir)
+            scripts_dir = tmp_base / "combat_scripts"
+            save_combat_script_file(scripts_dir, "custom_boss.md", "# Custom\n- Turn 1 pakai slot 6\n")
+            cfg = BotConfig(
+                mission_mode="turkey_pumpkin",
+                auto_recruit_friends=False,
+                auto_login_enabled=False,
+                manual_attack_override=False,
+                combat_skill_mode="classic",
+                combat_scripts_dir=str(scripts_dir),
+                combat_script_file="custom_boss.md",
+            )
+            clk = FakeClock()
+            inp = FakeInputBackend(clk)
+            runner = BossMissionRunner(cfg, tmpls, FakeScreenBackend([frame]), inp, clock=clk, base_dir=tmp_base)
+            out = runner.step()
+            self.assertEqual(out.action, "script_B6")
+            self.assertEqual(out.clicked_template, "B6")
+
+    def test_universal_combat_registers_all_8_talent_ring_slots_and_separate_priorities(self) -> None:
+        from bot.combat_script import parse_combat_script
+        from bot.combat_slots import (
+            TALENT_RING_OFFSETS,
+            choose_combat_action,
+            inspect_battle_hud,
+        )
+        from bot.runner import SLOT_DX_FROM_ATTACK, SLOT_DY_FROM_ATTACK
+        from bot.vision import TemplateMatcher
+
+        tmpls = load_templates(load_config(PROJECT_DIR / "config.json"), PROJECT_DIR)
+        t_atk = tmpls["btn_attack"]
+        frame = np.full((660, 1280, 3), 30, dtype=np.uint8)
+        atk_x, atk_y = 613, 490
+        atk_cx, atk_cy = atk_x + t_atk.width // 2, atk_y + t_atk.height // 2
+        place_patch(frame, t_atk.bgr, atk_x, atk_y)
+        if "btn_charge" in tmpls:
+            place_patch(frame, tmpls["btn_charge"].bgr, atk_x, atk_y + 55)
+
+        for slot_i, dx in enumerate(SLOT_DX_FROM_ATTACK):
+            scx = atk_cx + dx
+            scy = atk_cy + SLOT_DY_FROM_ATTACK
+            cv2.rectangle(frame, (scx - 21, scy - 21), (scx + 21, scy + 21), (40 + slot_i * 20, 210, 235), -1)
+            cv2.rectangle(frame, (scx - 23, scy - 23), (scx + 23, scy + 23), (45, 45, 45), 2)
+
+        can_ax, can_ay = atk_cx - 26, atk_cy - 26
+        for r_idx, rdx, rdy in TALENT_RING_OFFSETS:
+            sx, sy = can_ax + rdx, can_ay + rdy
+            cv2.rectangle(frame, (sx + 2, sy + 2), (sx + 44, sy + 44), (200, 120 + r_idx * 15, 240), -1)
+            cv2.rectangle(frame, (sx, sy), (sx + 46, sy + 46), (40, 40, 40), 2)
+
+        hud = inspect_battle_hud(frame, TemplateMatcher(), tmpls)
+        self.assertIsNotNone(hud)
+        assert hud is not None
+        self.assertEqual(tuple(hud.talent_slots.keys()), ("T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8"))
+        for tid in ("T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8"):
+            self.assertEqual(hud.talent_slots[tid].status, "ready")
+
+        # Separate Jutsu AT1-AT8 + Attack Biasa priority vs Random / Talent checkboxes
+        d_atk = choose_combat_action(
+            hud,
+            priority_skills=("AUTO", "B1", "B2"),
+            use_jutsu=True,
+            use_talent=True,
+            jutsu_priority=("attack", "B8", "B4"),
+            talent_priority=None,
+            smart_hp_cp_awareness=False,
+        )
+        assert d_atk is not None
+        self.assertEqual(d_atk.action_key, "attack")
+
+        # Random OFF, Talent ON, Jutsu priorities cooldown -> picks random from 8 Talents
+        d_talent_rand = choose_combat_action(
+            hud,
+            priority_skills=("AUTO", "B1", "B2"),
+            use_jutsu=False,
+            use_talent=True,
+            jutsu_priority=("B8", "B4", "B_ANY"),
+            talent_priority=None,
+            remaining_skills_random=False,
+            smart_hp_cp_awareness=False,
+        )
+        assert d_talent_rand is not None
+        self.assertIn(d_talent_rand.action_key, ("T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8"))
+
+        # Random ON, Talent OFF -> random Jutsu across B1..B8 ONLY (no Talent!)
+        for _ in range(12):
+            d_j_rand = choose_combat_action(
+                hud,
+                priority_skills=("AUTO", "B1", "B2"),
+                use_jutsu=True,
+                use_talent=False,
+                jutsu_priority=("B_ANY", "NONE", "NONE"),
+                talent_priority=None,
+                remaining_skills_random=True,
+                smart_hp_cp_awareness=False,
+            )
+            assert d_j_rand is not None
+            self.assertIn(d_j_rand.action_key, ("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8"))
+
+        # Natural-language script also recognizes T4..T8
+        parsed = parse_combat_script("- Pakai talent 6 lalu t8 dan talent 4\n")
+        self.assertEqual(parsed.rules[0].actions, ("T6", "T8", "T4"))
+
+    def test_mission_labels_and_discord_interactive_nshub_panel(self) -> None:
+        from bot.config import MISSION_MODE_LABELS, normalize_priority_skill
+        from bot.discord_remote import DiscordRemoteBot
+        from bot.hotkeys import MacroController
+
+        self.assertEqual(MISSION_MODE_LABELS["turkey_pumpkin"], "Event Turkey Boss")
+        self.assertIn("Lv 44", MISSION_MODE_LABELS["rock_village"])
+        self.assertIn("Lv 52", MISSION_MODE_LABELS["blacksmith_trouble"])
+        self.assertIn("Lv 54", MISSION_MODE_LABELS["assassins_plot"])
+        self.assertEqual(normalize_priority_skill("AT6"), "B6")
+        self.assertEqual(normalize_priority_skill("Attack Biasa"), "attack")
+
+        cfg = BotConfig(mission_mode="blacksmith_trouble", mission_name=MISSION_MODE_LABELS["blacksmith_trouble"])
+        ctrl = MacroController(start_active=False)
+        changed_calls: list[int] = []
+        rbot = DiscordRemoteBot(
+            cfg,
+            ctrl,
+            capture_frame_fn=lambda: None,
+            get_status_fn=lambda: {"runs": 3, "refills": 0, "last_action": "click", "snap": None},
+            reload_browser_fn=lambda: True,
+            on_config_changed=lambda: changed_calls.append(1),
+        )
+
+        panel = rbot.handle_command("!panel")
+        self.assertIsNotNone(panel)
+        assert panel is not None
+        self.assertIsNotNone(panel.components)
+        self.assertEqual(len(panel.components or []), 5)
+        self.assertTrue(panel.fields and len(panel.fields) == 3)
+
+        # Toggle macro ON via Discord panel button
+        r_on = rbot.handle_component_interaction("nshub_toggle_macro")
+        self.assertTrue(ctrl.is_active)
+        self.assertIn("AKTIF", r_on.description)
+
+        # Change mission via Discord dropdown
+        rbot.handle_component_interaction("nshub_mission", ["rock_village"])
+        self.assertEqual(cfg.mission_mode, "rock_village")
+        self.assertIn("Lv 44", cfg.mission_name)
+
+        # Cycle Attack mode -> MANUAL -> UNIVERSAL and toggle Random / Talent / HP-CP
+        rbot.handle_component_interaction("nshub_cycle_attack")
+        self.assertTrue(cfg.manual_attack_override)
+        rbot.handle_component_interaction("nshub_cycle_attack")
+        self.assertFalse(cfg.manual_attack_override)
+        self.assertEqual(cfg.combat_skill_mode, "universal")
+
+        prev_rand = cfg.remaining_skills_random
+        rbot.handle_component_interaction("nshub_toggle_random")
+        self.assertEqual(cfg.remaining_skills_random, not prev_rand)
+        self.assertGreaterEqual(len(changed_calls), 4)
 
 
 if __name__ == "__main__":

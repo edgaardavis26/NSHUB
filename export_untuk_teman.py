@@ -79,7 +79,7 @@ CARA_PAKAI_TEMAN_TEXT = """=====================================================
 def build_sanitized_friend_config_dict() -> dict[str, object]:
     """Return a clean, credential-free BotConfig JSON dict tuned for a new user."""
     cfg = BotConfig(
-        mission_name="Grade A - Blacksmith's Trouble",
+        mission_name="Grade A (Lv 52) - Blacksmith's Trouble",
         mission_mode="blacksmith_trouble",
         game_region=None,
         auto_recruit_friends=True,
@@ -160,6 +160,24 @@ def build_sanitized_friend_config_dict() -> dict[str, object]:
         "login_username": cfg.login_username,
         "login_password": cfg.login_password,
         "login_history": [],
+        "thanksgiving_enemy": cfg.thanksgiving_enemy,
+        "eudemon_monster": cfg.eudemon_monster,
+        "combat_skill_mode": cfg.combat_skill_mode,
+        "priority_skills": list(cfg.priority_skills),
+        "universal_use_jutsu": cfg.universal_use_jutsu,
+        "universal_use_talent": cfg.universal_use_talent,
+        "universal_jutsu_priority": list(cfg.universal_jutsu_priority),
+        "universal_talent_priority": list(cfg.universal_talent_priority),
+        "remaining_skills_random": cfg.remaining_skills_random,
+        "interleave_talent_basic": cfg.interleave_talent_basic,
+        "smart_hp_cp_awareness": cfg.smart_hp_cp_awareness,
+        "low_cp_threshold": cfg.low_cp_threshold,
+        "low_hp_threshold": cfg.low_hp_threshold,
+        "browser_monitor_index": cfg.browser_monitor_index,
+        "browser_maximized": cfg.browser_maximized,
+        "character_slot": cfg.character_slot,
+        "combat_scripts_dir": cfg.combat_scripts_dir,
+        "combat_script_file": cfg.combat_script_file,
         "templates": {
             name: {
                 "filename": spec.filename,
@@ -199,6 +217,12 @@ def build_friend_zip(base_dir: Path, output_zip: Path) -> tuple[Path, int]:
                 if png_file.name in FRIEND_EXCLUDED_TEMPLATES:
                     continue
                 zf.write(png_file, f"{prefix}/templates/{png_file.name}")
+                count += 1
+
+        scripts_dir = base_dir / "combat_scripts"
+        if scripts_dir.is_dir():
+            for md_file in sorted(scripts_dir.glob("*.md")):
+                zf.write(md_file, f"{prefix}/combat_scripts/{md_file.name}")
                 count += 1
 
         sanitized_cfg = json.dumps(build_sanitized_friend_config_dict(), indent=2, ensure_ascii=False) + "\n"

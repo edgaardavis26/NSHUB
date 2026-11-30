@@ -1,5 +1,5 @@
 {
-  "mission_name": "Grade A - Blacksmith's Trouble",
+  "mission_name": "Grade A (Lv 52) - Blacksmith's Trouble",
   "mission_mode": "blacksmith_trouble",
   "templates_dir": "templates",
   "recordings_dir": "recordings",
@@ -13,7 +13,10 @@
   "max_token_refills": null,
   "auto_recruit_friends": true,
   "recruit_mode": "smart",
-  "recruit_friends": [],
+  "recruit_friends": [
+    "Wyz",
+    "emdiphi"
+  ],
   "low_cp_charge_ratio": 0.095,
   "combat_priority": [
     "jutsu_purple",
@@ -69,6 +72,36 @@
   "login_username": "",
   "login_password": "",
   "login_history": [],
+  "thanksgiving_enemy": "pumpkin",
+  "eudemon_monster": "kamaitachi",
+  "combat_skill_mode": "classic",
+  "priority_skills": [
+    "T1",
+    "B1",
+    "B2"
+  ],
+  "universal_use_jutsu": true,
+  "universal_use_talent": true,
+  "universal_jutsu_priority": [
+    "B1",
+    "B2",
+    "B_ANY"
+  ],
+  "universal_talent_priority": [
+    "T1",
+    "T2",
+    "T_ANY"
+  ],
+  "remaining_skills_random": true,
+  "interleave_talent_basic": true,
+  "smart_hp_cp_awareness": true,
+  "low_cp_threshold": 0.18,
+  "low_hp_threshold": 0.35,
+  "browser_monitor_index": null,
+  "browser_maximized": false,
+  "character_slot": 1,
+  "combat_scripts_dir": "combat_scripts",
+  "combat_script_file": "default.md",
   "templates": {
     "char_edgaar": {
       "filename": "char_edgaar.png",
@@ -136,9 +169,21 @@
       "brightness_tolerance": 0.35,
       "check_color": false
     },
+    "popup_max_friends": {
+      "filename": "popup_max_friends.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
     "btn_recruit_error_ok": {
       "filename": "btn_recruit_error_ok.png",
       "threshold": 0.84,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "team_badge": {
+      "filename": "team_badge.png",
+      "threshold": 0.76,
       "brightness_tolerance": 0.28,
       "check_color": true
     },
@@ -440,6 +485,108 @@
       "filename": "npc_rock_brown.png",
       "threshold": 0.72,
       "brightness_tolerance": 0.4,
+      "check_color": true
+    },
+    "enemy_turkey": {
+      "filename": "enemy_turkey.png",
+      "threshold": 0.72,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "enemy_fairy": {
+      "filename": "enemy_fairy.png",
+      "threshold": 0.72,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "enemy_yam": {
+      "filename": "enemy_yam.png",
+      "threshold": 0.72,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "enemy_corn": {
+      "filename": "enemy_corn.png",
+      "threshold": 0.72,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "btn_hunting_house": {
+      "filename": "btn_hunting_house.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "btn_eudemon_garden": {
+      "filename": "btn_eudemon_garden.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "eudemon_garden_header": {
+      "filename": "eudemon_garden_header.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "btn_eudemon_page_next": {
+      "filename": "btn_eudemon_page_next.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.3,
+      "check_color": true
+    },
+    "eudemon_kamaitachi": {
+      "filename": "eudemon_kamaitachi.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "eudemon_hell_horse": {
+      "filename": "eudemon_hell_horse.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "eudemon_kabutomushi_musha": {
+      "filename": "eudemon_kabutomushi_musha.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "eudemon_kinkaku_ginkaku": {
+      "filename": "eudemon_kinkaku_ginkaku.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "eudemon_thunder_eagle": {
+      "filename": "eudemon_thunder_eagle.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "btn_eudemon_battle": {
+      "filename": "btn_eudemon_battle.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "popup_mission_success": {
+      "filename": "popup_mission_success.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.32,
+      "check_color": true
+    },
+    "popup_select_character": {
+      "filename": "popup_select_character.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.3,
+      "check_color": true
+    },
+    "btn_play_character": {
+      "filename": "btn_play_character.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.3,
       "check_color": true
     }
   }
