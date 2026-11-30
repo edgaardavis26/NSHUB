@@ -1,0 +1,16 @@
+.venv/
+.tools/
+browser_profile/
+debug/
+recordings/
+__pycache__/
+*.pyc
+.railway/
+config.json
+*.zip
+templates/originals/
+templates/char_edgaar.png
+templates/friend_*.png
+templates/popup_wyz_joined.png
+templates/popup_emdiphi_joined.png
+templates/btn_recruit_candidate_*.png

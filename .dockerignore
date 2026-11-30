@@ -1,0 +1,9 @@
+.venv/
+.tools/
+browser_profile/
+debug/
+recordings/
+__pycache__/
+*.pyc
+.git/
+*.bat

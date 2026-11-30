@@ -1,0 +1,446 @@
+{
+  "mission_name": "Grade A - Blacksmith's Trouble",
+  "mission_mode": "blacksmith_trouble",
+  "templates_dir": "templates",
+  "recordings_dir": "recordings",
+  "game_region": null,
+  "match_threshold": 0.85,
+  "brightness_tolerance": 0.25,
+  "check_color": true,
+  "max_runs": null,
+  "target_level": null,
+  "allow_token_refill": true,
+  "max_token_refills": null,
+  "auto_recruit_friends": true,
+  "recruit_mode": "smart",
+  "recruit_friends": [],
+  "low_cp_charge_ratio": 0.095,
+  "combat_priority": [
+    "jutsu_purple",
+    "jutsu_2",
+    "jutsu_3",
+    "jutsu_4",
+    "jutsu_5",
+    "jutsu_6",
+    "jutsu_7",
+    "jutsu_8",
+    "attack",
+    "charge"
+  ],
+  "manual_attack_override": true,
+  "manual_attack_order": [
+    "slot_8",
+    "slot_4",
+    "attack"
+  ],
+  "poll_interval_seconds": 0.025,
+  "click_delay_range": [
+    0.005,
+    0.015
+  ],
+  "post_action_wait_seconds": 0.04,
+  "turn_action_retry_seconds": 0.55,
+  "max_battle_seconds": 600.0,
+  "max_unknown_seconds": 180.0,
+  "target_select_mode": "auto",
+  "enemy_click_point": null,
+  "input_mode": "browser_cdp",
+  "browser_cdp_port": 9222,
+  "browser_profile_dir": "browser_profile",
+  "browser_url": "https://ninjasaga.cc/play",
+  "browser_prefer_monitor": "primary",
+  "discord_webhook_url": "",
+  "discord_inactivity_seconds": 60.0,
+  "discord_report_interval_seconds": 300.0,
+  "discord_bot_token": "",
+  "discord_channel_id": "",
+  "discord_allowed_user_ids": [],
+  "character_name": "Player",
+  "auto_refresh_minutes": 120.0,
+  "auto_recover_stuck_seconds": 150.0,
+  "max_session_minutes": null,
+  "auto_crop_game_area": false,
+  "low_resource_browser_mode": false,
+  "auto_switch_mission_enabled": false,
+  "auto_switch_at_level": 56,
+  "auto_switch_to_mission": "assassins_plot",
+  "auto_shutdown_on_complete": false,
+  "auto_login_enabled": true,
+  "login_username": "",
+  "login_password": "",
+  "login_history": [],
+  "templates": {
+    "char_edgaar": {
+      "filename": "char_edgaar.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "char_slot_level": {
+      "filename": "char_slot_level.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "btn_char_play": {
+      "filename": "btn_char_play.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "friend_wyz": {
+      "filename": "friend_wyz.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "friend_emdiphi": {
+      "filename": "friend_emdiphi.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "friend_mrdng": {
+      "filename": "friend_mrdng.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "friend_siim": {
+      "filename": "friend_siim.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "friend_hfsif": {
+      "filename": "friend_hfsif.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "btn_recruit": {
+      "filename": "btn_recruit.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "banner_joined_party": {
+      "filename": "banner_joined_party.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "popup_cannot_recruit": {
+      "filename": "popup_cannot_recruit.png",
+      "threshold": 0.82,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "btn_recruit_error_ok": {
+      "filename": "btn_recruit_error_ok.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "btn_event_turkey": {
+      "filename": "btn_event_turkey.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "btn_battle_orange": {
+      "filename": "btn_battle_orange.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.26,
+      "check_color": true
+    },
+    "heart_filled": {
+      "filename": "heart_filled.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "heart_empty": {
+      "filename": "heart_empty.png",
+      "threshold": 0.9,
+      "brightness_tolerance": 0.22,
+      "check_color": true
+    },
+    "btn_heart_plus": {
+      "filename": "btn_heart_plus.png",
+      "threshold": 0.85,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "popup_token_confirm": {
+      "filename": "popup_token_confirm.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "btn_token_ok": {
+      "filename": "btn_token_ok.png",
+      "threshold": 0.85,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "enemy_pumpkin": {
+      "filename": "enemy_pumpkin.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.3,
+      "check_color": true
+    },
+    "btn_battle_green": {
+      "filename": "btn_battle_green.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "btn_jutsu_purple": {
+      "filename": "btn_jutsu_purple.png",
+      "threshold": 0.74,
+      "brightness_tolerance": 0.22,
+      "check_color": true
+    },
+    "btn_jutsu_2": {
+      "filename": "btn_jutsu_2.png",
+      "threshold": 0.76,
+      "brightness_tolerance": 0.22,
+      "check_color": true
+    },
+    "btn_jutsu_3": {
+      "filename": "btn_jutsu_3.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.18,
+      "check_color": true
+    },
+    "btn_jutsu_4": {
+      "filename": "btn_jutsu_4.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.18,
+      "check_color": true
+    },
+    "btn_jutsu_5": {
+      "filename": "btn_jutsu_5.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.18,
+      "check_color": true
+    },
+    "btn_jutsu_6": {
+      "filename": "btn_jutsu_6.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.18,
+      "check_color": true
+    },
+    "btn_jutsu_7": {
+      "filename": "btn_jutsu_7.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.18,
+      "check_color": true
+    },
+    "btn_jutsu_8": {
+      "filename": "btn_jutsu_8.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.18,
+      "check_color": true
+    },
+    "btn_attack": {
+      "filename": "btn_attack.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.18,
+      "check_color": true
+    },
+    "btn_charge": {
+      "filename": "btn_charge.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "banner_restriction": {
+      "filename": "banner_restriction.png",
+      "threshold": 0.76,
+      "brightness_tolerance": 0.45,
+      "check_color": false
+    },
+    "banner_cannot_act": {
+      "filename": "banner_cannot_act.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.45,
+      "check_color": false
+    },
+    "btn_win_close": {
+      "filename": "btn_win_close.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "btn_jutsu_menu": {
+      "filename": "btn_jutsu_menu.png",
+      "threshold": 0.85,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "btn_jutsu_close": {
+      "filename": "btn_jutsu_close.png",
+      "threshold": 0.85,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "btn_level_up_ok": {
+      "filename": "btn_level_up_ok.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.3,
+      "check_color": true
+    },
+    "level_up_banner": {
+      "filename": "level_up_banner.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.32,
+      "check_color": true
+    },
+    "btn_victory_claim": {
+      "filename": "btn_victory_claim.png",
+      "threshold": 0.85,
+      "brightness_tolerance": 0.3,
+      "check_color": true
+    },
+    "enemy_target": {
+      "filename": "enemy_target.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.35,
+      "check_color": true
+    },
+    "popup_defeat": {
+      "filename": "popup_defeat.png",
+      "threshold": 0.85,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "popup_captcha": {
+      "filename": "popup_captcha.png",
+      "threshold": 0.85,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "btn_mission_room": {
+      "filename": "btn_mission_room.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "btn_grade_a_mission": {
+      "filename": "btn_grade_a_mission.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.25,
+      "check_color": true
+    },
+    "btn_mission_next_page": {
+      "filename": "btn_mission_next_page.png",
+      "threshold": 0.76,
+      "brightness_tolerance": 0.45,
+      "check_color": false
+    },
+    "mission_assassins_plot": {
+      "filename": "mission_assassins_plot.png",
+      "threshold": 0.82,
+      "brightness_tolerance": 0.3,
+      "check_color": false
+    },
+    "mission_assassins_confirm": {
+      "filename": "mission_assassins_confirm.png",
+      "threshold": 0.82,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "btn_mission_confirm_ok": {
+      "filename": "btn_mission_confirm_ok.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "banner_click_continue": {
+      "filename": "banner_click_continue.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.65,
+      "check_color": false
+    },
+    "enemy_ninja_assassin": {
+      "filename": "enemy_ninja_assassin.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "mission_victory_banner": {
+      "filename": "mission_victory_banner.png",
+      "threshold": 0.82,
+      "brightness_tolerance": 0.3,
+      "check_color": true
+    },
+    "btn_mission_victory_ok": {
+      "filename": "btn_mission_victory_ok.png",
+      "threshold": 0.84,
+      "brightness_tolerance": 0.28,
+      "check_color": true
+    },
+    "npc_assassin_leader_purple": {
+      "filename": "npc_assassin_leader_purple.png",
+      "threshold": 0.72,
+      "brightness_tolerance": 0.4,
+      "check_color": true
+    },
+    "enemy_assassin_leader": {
+      "filename": "enemy_assassin_leader.png",
+      "threshold": 0.78,
+      "brightness_tolerance": 0.35,
+      "check_color": false
+    },
+    "mission_success_banner": {
+      "filename": "mission_success_banner.png",
+      "threshold": 0.68,
+      "brightness_tolerance": 0.45,
+      "check_color": false
+    },
+    "btn_mission_success_ok": {
+      "filename": "btn_mission_success_ok.png",
+      "threshold": 0.76,
+      "brightness_tolerance": 0.4,
+      "check_color": true
+    },
+    "hud_cp_icon": {
+      "filename": "hud_cp_icon.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.3,
+      "check_color": true
+    },
+    "mission_blacksmith_trouble": {
+      "filename": "mission_blacksmith_trouble.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.3,
+      "check_color": false
+    },
+    "npc_battle_dog": {
+      "filename": "npc_battle_dog.png",
+      "threshold": 0.72,
+      "brightness_tolerance": 0.4,
+      "check_color": true
+    },
+    "mission_rock_village": {
+      "filename": "mission_rock_village.png",
+      "threshold": 0.8,
+      "brightness_tolerance": 0.3,
+      "check_color": false
+    },
+    "npc_rock_red": {
+      "filename": "npc_rock_red.png",
+      "threshold": 0.72,
+      "brightness_tolerance": 0.4,
+      "check_color": true
+    },
+    "npc_rock_brown": {
+      "filename": "npc_rock_brown.png",
+      "threshold": 0.72,
+      "brightness_tolerance": 0.4,
+      "check_color": true
+    }
+  }
+}

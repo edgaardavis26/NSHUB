@@ -1,0 +1,233 @@
+"""Lightweight web dashboard & healthcheck server for cloud / Docker deployments."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import threading
+import time
+from typing import TYPE_CHECKING
+
+import cv2
+import numpy as np
+
+if TYPE_CHECKING:
+    from bot.config import BotConfig
+    from bot.hotkeys import MacroController
+
+_HTML_PAGE = """<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Ninja Saga Macro — Cloud Control</title>
+  <style>
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#0f172a; color:#e2e8f0; }
+    .wrap { max-width:980px; margin:0 auto; padding:20px; }
+    .card { background:#1e293b; border:1px solid #334155; border-radius:12px; padding:16px 20px; margin-bottom:16px; }
+    h1 { font-size:20px; margin:0 0 8px; }
+    .row { display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
+    button, a.btn { border:0; border-radius:8px; padding:12px 18px; font-weight:700; font-size:15px; cursor:pointer; text-decoration:none; display:inline-block; }
+    .on { background:#16a34a; color:#fff; }
+    .off { background:#d97706; color:#fff; }
+    .vnc { background:#2563eb; color:#fff; }
+    .stop { background:#dc2626; color:#fff; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin-top:12px; }
+    .stat { background:#0f172a; border-radius:8px; padding:10px 12px; }
+    .stat small { color:#94a3b8; display:block; }
+    .stat b { font-size:16px; }
+    img#preview { max-width:100%; max-height:68vh; border-radius:8px; border:1px solid #334155; display:block; margin:0 auto; background:#020617; }
+    .hint { color:#94a3b8; font-size:13px; margin-top:8px; line-height:1.45; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Ninja Saga Smart Macro — Cloud Panel</h1>
+      <div class="row">
+        <button id="toggleBtn" class="off" onclick="toggleMacro()">Memuat...</button>
+        <a class="btn vnc" href="/vnc.html?autoconnect=1&resize=scale&path=websockify" target="_blank">Buka Layar Chrome (noVNC)</a>
+        <button class="stop" onclick="stopMacro()">STOP Total</button>
+      </div>
+      <div class="grid">
+        <div class="stat"><small>Status</small><b id="stateTxt">-</b></div>
+        <div class="stat"><small>Misi Selesai</small><b id="runsTxt">0</b></div>
+        <div class="stat"><small>Refill 30 Token</small><b id="refillsTxt">0</b></div>
+        <div class="stat"><small>Aksi Terakhir</small><b id="actionTxt">-</b></div>
+      </div>
+      <p class="hint">
+        Langkah awal: klik <b>Buka Layar Chrome (noVNC)</b> untuk login Ninja Saga sekali di tab Chrome cloud.
+        Setelah masuk menu game, kembali ke sini dan klik <b>MACRO: ON</b>. Setelah aktif, tab ini/PC boleh ditutup.
+      </p>
+    </div>
+    <div class="card">
+      <img id="preview" alt="Preview layar game akan tampil di sini setelah macro mulai memindai..." />
+    </div>
+  </div>
+  <script>
+    async function refresh() {
+      try {
+        const res = await fetch('/api/status');
+        const s = await res.json();
+        const btn = document.getElementById('toggleBtn');
+        if (s.stop_requested) {
+          btn.textContent = 'BERHENTI';
+          btn.className = 'stop';
+        } else if (s.active) {
+          btn.textContent = 'MACRO: ON (Klik untuk OFF)';
+          btn.className = 'on';
+        } else {
+          btn.textContent = 'MACRO: OFF (Klik untuk ON)';
+          btn.className = 'off';
+        }
+        document.getElementById('stateTxt').textContent = s.stop_requested ? 'Berhenti' : (s.active ? 'AKTIF (ON)' : 'DIJEDA (OFF)');
+        const rCap = s.max_runs === null ? '∞' : s.max_runs;
+        const tCap = s.max_refills === null ? '∞' : s.max_refills;
+        document.getElementById('runsTxt').textContent = `${s.runs} / ${rCap}`;
+        document.getElementById('refillsTxt').textContent = s.allow_token_refill ? `${s.refills} / ${tCap}` : 'OFF';
+        document.getElementById('actionTxt').textContent = s.last_action || '-';
+      } catch (e) {}
+    }
+    async function toggleMacro() {
+      await fetch('/api/toggle', { method: 'POST' });
+      await refresh();
+    }
+    async function stopMacro() {
+      if (!confirm('Hentikan total macro di container?')) return;
+      await fetch('/api/stop', { method: 'POST' });
+      await refresh();
+    }
+    function refreshPreview() {
+      document.getElementById('preview').src = '/api/screenshot.jpg?t=' + Date.now();
+    }
+    refresh();
+    refreshPreview();
+    setInterval(refresh, 1200);
+    setInterval(refreshPreview, 2500);
+  </script>
+</body>
+</html>
+"""
+
+
+class CloudWebServer:
+    """Thread-safe HTTP server exposing /health, live control dashboard, and JPEG preview."""
+
+    def __init__(
+        self,
+        controller: "MacroController",
+        config: "BotConfig",
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8081,
+    ) -> None:
+        self.controller = controller
+        self.config = config
+        self.host = host
+        self.port = int(port)
+
+        self._lock = threading.Lock()
+        self._runs = 0
+        self._refills = 0
+        self._last_action = "Menunggu..."
+        self._last_jpeg: bytes | None = None
+        self._last_encode_at = 0.0
+        self._httpd: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def update_progress(self, runs: int, refills: int, action: str) -> None:
+        with self._lock:
+            self._runs = runs
+            self._refills = refills
+            self._last_action = action
+
+    def update_preview_frame(self, frame_bgr: np.ndarray) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if (now - self._last_encode_at) < 1.5 and self._last_jpeg is not None:
+                return
+            self._last_encode_at = now
+        h, w = frame_bgr.shape[:2]
+        if w > 900:
+            scale = 900.0 / float(w)
+            resized = cv2.resize(frame_bgr, (900, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        else:
+            resized = frame_bgr
+        ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        if ok:
+            with self._lock:
+                self._last_jpeg = buf.tobytes()
+
+    def status_payload(self) -> dict[str, object]:
+        with self._lock:
+            return {
+                "active": self.controller.is_active,
+                "stop_requested": self.controller.stop_requested,
+                "runs": self._runs,
+                "refills": self._refills,
+                "last_action": self._last_action,
+                "max_runs": self.config.max_runs,
+                "max_refills": self.config.max_token_refills,
+                "allow_token_refill": self.config.allow_token_refill,
+            }
+
+    def start(self) -> None:
+        if self._httpd is not None:
+            return
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _send_bytes(self, code: int, content_type: str, body: bytes) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                path = self.path.split("?", 1)[0]
+                if path in ("/", "/index.html"):
+                    self._send_bytes(200, "text/html; charset=utf-8", _HTML_PAGE.encode("utf-8"))
+                elif path == "/health":
+                    self._send_bytes(200, "application/json", b'{"ok":true}')
+                elif path == "/api/status":
+                    body = json.dumps(parent.status_payload()).encode("utf-8")
+                    self._send_bytes(200, "application/json", body)
+                elif path == "/api/screenshot.jpg":
+                    with parent._lock:
+                        jpg = parent._last_jpeg
+                    if jpg is None:
+                        self._send_bytes(404, "text/plain", b"No frame yet")
+                    else:
+                        self._send_bytes(200, "image/jpeg", jpg)
+                else:
+                    self._send_bytes(404, "text/plain", b"Not found")
+
+            def do_POST(self) -> None:
+                path = self.path.split("?", 1)[0]
+                if path == "/api/toggle":
+                    new_state = parent.controller.toggle("web_panel")
+                    body = json.dumps({"active": new_state}).encode("utf-8")
+                    self._send_bytes(200, "application/json", body)
+                elif path == "/api/stop":
+                    parent.controller.request_stop("web_panel")
+                    self._send_bytes(200, "application/json", b'{"stopped":true}')
+                else:
+                    self._send_bytes(404, "text/plain", b"Not found")
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        self._httpd = http.server.ThreadingHTTPServer((self.host, self.port), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, name="CloudWebServer", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None

@@ -1,0 +1,953 @@
+"""CLI & Floating-HUD entrypoint for Ninja Saga Event Boss Smart Macro & Recorder."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+from bot.browser_cdp import (
+    CdpBrowserSession,
+    CdpInputBackend,
+    CdpScreenBackend,
+    pick_target_monitor,
+)
+from bot.cloud_web import CloudWebServer
+from bot.config import (
+    DEFAULT_COMBAT_PRIORITY,
+    MANUAL_ATTACK_LABELS,
+    MISSION_MODE_LABELS,
+    MISSION_MODES,
+    RECRUIT_MODES,
+    find_missing_heart_templates,
+    find_missing_required_templates,
+    load_config,
+    save_config,
+    upsert_login_history,
+)
+from bot.discord_notify import send_discord_webhook, send_discord_webhook_async
+from bot.discord_remote import DiscordRemoteBot
+from bot.dpi import enable_dpi_awareness, is_emergency_stop_triggered
+from bot.hotkeys import GlobalHotkeyListener, MacroController
+from bot.overlay import MacroToggleHUD
+from bot.power import abort_pc_shutdown, schedule_pc_shutdown
+from bot.progress import (
+    MissionProgressTracker,
+    filter_eligible_friends,
+    format_duration_short,
+    read_hud_xp_and_level,
+    scan_friendlist_cards,
+)
+from bot.recorder import MacroReplayer, MouseMacroRecorder, RecordedMacro
+from bot.runner import (
+    BossMissionRunner,
+    MssScreenBackend,
+    PyAutoGuiInputBackend,
+    StopReason,
+)
+from bot.vision import TemplateMatcher, load_templates
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def configure_logging(verbose: bool = False) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    handlers: list[logging.Handler] = []
+    if sys.stdout is not None:
+        handlers.append(logging.StreamHandler(sys.stdout))
+    log_dir = BASE_DIR / "debug"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    handlers.append(logging.FileHandler(log_dir / "macro.log", encoding="utf-8"))
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
+        handlers=handlers,
+        force=True,
+    )
+
+
+class _HudLogHandler(logging.Handler):
+    """Routes Python log records directly into the MacroToggleHUD log panel."""
+
+    def __init__(self, hud: MacroToggleHUD) -> None:
+        super().__init__()
+        self._hud = hud
+        self.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self._hud.append_log(self.format(record))
+        except Exception:
+            pass
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Smart Macro & Mouse Recorder untuk Event Boss Ninja Saga (Turkey -> Labu)."
+    )
+    parser.add_argument("--config", type=Path, default=BASE_DIR / "config.json")
+    parser.add_argument(
+        "--mode",
+        choices=("smart", "record", "replay"),
+        default="smart",
+        help="smart = deteksi layar 10-step, record = rekam mouse/klik, replay = putar ulang rekaman",
+    )
+    parser.add_argument("--runs", type=int, default=None, help="Target jumlah putaran misi (0 = tanpa batas)")
+    parser.add_argument("--target-level", type=int, default=None, help="Auto-stop saat mencapai level ini (0 = tanpa target)")
+    parser.add_argument("--dry-run", action="store_true", help="Deteksi saja tanpa mengklik mouse")
+    parser.add_argument("--duration", type=float, default=None, help="Batas waktu jalan dalam detik")
+    parser.add_argument("--no-token-refill", action="store_true", help="Jangan beli Heart pakai 30 Token")
+    parser.add_argument(
+        "--mission",
+        choices=MISSION_MODES,
+        default=None,
+        help="Pilih misi: turkey_pumpkin (Event Labu), assassins_plot, blacksmith_trouble, atau rock_village",
+    )
+    parser.add_argument("--auto-recruit", dest="auto_recruit", action="store_true", default=None, help="Aktifkan Auto Recruit teman sebelum misi")
+    parser.add_argument("--no-auto-recruit", dest="auto_recruit", action="store_false", help="Matikan Auto Recruit teman sebelum misi")
+    parser.add_argument(
+        "--recruit-mode",
+        choices=RECRUIT_MODES,
+        default=None,
+        help="smart = otomatis pilih 2 teman level terdekat <= levelmu, manual = pakai daftar dropdown",
+    )
+    parser.add_argument(
+        "--max-refills",
+        type=int,
+        default=None,
+        help="Batas maksimal beli ulang Heart 30 Token/x (-1 = tanpa batas)",
+    )
+    parser.add_argument(
+        "--priority",
+        choices=("all_jutsus_attack_charge", "jutsu_attack_charge", "jutsu_charge"),
+        default=None,
+        help="Urutan aksi saat bertarung",
+    )
+    parser.add_argument("--target-mode", choices=("auto", "click_enemy"), default=None)
+    parser.add_argument("--start-paused", action="store_true", help="Mulai dalam status OFF sampai ditoggle ON")
+    parser.add_argument("--no-hud", action="store_true", help="Jalankan tanpa jendela floating ON/OFF")
+    parser.add_argument(
+        "--browser-bg",
+        action="store_true",
+        help="Mode monitor kanan tanpa mengganggu kursor (klik langsung via Chrome/Edge CDP)",
+    )
+    parser.add_argument(
+        "--input-mode",
+        choices=("desktop", "browser_cdp"),
+        default=None,
+        help="desktop = klik mouse Windows, browser_cdp = klik langsung di browser via CDP",
+    )
+    parser.add_argument("--cdp-port", type=int, default=None, help="Port Chrome/Edge CDP (default 9222)")
+    parser.add_argument("--browser-url", type=str, default=None, help="URL Ninja Saga untuk mode browser_cdp")
+    parser.add_argument(
+        "--browser-profile-dir",
+        type=str,
+        default=None,
+        help="Folder profil Chrome/Edge terpisah (default browser_profile)",
+    )
+    parser.add_argument(
+        "--web-port",
+        type=int,
+        default=None,
+        help="Port web panel kontrol & healthcheck untuk deploy cloud/Docker",
+    )
+    parser.add_argument("--macro-file", type=Path, default=None, help="File JSON rekaman mouse")
+    parser.add_argument("--speed", type=float, default=1.0, help="Kecepatan replay rekaman (default 1.0)")
+    parser.add_argument("--debug-frames", action="store_true", help="Simpan screenshot debug jika timeout")
+    parser.add_argument("--countdown", type=int, default=3, help="Hitung mundur sebelum mulai (detik)")
+    parser.add_argument("--verbose", action="store_true")
+    return parser.parse_args(argv)
+
+
+def _countdown(seconds: int, hint: str) -> None:
+    for sec in range(max(0, seconds), 0, -1):
+        print(f"Mulai dalam {sec}... ({hint})", flush=True)
+        time.sleep(1.0)
+
+
+def _run_record(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    rec_dir = config.resolve_recordings_dir(BASE_DIR)
+    macro_path = args.macro_file or (rec_dir / "last_macro.json")
+
+    print("=" * 64)
+    print("MODE REKAM GERAKAN & KLIK MOUSE")
+    print(f"Area Scan : {config.game_region.to_dict() if config.game_region else 'Full monitor utama'}")
+    print("Instruksi : Mainkan 1 putaran misi di browser seperti biasa.")
+    print("Berhenti  : Tekan tombol F9 (atau F8) di keyboard kapan saja.")
+    print("=" * 64)
+    _countdown(args.countdown, "arahkan ke jendela browser Ninja Saga")
+
+    screen = MssScreenBackend()
+    recorder = MouseMacroRecorder(screen, rec_dir, game_region=config.game_region)
+
+    def on_click(ev, idx: int) -> None:
+        print(f"  [Rekam #{idx}] Klik di ({ev.x}, {ev.y}) | crop={ev.crop_file}", flush=True)
+
+    try:
+        print("MEREKAM... Silakan mainkan di browser. Tekan F9 setelah selesai.", flush=True)
+        macro = recorder.record(
+            name="turkey_pumpkin_recorded",
+            max_seconds=args.duration,
+            on_click=on_click,
+        )
+    finally:
+        screen.close()
+
+    macro.save(macro_path)
+    print(f"\nRekaman disimpan ke: {macro_path}")
+    print(f"Total event: {len(macro.events)} | Total klik tersimpan: {len(macro.click_events)}")
+    print("Buka setup_wizard.py untuk memakai hasil crop klik sebagai template Smart Macro.")
+    return 0
+
+
+def _run_replay(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    rec_dir = config.resolve_recordings_dir(BASE_DIR)
+    macro_path = args.macro_file or (rec_dir / "last_macro.json")
+    if not macro_path.exists():
+        print(f"\n[!] File rekaman tidak ditemukan: {macro_path}")
+        print("Rekam dulu dengan: .venv\\Scripts\\python.exe run_bot.py --mode record\n")
+        return 1
+
+    macro = RecordedMacro.load(macro_path)
+    runs = args.runs or config.max_runs
+    print("=" * 64)
+    print(f"MODE REPLAY REKAMAN — {macro.name}")
+    print(f"Total Klik/Move : {len(macro.click_events)} klik / {len(macro.events)} event")
+    print(f"Target Putaran  : {runs}x | Kecepatan: {args.speed:.2f}x")
+    print("Berhenti Cepat  : Tekan F8, geser mouse ke pojok (0, 0), atau Ctrl+C")
+    print("=" * 64)
+    _countdown(args.countdown, "pastikan browser berada di posisi awal menu yang sama")
+
+    inputs = PyAutoGuiInputBackend(emergency_stop_fn=is_emergency_stop_triggered)
+    replayer = MacroReplayer(inputs, emergency_stop_fn=is_emergency_stop_triggered)
+    done = replayer.replay(macro, runs=runs, speed=args.speed)
+    print(f"\nSelesai replay. Putaran tuntas: {done}/{runs}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    args = parse_args(argv)
+    configure_logging(verbose=args.verbose)
+    enable_dpi_awareness()
+
+    if args.mode == "record":
+        return _run_record(args)
+    if args.mode == "replay":
+        return _run_replay(args)
+
+    config = load_config(args.config)
+    if args.runs is not None:
+        config.max_runs = None if args.runs <= 0 else args.runs
+    if args.target_level is not None:
+        config.target_level = None if args.target_level <= 0 else args.target_level
+    if args.no_token_refill:
+        config.allow_token_refill = False
+    if args.mission is not None:
+        config.mission_mode = args.mission
+        config.mission_name = MISSION_MODE_LABELS.get(args.mission, config.mission_name)
+    if args.auto_recruit is not None:
+        config.auto_recruit_friends = bool(args.auto_recruit)
+    if args.recruit_mode is not None:
+        config.recruit_mode = args.recruit_mode
+    if args.max_refills is not None:
+        config.max_token_refills = None if args.max_refills < 0 else args.max_refills
+    if args.priority == "all_jutsus_attack_charge":
+        config.combat_priority = DEFAULT_COMBAT_PRIORITY
+    elif args.priority == "jutsu_charge":
+        config.combat_priority = ("jutsu_purple", "charge")
+    elif args.priority == "jutsu_attack_charge":
+        config.combat_priority = ("jutsu_purple", "attack", "charge")
+    if args.target_mode is not None:
+        config.target_select_mode = args.target_mode
+    if args.browser_bg:
+        config.input_mode = "browser_cdp"
+    elif args.input_mode is not None:
+        config.input_mode = args.input_mode
+    if args.cdp_port is not None:
+        config.browser_cdp_port = max(1024, args.cdp_port)
+    if args.browser_url is not None:
+        config.browser_url = args.browser_url
+    if args.browser_profile_dir is not None:
+        config.browser_profile_dir = args.browser_profile_dir
+
+    use_cdp = config.input_mode == "browser_cdp"
+    target_mon = pick_target_monitor(config.browser_prefer_monitor) if use_cdp else None
+
+    missing = find_missing_required_templates(config, BASE_DIR)
+    if missing:
+        print("\n[!] Template wajib berikut belum ada di folder templates/:")
+        for item in missing:
+            print(f"    - {item.name}.png : {item.title}")
+        if not args.dry_run:
+            print("\nJalankan wizard setup/rekam dulu:")
+            print("    .venv\\Scripts\\python.exe setup_wizard.py\n")
+            return 1
+        print("[DRY-RUN] Tetap lanjut mendeteksi template yang sudah ada...\n")
+
+    missing_heart = find_missing_heart_templates(config, BASE_DIR)
+    if missing_heart:
+        print("\n[Peringatan] Template Step 3 (isi ulang Heart 30 Token) belum lengkap:")
+        for name in missing_heart:
+            print(f"    - {name}.png")
+        print("Bot tetap bisa jalan saat Heart masih ada, tapi belum bisa auto-beli saat Heart 0.")
+        print("Ambil lewat setup_wizard.py agar Step 3 aktif otomatis.\n")
+
+    templates = load_templates(config, BASE_DIR)
+    print("=" * 64)
+    print(f"Ninja Saga Smart Macro — {config.mission_name}")
+    print(f"Mode           : {'DRY-RUN (tidak mengklik)' if args.dry_run else 'AKTIF (otomatis klik)'}")
+    runs_txt = "Tanpa batas (∞)" if config.max_runs is None else f"{config.max_runs} putaran"
+    refill_limit_txt = "tanpa batas (∞)" if config.max_token_refills is None else f"maks {config.max_token_refills}x"
+    print(f"Target Misi    : {runs_txt}")
+    print(f"Auto 30 Token  : {'AKTIF (' + refill_limit_txt + ')' if config.allow_token_refill else 'NONAKTIF'}")
+    recruit_names = ", ".join(config.recruit_friends)
+    print(f"Auto Recruit   : {'AKTIF (' + recruit_names + ')' if config.auto_recruit_friends else 'NONAKTIF'}")
+    print(f"Prioritas Skill: {' -> '.join(config.combat_priority)}")
+    if use_cdp and target_mon is not None:
+        print(
+            f"Mode Kontrol   : BROWSER CDP (Tanpa ganggu kursor! Port {config.browser_cdp_port}) | "
+            f"Target Monitor: {target_mon.width}x{target_mon.height} di ({target_mon.left}, {target_mon.top})"
+        )
+        print(f"Profil Browser : {config.resolve_browser_profile_dir(BASE_DIR)}")
+        print("Toggle ON/OFF  : Klik tombol HUD | Tekan Alt+X | Ctrl+Alt+M | F8 (Pojok 0,0 nonaktif agar aman)")
+    else:
+        print(f"Mode Kontrol   : DESKTOP MOUSE | Area Scan: {config.game_region.to_dict() if config.game_region else 'Full monitor utama'}")
+        print("Toggle ON/OFF  : Klik tombol HUD | Tekan Alt+X | Ctrl+Alt+M | F8 | Pojok (0,0)")
+    print("Stop Total     : Tombol STOP di HUD | Tekan Ctrl+Alt+Q | Ctrl+C")
+    print("=" * 64)
+
+    cdp_session: CdpBrowserSession | None = None
+    if use_cdp:
+        cdp_session = CdpBrowserSession(
+            port=config.browser_cdp_port,
+            profile_dir=config.resolve_browser_profile_dir(BASE_DIR),
+            target_url=config.browser_url,
+            prefer_monitor=config.browser_prefer_monitor,
+            auto_launch=True,
+            auto_crop_game_area=config.auto_crop_game_area,
+            low_resource_browser_mode=config.low_resource_browser_mode,
+        )
+        try:
+            cdp_session.ensure_connected(wait_seconds=18.0)
+        except Exception as exc:
+            print(f"\n[!] Gagal membuka/terhubung ke browser CDP: {exc}")
+            return 1
+        print(
+            "Browser Ninja Saga siap di monitor kanan. Silakan login/buka menu game di jendela itu,\n"
+            "lalu klik MACRO: ON di HUD (atau tekan Alt+X / F8). Kursormu tetap bebas di layar utama!\n"
+        )
+
+    if not args.start_paused and args.countdown > 0:
+        _countdown(args.countdown, "pastikan Ninja Saga terlihat di browser")
+
+    controller = MacroController(start_active=not args.start_paused)
+    hotkey_listener = GlobalHotkeyListener(controller, enable_corner_failsafe=not use_cdp)
+    hotkey_listener.start()
+
+    debug_dir = (BASE_DIR / "debug") if args.debug_frames else None
+    result_box: dict[str, object] = {
+        "reason": StopReason.USER_INTERRUPTED,
+        "runs": 0,
+        "refills": 0,
+    }
+    def _on_toggle_recruit(enabled: bool) -> None:
+        config.auto_recruit_friends = enabled
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Auto Recruit teman diubah ke: %s (%s)",
+            "ON" if enabled else "OFF",
+            config.recruit_mode.upper(),
+        )
+
+    def _on_toggle_recruit_mode(mode: str) -> None:
+        config.recruit_mode = mode
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Mode Recruit diubah ke: %s",
+            "SMART (level terdekat <= aku)" if mode == "smart" else f"MANUAL ({', '.join(config.recruit_friends) or 'kosong'})",
+        )
+
+    def _on_change_friends(friends: tuple[str, ...]) -> None:
+        config.recruit_friends = friends
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Daftar teman Auto Recruit diubah ke: %s",
+            ", ".join(friends),
+        )
+
+    def _on_toggle_mission(mode: str) -> None:
+        config.mission_mode = mode
+        config.mission_name = MISSION_MODE_LABELS.get(mode, mode)
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Mode Misi diubah ke: %s (%s)",
+            config.mission_name,
+            mode,
+        )
+
+    def _on_change_target_level(lv: int | None) -> None:
+        config.target_level = lv
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Target Level diubah ke: %s",
+            f"Lv {lv}" if lv is not None else "Tanpa Target",
+        )
+
+    def _on_scan_friends():
+        if use_cdp and cdp_session is not None:
+            frame = cdp_session.capture_frame_bgr()
+            ox, oy = 0, 0
+        else:
+            tmp_screen = MssScreenBackend()
+            try:
+                frame, ox, oy = tmp_screen.grab(config.game_region)
+            finally:
+                tmp_screen.close()
+        matcher = TemplateMatcher()
+        stats = read_hud_xp_and_level(frame, ox, oy, matcher, templates.get("hud_cp_icon"))
+        my_lv = stats.level if stats is not None else None
+        cards = scan_friendlist_cards(frame, ox, oy, templates.get("btn_recruit"), templates)
+        eligible = filter_eligible_friends(cards, my_lv)
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Scan friendlist: Levelku=%s | Total=%d | Memenuhi syarat (Lv <= aku)=%s",
+            my_lv,
+            len(cards),
+            [c.dropdown_label for c in eligible],
+        )
+        return my_lv, eligible
+
+    latest_progress_box: dict[str, object] = {
+        "snap": None,
+        "runs": 0,
+        "refills": 0,
+        "last_action": "-",
+    }
+
+    def _on_change_webhook(url: str, minutes: float) -> None:
+        config.discord_webhook_url = url
+        config.discord_report_interval_seconds = max(0.0, minutes * 60.0)
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        if remote_bot is not None:
+            remote_bot.reconfigure()
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Webhook disimpan (interval laporan: %s).",
+            f"{minutes:g} menit" if minutes > 0 else "OFF",
+        )
+
+    def _on_test_webhook(url: str) -> None:
+        def _send() -> None:
+            log = logging.getLogger("ninjasaga_boss_macro")
+            log.info("Mengirim Test Webhook info karakter ke Discord...")
+            snap = latest_progress_box.get("snap")
+            frame = None
+            try:
+                if use_cdp and cdp_session is not None:
+                    frame, ox, oy = cdp_session.capture_frame_with_offset()
+                else:
+                    tmp_s = MssScreenBackend()
+                    try:
+                        frame, ox, oy = tmp_s.grab(config.game_region)
+                    finally:
+                        tmp_s.close()
+                stats = read_hud_xp_and_level(frame, ox, oy, TemplateMatcher(), templates.get("hud_cp_icon"))
+                if stats is not None:
+                    tracker = MissionProgressTracker(
+                        mission_mode=config.mission_mode,
+                        target_level=config.target_level,
+                    )
+                    tracker.update_hud_stats(stats)
+                    if snap is not None and getattr(snap, "avg_run_seconds", None):
+                        tracker.record_run_duration(float(snap.avg_run_seconds))
+                    snap = tracker.snapshot()
+            except Exception:
+                pass
+
+            lv_str = f"Lv {snap.current_level}" if (snap and snap.current_level is not None) else "Belum terbaca"
+            if snap and snap.current_xp is not None and snap.max_xp is not None and snap.max_xp > 0:
+                pct = (snap.current_xp / float(snap.max_xp)) * 100.0
+                xp_str = f"{snap.current_xp:,} / {snap.max_xp:,} ({pct:.1f}%)"
+            else:
+                xp_str = "Belum terbaca"
+            if config.target_level is not None:
+                if snap and snap.missions_to_target is not None:
+                    eta_str = format_duration_short(snap.eta_seconds)
+                    target_str = f"Lv {config.target_level} — ~{snap.missions_to_target} misi lagi (ETA: {eta_str})"
+                else:
+                    target_str = f"Lv {config.target_level} (menghitung...)"
+            else:
+                target_str = "Tidak diset"
+            avg_str = format_duration_short(snap.avg_run_seconds if snap else None)
+            xp_hr_str = f"{int(round(snap.xp_per_hour)):,}" if (snap and snap.xp_per_hour is not None) else "--"
+            gold_hr_str = f"{int(round(snap.gold_per_hour)):,}" if (snap and snap.gold_per_hour is not None) else "--"
+            ok = send_discord_webhook(
+                url,
+                title="🧪 Test Webhook — Info Karakter Ninja Saga",
+                description=(
+                    f"**Username:** `{config.character_name}`\n"
+                    f"**Level:** {lv_str}\n"
+                    f"**EXP:** {xp_str}\n"
+                    f"**Kecepatan:** ~{xp_hr_str} XP/jam | ~{gold_hr_str} Gold/jam\n"
+                    f"**Target Level:** {target_str}\n"
+                    f"**Misi:** {config.mission_name} (Selesai: {latest_progress_box['runs']} | Rata-rata: {avg_str})"
+                ),
+                color=0x22C55E,
+            )
+            if ok:
+                log.info("Test Webhook berhasil terkirim ke Discord!")
+            else:
+                log.warning("Test Webhook gagal terkirim. Periksa URL webhook & koneksi internet.")
+
+        threading.Thread(target=_send, name="TestWebhookThread", daemon=True).start()
+
+    def _on_change_automation(ref_min: float, stop_min: float | None, stuck_sec: float) -> None:
+        config.auto_refresh_minutes = max(0.0, float(ref_min))
+        config.max_session_minutes = stop_min
+        config.auto_recover_stuck_seconds = max(0.0, float(stuck_sec))
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Otomasi diperbarui: Auto-Refresh=%s | Auto-Stop=%s | Stuck Recovery=%s",
+            f"{config.auto_refresh_minutes:g}m" if config.auto_refresh_minutes > 0 else "OFF",
+            f"{config.max_session_minutes:g}m" if config.max_session_minutes else "OFF",
+            f"{config.auto_recover_stuck_seconds:g}d" if config.auto_recover_stuck_seconds > 0 else "OFF",
+        )
+
+    def _on_change_auto_switch(enabled: bool, at_level: int, to_mission: str) -> None:
+        config.auto_switch_mission_enabled = bool(enabled)
+        config.auto_switch_at_level = max(1, min(100, int(at_level)))
+        if to_mission in MISSION_MODE_LABELS:
+            config.auto_switch_to_mission = to_mission
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Auto-Switch Misi: %s (saat Lv >= %d -> %s)",
+            "ON" if config.auto_switch_mission_enabled else "OFF",
+            config.auto_switch_at_level,
+            MISSION_MODE_LABELS.get(config.auto_switch_to_mission, config.auto_switch_to_mission),
+        )
+
+    def _on_toggle_resource_opt(enabled: bool) -> None:
+        config.auto_crop_game_area = bool(enabled)
+        config.low_resource_browser_mode = bool(enabled)
+        if use_cdp and cdp_session is not None:
+            cdp_session.set_auto_crop(config.auto_crop_game_area)
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Crop+Hemat Browser: %s",
+            "ON (area game di-crop + mute/hemat)" if enabled else "OFF (full viewport)",
+        )
+
+    def _on_change_manual_attack(override: bool, order: tuple[str, str, str]) -> None:
+        config.manual_attack_override = bool(override)
+        config.manual_attack_order = order
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        order_lbl = " -> ".join(MANUAL_ATTACK_LABELS.get(k, k) for k in order)
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Preferensi Attack diubah: %s",
+            f"MANUAL ({order_lbl})" if override else "SESUAI SCRIPT",
+        )
+
+    def _on_toggle_auto_shutdown(enabled: bool) -> None:
+        config.auto_shutdown_on_complete = bool(enabled)
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Auto-Shutdown PC saat target tercapai: %s",
+            "ON (countdown 60 detik)" if enabled else "OFF",
+        )
+
+    def _on_abort_shutdown() -> bool:
+        ok = abort_pc_shutdown()
+        if ok:
+            logging.getLogger("ninjasaga_boss_macro").info("Auto-Shutdown PC dibatalkan melalui HUD.")
+        return ok
+
+    remote_bot: DiscordRemoteBot | None = None
+    active_runner_box: dict[str, BossMissionRunner | None] = {"runner": None}
+
+    def _on_change_login(enabled: bool, username: str, password: str) -> None:
+        config.auto_login_enabled = bool(enabled)
+        config.login_username = username.strip()
+        config.login_password = password
+        if config.login_username:
+            config.login_history = upsert_login_history(
+                config.login_history,
+                config.login_username,
+                config.login_password,
+            )
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Auto-Login diperbarui: %s (akun: '%s', riwayat tersimpan: %d).",
+            "ON" if config.auto_login_enabled else "OFF",
+            config.login_username or "-",
+            len(config.login_history),
+        )
+
+    def _on_change_discord_bot(token: str, channel_id: str) -> None:
+        nonlocal remote_bot
+        config.discord_bot_token = token.strip()
+        config.discord_channel_id = channel_id.strip()
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        if remote_bot is not None:
+            if config.discord_bot_token:
+                remote_bot.start()
+            else:
+                remote_bot.reconfigure()
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Discord Remote Bot %s.",
+            "disimpan & diaktifkan (ketik !help / !ss di Discord)"
+            if config.discord_bot_token
+            else "dinonaktifkan (token kosong)",
+        )
+
+    hud: MacroToggleHUD | None = None
+    if not args.no_hud:
+        hud_pos = "+24+120"
+        if use_cdp and target_mon is not None:
+            hud_pos = f"+{target_mon.left + 20}+{target_mon.top + 20}"
+        hud = MacroToggleHUD(
+            controller,
+            mission_name=config.mission_name,
+            max_runs=config.max_runs,
+            max_refills=config.max_token_refills,
+            allow_token_refill=config.allow_token_refill,
+            auto_recruit_friends=config.auto_recruit_friends,
+            recruit_mode=config.recruit_mode,
+            recruit_friends=config.recruit_friends,
+            on_toggle_recruit=_on_toggle_recruit,
+            on_toggle_recruit_mode=_on_toggle_recruit_mode,
+            on_change_friends=_on_change_friends,
+            on_scan_friends=_on_scan_friends,
+            mission_mode=config.mission_mode,
+            on_toggle_mission=_on_toggle_mission,
+            target_level=config.target_level,
+            on_change_target_level=_on_change_target_level,
+            discord_webhook_url=config.discord_webhook_url,
+            discord_report_minutes=(config.discord_report_interval_seconds / 60.0),
+            on_change_webhook=_on_change_webhook,
+            on_test_webhook=_on_test_webhook,
+            auto_refresh_minutes=config.auto_refresh_minutes,
+            max_session_minutes=config.max_session_minutes,
+            auto_recover_stuck_seconds=config.auto_recover_stuck_seconds,
+            auto_crop_game_area=config.auto_crop_game_area,
+            low_resource_browser_mode=config.low_resource_browser_mode,
+            auto_switch_mission_enabled=config.auto_switch_mission_enabled,
+            auto_switch_at_level=config.auto_switch_at_level,
+            auto_switch_to_mission=config.auto_switch_to_mission,
+            on_change_automation=_on_change_automation,
+            on_change_auto_switch=_on_change_auto_switch,
+            on_toggle_resource_opt=_on_toggle_resource_opt,
+            manual_attack_override=config.manual_attack_override,
+            manual_attack_order=config.manual_attack_order,
+            on_change_manual_attack=_on_change_manual_attack,
+            auto_shutdown_on_complete=config.auto_shutdown_on_complete,
+            on_toggle_auto_shutdown=_on_toggle_auto_shutdown,
+            on_abort_shutdown=_on_abort_shutdown,
+            discord_bot_token=config.discord_bot_token,
+            discord_channel_id=config.discord_channel_id,
+            on_change_discord_bot=_on_change_discord_bot,
+            auto_login_enabled=config.auto_login_enabled,
+            login_username=config.login_username,
+            login_password=config.login_password,
+            login_history=config.login_history,
+            on_change_login=_on_change_login,
+            require_friend_selection=False,
+            position=hud_pos,
+        )
+        hud_log_handler = _HudLogHandler(hud)
+        logging.getLogger().addHandler(hud_log_handler)
+        hud.append_log("Macro siap! Pilih Misi & Mode Recruit (Smart/Manual/OFF), lalu klik MACRO: ON.")
+
+    def _capture_remote_frame():
+        try:
+            if use_cdp and cdp_session is not None:
+                return cdp_session.capture_frame_with_offset()[0]
+            tmp_s = MssScreenBackend()
+            try:
+                f, _ox, _oy = tmp_s.grab(config.game_region)
+                return f
+            finally:
+                tmp_s.close()
+        except Exception as exc:
+            logging.getLogger("ninjasaga_boss_macro").warning("Gagal ambil screenshot untuk Discord: %s", exc)
+            return None
+
+    def _reload_remote_browser() -> bool:
+        if use_cdp and cdp_session is not None:
+            ok = cdp_session.reload()
+            if ok and active_runner_box.get("runner") is not None:
+                active_runner_box["runner"].notify_external_reload()
+            return ok
+        return False
+
+    def _try_remote_login(username: str, password: str) -> str:
+        if use_cdp and cdp_session is not None:
+            return cdp_session.try_web_auto_login(username, password)
+        return "none"
+
+    def _on_remote_config_changed() -> None:
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        if hud is not None:
+            hud.sync_remote_settings(
+                mission_mode=config.mission_mode,
+                auto_recruit_friends=config.auto_recruit_friends,
+                recruit_mode=config.recruit_mode,
+                target_level=config.target_level,
+                manual_attack_override=config.manual_attack_override,
+                manual_attack_order=config.manual_attack_order,
+                auto_shutdown_on_complete=config.auto_shutdown_on_complete,
+                auto_login_enabled=config.auto_login_enabled,
+                login_username=config.login_username,
+                login_password=config.login_password,
+                login_history=config.login_history,
+            )
+
+    remote_bot = DiscordRemoteBot(
+        config,
+        controller,
+        capture_frame_fn=_capture_remote_frame,
+        get_status_fn=lambda: dict(latest_progress_box),
+        reload_browser_fn=_reload_remote_browser,
+        on_config_changed=_on_remote_config_changed,
+        on_shutdown_changed=(lambda pending: hud.set_shutdown_pending(pending) if hud is not None else None),
+        try_login_fn=_try_remote_login,
+    )
+    if config.discord_bot_token:
+        remote_bot.start()
+
+    web_server: CloudWebServer | None = None
+    if args.web_port is not None:
+        web_server = CloudWebServer(controller, config, host="127.0.0.1", port=args.web_port)
+        web_server.start()
+        if use_cdp and cdp_session is not None:
+            try:
+                web_server.update_preview_frame(cdp_session.capture_frame_bgr())
+            except Exception:
+                pass
+
+    consecutive_errors = 0
+
+    def _on_step(outcome, runs: int, refills: int, progress=None) -> None:
+        nonlocal consecutive_errors
+        if outcome.clicked_template:
+            consecutive_errors = 0
+        latest_progress_box["runs"] = runs
+        latest_progress_box["refills"] = refills
+        action_label = outcome.clicked_template or outcome.action
+        latest_progress_box["last_action"] = action_label
+        if progress is not None:
+            latest_progress_box["snap"] = progress
+        if hud is not None:
+            hud.update_progress(runs, refills, action_label, progress=progress)
+        if web_server is not None:
+            web_server.update_progress(runs, refills, action_label)
+
+    def _runner_worker() -> None:
+        nonlocal consecutive_errors
+        worker_started_at = time.monotonic()
+        if use_cdp:
+            assert cdp_session is not None
+            raw_screen = CdpScreenBackend(cdp_session)
+            inputs = CdpInputBackend(cdp_session, controller=controller)
+        else:
+            raw_screen = MssScreenBackend()
+            inputs = PyAutoGuiInputBackend(controller=controller)
+
+        class _PreviewScreenProxy:
+            def grab(self, region=None):
+                frame, ox, oy = raw_screen.grab(region)
+                if web_server is not None:
+                    web_server.update_preview_frame(frame)
+                return frame, ox, oy
+
+            def reload(self) -> bool:
+                rel = getattr(raw_screen, "reload", None)
+                return bool(rel()) if callable(rel) else False
+
+            def try_auto_login(self, username: str, password: str) -> str:
+                fn = getattr(raw_screen, "try_auto_login", None)
+                return str(fn(username, password)) if callable(fn) else "none"
+
+            def close(self) -> None:
+                raw_screen.close()
+
+        screen = _PreviewScreenProxy() if web_server is not None else raw_screen
+        runner = BossMissionRunner(
+            config,
+            templates,
+            screen,
+            inputs,
+            dry_run=args.dry_run,
+            debug_dir=debug_dir,
+            controller=controller,
+            on_step=_on_step,
+            on_mission_switched=(lambda mode, _name: hud.sync_mission_mode(mode) if hud is not None else None),
+        )
+        active_runner_box["runner"] = runner
+        try:
+            while not controller.stop_requested:
+                remaining_sec: float | None = None
+                if args.duration is not None:
+                    remaining_sec = max(0.0, args.duration - (time.monotonic() - worker_started_at))
+                    if remaining_sec <= 0.0:
+                        result_box["reason"] = StopReason.USER_INTERRUPTED
+                        break
+                try:
+                    reason = runner.run_forever(max_seconds=remaining_sec)
+                    result_box["reason"] = reason
+                    result_box["runs"] = runner.runs_completed
+                    result_box["refills"] = runner.token_refills_used
+                    target_completed = reason in (
+                        StopReason.TARGET_LEVEL_REACHED,
+                        StopReason.MAX_RUNS_REACHED,
+                        StopReason.SESSION_TIME_REACHED,
+                    )
+                    shutdown_scheduled = False
+                    if target_completed and config.auto_shutdown_on_complete and not args.dry_run:
+                        shutdown_scheduled = schedule_pc_shutdown(delay_seconds=60, reason=reason.value)
+                        if shutdown_scheduled:
+                            logging.getLogger("ninjasaga_boss_macro").warning(
+                                "Target (%s) tercapai — PC akan mati otomatis dalam 60 detik! "
+                                "Tekan BATAL SHUTDOWN di HUD atau jalankan 'shutdown /a' untuk membatalkan.",
+                                reason.value,
+                            )
+                            if config.discord_webhook_url:
+                                send_discord_webhook_async(
+                                    config.discord_webhook_url,
+                                    title="🔌 Auto-Shutdown PC (60 detik)",
+                                    description=(
+                                        f"**Alasan Selesai:** `{reason.value}`\n"
+                                        f"**Misi Selesai:** {runner.runs_completed}\n"
+                                        "**Status:** PC akan mati otomatis dalam 60 detik."
+                                    ),
+                                    color=0xEF4444,
+                                )
+                            if hud is not None:
+                                hud.set_shutdown_pending(True)
+                    if (
+                        (web_server is not None or hud is not None)
+                        and not controller.stop_requested
+                        and (shutdown_scheduled or reason != StopReason.MAX_RUNS_REACHED or hud is not None)
+                    ):
+                        controller.set_active(False, reason.value)
+                        msg = (
+                            f"Target tercapai ({reason.value})! PC mati dalam 60d — klik BATAL SHUTDOWN untuk batalkan."
+                            if shutdown_scheduled
+                            else f"Macro berhenti otomatis ({reason.value}) — cek log di bawah. Ubah pengaturan lalu klik ON lagi."
+                        )
+                        if hud is not None:
+                            hud.set_notice(msg)
+                            hud.update_progress(
+                                runner.runs_completed,
+                                runner.token_refills_used,
+                                f"Dijeda ({reason.value})",
+                                progress=runner.progress.snapshot(),
+                            )
+                        if web_server is not None:
+                            web_server.update_progress(
+                                runner.runs_completed,
+                                runner.token_refills_used,
+                                f"Dijeda ({reason.value}) - cek noVNC & klik ON lagi",
+                            )
+                        runner.stop_reason = None
+                        runner.unknown_since = None
+                        runner._reset_battle_state()
+                        runner.session_started_at = runner.clock()
+                        continue
+                    break
+                except Exception as exc:
+                    consecutive_errors += 1
+                    logging.getLogger("ninjasaga_boss_macro").exception(
+                        "Error sementara saat menjalankan macro (#%d): %s",
+                        consecutive_errors,
+                        exc,
+                    )
+                    if use_cdp and cdp_session is not None:
+                        cdp_session.close()
+                    if consecutive_errors >= 25 or controller.stop_requested:
+                        result_box["reason"] = StopReason.USER_INTERRUPTED
+                        break
+                    runner.stop_reason = None
+                    runner.unknown_since = None
+                    controller.sleep_interruptible(1.5)
+        finally:
+            result_box["runs"] = runner.runs_completed
+            result_box["refills"] = runner.token_refills_used
+            screen.close()
+            controller.request_stop("runner_selesai")
+
+    try:
+        if hud is not None:
+            worker = threading.Thread(target=_runner_worker, name="MacroRunnerThread", daemon=True)
+            worker.start()
+            try:
+                hud.run()
+            except KeyboardInterrupt:
+                controller.request_stop("Ctrl+C")
+            worker.join(timeout=3.0)
+        else:
+            try:
+                _runner_worker()
+            except KeyboardInterrupt:
+                controller.request_stop("Ctrl+C")
+    finally:
+        if remote_bot is not None:
+            remote_bot.stop()
+        hotkey_listener.stop()
+        if web_server is not None:
+            web_server.stop()
+
+    reason = result_box["reason"]
+    print(
+        f"\nSelesai. Misi tuntas: {result_box['runs']} | "
+        f"Refill 30 Token: {result_box['refills']}x | Alasan: {reason.value}"
+    )
+    return (
+        0
+        if reason
+        in (
+            StopReason.MAX_RUNS_REACHED,
+            StopReason.TARGET_LEVEL_REACHED,
+            StopReason.SESSION_TIME_REACHED,
+            StopReason.USER_INTERRUPTED,
+        )
+        else 2
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

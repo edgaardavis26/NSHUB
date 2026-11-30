@@ -1,0 +1,799 @@
+"""Cursor-free Chromium CDP backend for running Ninja Saga on a secondary monitor."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import random
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+
+from bot.config import GameRegion
+from bot.dpi import is_emergency_stop_triggered
+from bot.hotkeys import MacroController
+from bot.runner import MacroPausedInterrupt
+
+logger = logging.getLogger("ninjasaga_boss_macro")
+
+
+class CdpProtocolError(RuntimeError):
+    """Raised when Chromium DevTools Protocol returns a protocol error."""
+
+
+@dataclass(frozen=True)
+class MonitorBounds:
+    """Windows monitor bounds in virtual desktop coordinates."""
+
+    left: int
+    top: int
+    width: int
+    height: int
+    is_primary: bool = False
+
+
+def get_monitors() -> list[MonitorBounds]:
+    """Enumerate attached monitors via mss (index 1..N), with Linux/Xvfb fallback."""
+    try:
+        import mss
+
+        with mss.MSS() as sct:
+            raw = sct.monitors[1:]
+            result: list[MonitorBounds] = []
+            for idx, item in enumerate(raw):
+                result.append(
+                    MonitorBounds(
+                        left=int(item["left"]),
+                        top=int(item["top"]),
+                        width=int(item["width"]),
+                        height=int(item["height"]),
+                        is_primary=bool(item.get("is_primary", idx == 0)),
+                    )
+                )
+            if result:
+                return result
+    except Exception as exc:
+        logger.debug("Fallback monitor default karena mss gagal: %s", exc)
+
+    sw = int(os.environ.get("SCREEN_WIDTH", "1100"))
+    sh = int(os.environ.get("SCREEN_HEIGHT", "1650"))
+    return [MonitorBounds(left=0, top=0, width=sw, height=sh, is_primary=True)]
+
+
+def pick_target_monitor(prefer: str = "secondary") -> MonitorBounds:
+    """Pick the secondary (non-primary / right-hand) or primary monitor."""
+    monitors = get_monitors()
+    if not monitors:
+        return MonitorBounds(left=0, top=0, width=1100, height=1650, is_primary=True)
+
+    if prefer == "secondary" and len(monitors) > 1:
+        non_primary = [m for m in monitors if not m.is_primary]
+        if non_primary:
+            # Prefer rightmost secondary monitor when several exist.
+            return max(non_primary, key=lambda m: m.left)
+        return max(monitors, key=lambda m: m.left)
+
+    primary = [m for m in monitors if m.is_primary]
+    return primary[0] if primary else monitors[0]
+
+
+def find_browser_executable() -> Path:
+    """Locate Chrome or Edge on Windows or Linux for CDP launch."""
+    if sys.platform == "win32":
+        candidates = [
+            Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+            Path(os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe")),
+            Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+            Path(os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe")),
+        ]
+        for path in candidates:
+            if path.exists():
+                return path
+        raise FileNotFoundError(
+            "Google Chrome atau Microsoft Edge tidak ditemukan. Install salah satu untuk mode background."
+        )
+
+    linux_names = (
+        "google-chrome-stable",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+    )
+    for name in linux_names:
+        resolved = shutil.which(name)
+        if resolved:
+            return Path(resolved)
+    for raw in ("/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium"):
+        p = Path(raw)
+        if p.exists():
+            return p
+    raise FileNotFoundError(
+        "Google Chrome / Chromium tidak ditemukan di sistem Linux."
+    )
+
+
+class CdpWebSocket:
+    """Minimal pure-stdlib RFC 6455 WebSocket client for localhost CDP."""
+
+    def __init__(self, host: str, port: int, path: str, timeout: float = 10.0) -> None:
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._sock.sendall(req.encode("ascii"))
+
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("WebSocket handshake ditutup sebelum selesai")
+            buf += chunk
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        status_line = head.decode("latin1").splitlines()[0]
+        if "101 " not in status_line:
+            raise ConnectionError(f"WebSocket handshake gagal: {status_line}")
+        self._extra = rest
+
+    def _recv_exact(self, n: int) -> bytes:
+        chunks: list[bytes] = []
+        if self._extra:
+            take = min(n, len(self._extra))
+            chunks.append(self._extra[:take])
+            self._extra = self._extra[take:]
+            n -= take
+        while n > 0:
+            part = self._sock.recv(n)
+            if not part:
+                raise ConnectionError("Koneksi WebSocket CDP terputus")
+            chunks.append(part)
+            n -= len(part)
+        return b"".join(chunks)
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        mask_key = os.urandom(4)
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self) -> str:
+        fragments: list[bytes] = []
+        while True:
+            b1, b2 = self._recv_exact(2)
+            fin = (b1 & 0x80) != 0
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask_key = self._recv_exact(4) if masked else b""
+            data = self._recv_exact(length)
+            if masked:
+                data = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
+
+            if opcode == 0x8:
+                raise ConnectionError("Browser menutup WebSocket CDP")
+            if opcode == 0x9:
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:
+                continue
+
+            fragments.append(data)
+            if fin:
+                return b"".join(fragments).decode("utf-8")
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+def _parse_ws_url(ws_url: str) -> tuple[str, int, str]:
+    if not ws_url.startswith("ws://"):
+        raise ValueError(f"Format webSocketDebuggerUrl tidak didukung: {ws_url}")
+    rest = ws_url[len("ws://") :]
+    host_port, path = rest.split("/", 1)
+    host, port_str = host_port.split(":", 1)
+    return host, int(port_str), "/" + path
+
+
+def list_cdp_targets(host: str = "127.0.0.1", port: int = 9222, timeout: float = 0.7) -> list[dict[str, Any]]:
+    """Query Chromium's /json endpoint and return open target dicts."""
+    with urllib.request.urlopen(f"http://{host}:{port}/json", timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return [item for item in data if isinstance(item, dict)]
+
+
+def select_game_page_target(targets: list[dict[str, Any]], url_hint: str = "ninjasaga") -> dict[str, Any] | None:
+    """Prefer the Ninja Saga tab, falling back to any normal web page tab."""
+    pages = [
+        t
+        for t in targets
+        if t.get("type") == "page" and t.get("webSocketDebuggerUrl")
+    ]
+    if not pages:
+        return None
+    hint = url_hint.lower().strip()
+    if hint:
+        for t in pages:
+            if hint in str(t.get("url", "")).lower():
+                return t
+    for t in pages:
+        url = str(t.get("url", "")).lower()
+        if not url.startswith(("devtools://", "chrome://", "edge://", "chrome-extension://")):
+            return t
+    return pages[0]
+
+
+class CdpBrowserSession:
+    """Thread-safe Chromium CDP controller with auto-launch on the secondary monitor."""
+
+    def __init__(
+        self,
+        *,
+        port: int = 9222,
+        host: str = "127.0.0.1",
+        profile_dir: Path | None = None,
+        target_url: str = "https://ninjasaga.cc/play",
+        prefer_monitor: str = "secondary",
+        auto_launch: bool = True,
+        browser_exe: Path | None = None,
+        auto_crop_game_area: bool = False,
+        low_resource_browser_mode: bool = True,
+    ) -> None:
+        self.host = host
+        self.port = int(port)
+        self.profile_dir = profile_dir
+        self.target_url = target_url
+        self.prefer_monitor = prefer_monitor
+        self.auto_launch = auto_launch
+        self.browser_exe = browser_exe
+        self.auto_crop_game_area = bool(auto_crop_game_area)
+        self.low_resource_browser_mode = bool(low_resource_browser_mode)
+
+        self._lock = threading.Lock()
+        self._ws: CdpWebSocket | None = None
+        self._msg_id = 0
+        self._scale_x = 1.0
+        self._scale_y = 1.0
+        self._last_shot_shape: tuple[int, int] | None = None
+        self._cached_crop_css: tuple[int, int, int, int] | None = None
+        self._cached_crop_viewport: tuple[int, int] | None = None
+        self._crop_probe_at: float = 0.0
+        self._reloaded_at: float = 0.0
+        self._launched_proc: subprocess.Popen[bytes] | None = None
+
+    def _connect_existing(self) -> bool:
+        try:
+            targets = list_cdp_targets(self.host, self.port, timeout=0.6)
+        except Exception:
+            return False
+        target = select_game_page_target(targets)
+        if target is None:
+            return False
+
+        ws_url = str(target["webSocketDebuggerUrl"])
+        ws_host, ws_port, ws_path = _parse_ws_url(ws_url)
+        ws = CdpWebSocket(ws_host, ws_port, ws_path, timeout=15.0)
+        self._ws = ws
+        self._last_shot_shape = None
+        logger.info("Terhubung ke tab browser CDP: %s", target.get("url", ws_url))
+        try:
+            self._call_locked("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        except Exception as exc:
+            logger.debug("Emulation.setFocusEmulationEnabled dilewati: %s", exc)
+        return True
+
+    def _launch_browser(self) -> None:
+        exe = self.browser_exe or find_browser_executable()
+        mon = pick_target_monitor(self.prefer_monitor)
+        # Keep window tall enough for the full Ninja Saga stage while staying inside monitor height
+        win_w = min(mon.width, max(1060, mon.width))
+        win_h = min(mon.height, 1600)
+
+        profile = self.profile_dir or (Path.cwd() / "browser_profile")
+        profile.mkdir(parents=True, exist_ok=True)
+
+        cmd = [
+            str(exe),
+            f"--remote-debugging-port={self.port}",
+            f"--user-data-dir={profile}",
+            f"--window-position={mon.left},{mon.top}",
+            f"--window-size={win_w},{win_h}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-features=CalculateNativeWinOcclusion",
+            "--new-window",
+        ]
+        if self.low_resource_browser_mode:
+            cmd.extend(
+                [
+                    "--mute-audio",
+                    "--disable-extensions",
+                    "--disable-component-update",
+                    "--disable-background-networking",
+                ]
+            )
+        if sys.platform != "win32":
+            cmd.append("--disable-dev-shm-usage")
+            if Path("/.dockerenv").exists() or os.environ.get("CHROME_NO_SANDBOX") == "1":
+                cmd.append("--no-sandbox")
+        cmd.append(self.target_url)
+        logger.info(
+            "Membuka browser khusus di monitor %s (%dx%d di %d,%d)...",
+            self.prefer_monitor,
+            win_w,
+            win_h,
+            mon.left,
+            mon.top,
+        )
+        self._launched_proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def ensure_connected(self, wait_seconds: float = 15.0) -> None:
+        with self._lock:
+            if self._ws is not None:
+                return
+            if self._connect_existing():
+                return
+            if not self.auto_launch:
+                raise ConnectionError(
+                    f"Tidak ada browser CDP di {self.host}:{self.port} dan auto_launch dimatikan"
+                )
+            self._launch_browser()
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline:
+                if self._connect_existing():
+                    return
+                time.sleep(0.2)
+            raise TimeoutError(
+                f"Browser CDP gagal merespons di port {self.port} dalam {wait_seconds:.0f} detik"
+            )
+
+    def _call_locked(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert self._ws is not None
+        self._msg_id += 1
+        req_id = self._msg_id
+        self._ws.send_text(json.dumps({"id": req_id, "method": method, "params": params or {}}))
+        while True:
+            msg = json.loads(self._ws.recv_text())
+            if msg.get("id") != req_id:
+                continue
+            if "error" in msg:
+                err = msg["error"]
+                raise CdpProtocolError(f"CDP {method} gagal: {err}")
+            return dict(msg.get("result", {}))
+
+    def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Execute a CDP method cleanly, reconnecting automatically if the tab refreshed."""
+        self.ensure_connected()
+        with self._lock:
+            last_exc: Exception | None = None
+            for attempt in range(4):
+                try:
+                    return self._call_locked(method, params)
+                except (ConnectionError, TimeoutError, OSError, CdpProtocolError) as exc:
+                    last_exc = exc
+                    if self._ws is not None:
+                        self._ws.close()
+                        self._ws = None
+                    if attempt < 3:
+                        time.sleep(0.25)
+                        self._connect_existing()
+                        if self._ws is not None:
+                            continue
+            assert last_exc is not None
+            raise last_exc
+
+    def _refresh_css_scale(self, img_w: int, img_h: int) -> None:
+        if self._last_shot_shape == (img_w, img_h):
+            return
+        try:
+            res = self.call(
+                "Runtime.evaluate",
+                {
+                    "expression": "[window.innerWidth || 0, window.innerHeight || 0]",
+                    "returnByValue": True,
+                },
+            )
+            vals = res.get("result", {}).get("value")
+            if isinstance(vals, list) and len(vals) == 2 and vals[0] > 0 and vals[1] > 0:
+                self._scale_x = float(img_w) / float(vals[0])
+                self._scale_y = float(img_h) / float(vals[1])
+                self._last_shot_shape = (img_w, img_h)
+                logger.debug(
+                    "Kalibrasi koordinat CDP: screenshot=%dx%d, viewport=%dx%d, scale=(%.3f, %.3f)",
+                    img_w,
+                    img_h,
+                    vals[0],
+                    vals[1],
+                    self._scale_x,
+                    self._scale_y,
+                )
+        except Exception as exc:
+            logger.debug("Gagal membaca viewport innerWidth/innerHeight: %s", exc)
+
+    def set_auto_crop(self, enabled: bool) -> None:
+        self.auto_crop_game_area = bool(enabled)
+        self._cached_crop_css = None
+        self._cached_crop_viewport = None
+        self._crop_probe_at = 0.0
+        self._last_shot_shape = None
+
+    def reload(self, *, ignore_cache: bool = False) -> bool:
+        """Reload the current browser tab cleanly via CDP Page.reload."""
+        self._cached_crop_css = None
+        self._cached_crop_viewport = None
+        self._crop_probe_at = 0.0
+        self._reloaded_at = time.monotonic()
+        self._last_shot_shape = None
+        try:
+            self.call("Page.reload", {"ignoreCache": ignore_cache})
+            logger.info("Tab browser CDP berhasil di-refresh (ignore_cache=%s).", ignore_cache)
+            return True
+        except Exception as exc:
+            logger.warning("Gagal me-refresh tab browser CDP: %s", exc)
+            return False
+
+    def _detect_game_crop_css(self) -> tuple[int, int, int, int] | None:
+        if not self.auto_crop_game_area:
+            return None
+        now_t = time.monotonic()
+        if self._reloaded_at > 0.0 and (now_t - self._reloaded_at) < 4.0:
+            return None
+        if self._cached_crop_css is not None:
+            if (now_t - self._crop_probe_at) >= 10.0 and self._cached_crop_viewport is not None:
+                self._crop_probe_at = now_t
+                try:
+                    vres = self.call(
+                        "Runtime.evaluate",
+                        {"expression": "[window.innerWidth || 0, window.innerHeight || 0]", "returnByValue": True},
+                    )
+                    vvals = vres.get("result", {}).get("value")
+                    if isinstance(vvals, list) and len(vvals) == 2 and (int(vvals[0]), int(vvals[1])) != self._cached_crop_viewport:
+                        logger.info("Viewport browser berubah %s -> %s; reset cache crop.", self._cached_crop_viewport, tuple(vvals))
+                        self._cached_crop_css = None
+                        self._cached_crop_viewport = None
+                        self._last_shot_shape = None
+                except Exception:
+                    pass
+            if self._cached_crop_css is not None:
+                return self._cached_crop_css
+        if self._crop_probe_at > 0.0 and (now_t - self._crop_probe_at) < 20.0:
+            return None
+        self._crop_probe_at = now_t
+        js = (
+            "(() => {"
+            " if (document.readyState !== 'complete') return null;"
+            " const vw = window.innerWidth || 0, vh = window.innerHeight || 0;"
+            " const els = document.querySelectorAll('canvas, ruffle-player, embed, object, iframe');"
+            " let best = null, bestArea = 0;"
+            " for (const el of els) {"
+            "  const r = el.getBoundingClientRect();"
+            "  if (r.width >= 400 && r.height >= 300) {"
+            "   const a = r.width * r.height;"
+            "   if (a > bestArea) { bestArea = a; best = r; }"
+            "  }"
+            " }"
+            " return best ? [vw, vh, best.left, best.top, best.width, best.height] : null;"
+            "})()"
+        )
+        try:
+            res = self.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            vals = res.get("result", {}).get("value")
+            if isinstance(vals, list) and len(vals) == 6:
+                vw, vh, rx, ry, rw, rh = (float(v) for v in vals)
+                if vw > 0 and vh > 0 and rw >= 400 and rh >= 300:
+                    pad_x = 16
+                    pad_top = 16
+                    pad_bottom = 80 if rh >= 680 else 260
+                    cx = max(0, int(rx) - pad_x)
+                    cy = max(0, int(ry) - pad_top)
+                    x2 = min(int(vw), int(rx + rw) + pad_x)
+                    y2 = min(int(vh), int(ry + rh) + pad_bottom)
+                    cw = x2 - cx
+                    ch = y2 - cy
+                    if cw >= 400 and ch >= 300 and (cw < int(vw) - 80 or ch < int(vh) - 120):
+                        self._cached_crop_css = (cx, cy, cw, ch)
+                        self._cached_crop_viewport = (int(vw), int(vh))
+                        logger.info(
+                            "Auto-Crop area game CDP aktif: (%d, %d) %dx%d dari viewport %dx%d",
+                            cx,
+                            cy,
+                            cw,
+                            ch,
+                            int(vw),
+                            int(vh),
+                        )
+                        return self._cached_crop_css
+        except Exception as exc:
+            logger.debug("Auto-crop area game dilewati: %s", exc)
+        return None
+
+    def try_web_auto_login(self, username: str, password: str) -> str:
+        """Detect landing ('PLAY NOW!') or login page in DOM, clear autofill, enter credentials, and submit."""
+        user_js = json.dumps(username.strip())
+        pass_js = json.dumps(password)
+        js = f"""(() => {{
+  const targetUser = {user_js};
+  const targetPass = {pass_js};
+  const isVis = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = window.getComputedStyle(el);
+    return r.width > 5 && r.height > 5 && st.visibility !== 'hidden' && st.display !== 'none';
+  }};
+  for (const g of document.querySelectorAll('canvas, ruffle-player, embed, object')) {{
+    const r = g.getBoundingClientRect();
+    if (r.width >= 400 && r.height >= 300 && isVis(g)) return 'in_game';
+  }}
+  const allInputs = Array.from(document.querySelectorAll('input')).filter(isVis);
+  const pwInput = allInputs.find(el => (el.type || '').toLowerCase() === 'password');
+  if (pwInput) {{
+    const pwIdx = allInputs.indexOf(pwInput);
+    let userInput = null;
+    for (let i = pwIdx - 1; i >= 0; i--) {{
+      const tp = (allInputs[i].type || 'text').toLowerCase();
+      if (['text', 'email', 'tel', 'search', ''].includes(tp)) {{ userInput = allInputs[i]; break; }}
+    }}
+    if (!targetUser || !targetPass) return 'login_form_no_credentials';
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    const setVal = (el, val) => {{
+      if (!el) return;
+      el.focus();
+      if (setter) setter.call(el, ''); else el.value = '';
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      if (setter) setter.call(el, val); else el.value = val;
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }};
+    setVal(userInput, targetUser);
+    setVal(pwInput, targetPass);
+    const form = pwInput.form || (userInput && userInput.form) || document;
+    const btns = Array.from(form.querySelectorAll('button, input[type="submit"], a')).filter(isVis);
+    const loginBtn = btns.find(b => ((b.innerText || b.value || '').toUpperCase().includes('LOGIN'))) ||
+                     btns.find(b => (b.type || '').toLowerCase() === 'submit');
+    if (loginBtn) {{
+      loginBtn.click();
+    }} else if (pwInput.form) {{
+      if (pwInput.form.requestSubmit) pwInput.form.requestSubmit();
+      else pwInput.form.submit();
+    }}
+    return 'submitted_login';
+  }}
+  const clickables = Array.from(document.querySelectorAll('a, button, [role="button"]')).filter(isVis);
+  const playNow = clickables.find(el => (el.innerText || '').trim().toUpperCase().includes('PLAY NOW'));
+  if (playNow) {{
+    playNow.click();
+    return 'clicked_play_now';
+  }}
+  return 'none';
+}})()"""
+        try:
+            res = self.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            val = str(res.get("result", {}).get("value") or "none")
+            return val
+        except Exception as exc:
+            logger.debug("Pengecekan auto-login DOM dilewati: %s", exc)
+            return "none"
+
+    def capture_frame_with_offset(self) -> tuple[np.ndarray, int, int]:
+        """Capture game canvas crop (when enabled) or full tab viewport as BGR + pixel offset."""
+        crop = self._detect_game_crop_css()
+        if crop is not None:
+            cx, cy, cw, ch = crop
+            shot = self.call(
+                "Page.captureScreenshot",
+                {
+                    "format": "jpeg",
+                    "quality": 92,
+                    "fromSurface": True,
+                    "clip": {"x": cx, "y": cy, "width": cw, "height": ch, "scale": 1},
+                },
+            )
+            raw = base64.b64decode(shot["data"])
+            arr = np.frombuffer(raw, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is None:
+                raise ValueError("Gagal mendekode screenshot crop dari browser CDP")
+            h, w = frame.shape[:2]
+            self._scale_x = float(w) / float(cw)
+            self._scale_y = float(h) / float(ch)
+            self._last_shot_shape = (w, h)
+            return (
+                np.ascontiguousarray(frame),
+                int(round(cx * self._scale_x)),
+                int(round(cy * self._scale_y)),
+            )
+
+        shot = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 92, "fromSurface": True})
+        raw = base64.b64decode(shot["data"])
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            raise ValueError("Gagal mendekode screenshot PNG dari browser CDP")
+        h, w = frame.shape[:2]
+        self._refresh_css_scale(w, h)
+        return np.ascontiguousarray(frame), 0, 0
+
+    def capture_frame_bgr(self) -> np.ndarray:
+        """Capture current tab viewport cleanly as contiguous BGR numpy array."""
+        frame, _ox, _oy = self.capture_frame_with_offset()
+        return frame
+
+    def screenshot_to_css(self, x: int, y: int) -> tuple[float, float]:
+        return (float(x) / self._scale_x, float(y) / self._scale_y)
+
+    def dispatch_mouse(
+        self,
+        event_type: str,
+        x: int,
+        y: int,
+        *,
+        button: str = "none",
+        buttons: int = 0,
+        click_count: int = 0,
+    ) -> None:
+        cx, cy = self.screenshot_to_css(x, y)
+        params: dict[str, Any] = {
+            "type": event_type,
+            "x": cx,
+            "y": cy,
+            "buttons": buttons,
+        }
+        if button != "none":
+            params["button"] = button
+        if click_count > 0:
+            params["clickCount"] = click_count
+        self.call("Input.dispatchMouseEvent", params)
+
+    def close(self) -> None:
+        """Close the WebSocket connection cleanly (keeps browser tab open so login persists)."""
+        with self._lock:
+            if self._ws is not None:
+                self._ws.close()
+                self._ws = None
+
+
+class CdpScreenBackend:
+    """ScreenBackend that captures directly from Chromium CDP without touching desktop windows."""
+
+    def __init__(self, session: CdpBrowserSession) -> None:
+        self.session = session
+
+    def grab(self, region: GameRegion | None = None) -> tuple[np.ndarray, int, int]:
+        # Desktop GameRegion coordinates belong to monitor-wide mss; CDP already crops to the game tab.
+        _ = region
+        return self.session.capture_frame_with_offset()
+
+    def reload(self) -> bool:
+        return self.session.reload()
+
+    def try_auto_login(self, username: str, password: str) -> str:
+        return self.session.try_web_auto_login(username, password)
+
+    def close(self) -> None:
+        self.session.close()
+
+
+class CdpInputBackend:
+    """Cursor-free InputBackend injecting mouse events directly into Chromium CDP."""
+
+    def __init__(
+        self,
+        session: CdpBrowserSession,
+        *,
+        rng: random.Random | None = None,
+        emergency_stop_fn: Callable[[], bool] = is_emergency_stop_triggered,
+        controller: MacroController | None = None,
+    ) -> None:
+        self.session = session
+        self._rng = rng or random.Random()
+        self._emergency_stop_fn = emergency_stop_fn
+        self._controller = controller
+        self._last_xy: tuple[int, int] | None = None
+
+    def _check_control(self) -> None:
+        if self._controller is not None:
+            if self._controller.stop_requested:
+                raise KeyboardInterrupt("Dihentikan melalui kontrol macro")
+            if self._controller.is_paused:
+                raise MacroPausedInterrupt()
+        elif self._emergency_stop_fn():
+            raise KeyboardInterrupt("Emergency stop triggered (F8 atau pojok kiri-atas)")
+
+    def move(self, x: int, y: int, duration: float = 0.0) -> None:
+        self._check_control()
+        start_x, start_y = self._last_xy if self._last_xy is not None else (x, y)
+        steps = 2 if duration > 0.004 else 1
+        for i in range(1, steps + 1):
+            frac = i / steps
+            ix = round(start_x + (x - start_x) * frac)
+            iy = round(start_y + (y - start_y) * frac)
+            self.session.dispatch_mouse("mouseMoved", ix, iy)
+            if duration > 0.004 and i < steps:
+                self.sleep(duration / steps)
+        self._last_xy = (x, y)
+
+    def click(self, x: int, y: int) -> None:
+        self._check_control()
+        self.move(x, y, duration=0.0)
+        self._check_control()
+        self.session.dispatch_mouse(
+            "mousePressed",
+            x,
+            y,
+            button="left",
+            buttons=1,
+            click_count=1,
+        )
+        self.sleep(self._rng.uniform(0.005, 0.012))
+        self.session.dispatch_mouse(
+            "mouseReleased",
+            x,
+            y,
+            button="left",
+            buttons=0,
+            click_count=1,
+        )
+        self._last_xy = (x, y)
+
+    def sleep(self, seconds: float) -> None:
+        if seconds <= 0:
+            self._check_control()
+            return
+        deadline = time.monotonic() + seconds
+        while True:
+            self._check_control()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self._controller is not None:
+                self._controller.sleep_interruptible(min(0.08, remaining))
+            else:
+                time.sleep(min(0.08, remaining))

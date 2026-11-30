@@ -1,0 +1,2002 @@
+"""State-machine mission runner for Ninja Saga Event Boss (Turkey -> Pumpkin)."""
+
+from __future__ import annotations
+
+import logging
+import random
+import time
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Callable, Protocol
+
+import cv2
+import numpy as np
+
+from bot.config import (
+    BotConfig,
+    GameRegion,
+    JUTSU_ACTIONS,
+    MANUAL_ATTACK_LABELS,
+    MANUAL_ATTACK_OPTIONS,
+    MISSION_MODE_LABELS,
+    SLOT_ACTIONS,
+)
+from bot.discord_notify import send_discord_webhook_async
+from bot.dpi import is_emergency_stop_triggered
+from bot.hotkeys import MacroController
+from bot.progress import (
+    MissionProgressTracker,
+    find_recruit_button_by_custom_name,
+    format_duration_short,
+    pick_smart_recruit_cards,
+    read_hud_xp_and_level,
+    scan_friendlist_cards,
+)
+from bot.vision import LoadedTemplate, MatchResult, TemplateMatcher, save_debug_frame
+
+logger = logging.getLogger("ninjasaga_boss_macro")
+
+
+class MacroPausedInterrupt(Exception):
+    """Internal signal raised when the user toggles the macro OFF mid-step."""
+
+
+ACTION_DEFINITIONS: dict[str, tuple[str, str, str]] = {
+    "jutsu_purple": ("btn_jutsu_purple", "Jutsu 1: Advanced Toad Skill (Slot 8)", "cast_jutsu_purple"),
+    "jutsu_2": ("btn_jutsu_2", "Jutsu 2: Kinjutsu: Hell Fire III (Slot 4)", "cast_jutsu_2"),
+    "jutsu_3": ("btn_jutsu_3", "Jutsu 3: Martial Fire Combo (Slot 1)", "cast_jutsu_3"),
+    "jutsu_4": ("btn_jutsu_4", "Jutsu 4: Dual Fire Wave (Slot 2)", "cast_jutsu_4"),
+    "jutsu_5": ("btn_jutsu_5", "Jutsu 5: Bursted Lightning Slash (Slot 5)", "cast_jutsu_5"),
+    "jutsu_6": ("btn_jutsu_6", "Jutsu 6: Starfire Explosion (Slot 3)", "cast_jutsu_6"),
+    "jutsu_7": ("btn_jutsu_7", "Jutsu 7: Lightning Energy Burst (Slot 6)", "cast_jutsu_7"),
+    "jutsu_8": ("btn_jutsu_8", "Jutsu 8: Lightning Flash Cry (Slot 7)", "cast_jutsu_8"),
+    "attack": ("btn_attack", "Attack biasa", "basic_attack"),
+    "charge": ("btn_charge", "Charge chakra", "charge_chakra"),
+}
+
+SLOT_DX_FROM_ATTACK: tuple[int, ...] = (-217, -164, -111, -58, 114, 167, 221, 274)
+SLOT_DY_FROM_ATTACK: int = 35
+SLOT_DY_FROM_CHARGE: int = -21
+GRADE_A_MISSION_MODES: tuple[str, ...] = ("assassins_plot", "blacksmith_trouble", "rock_village")
+
+
+class StopReason(str, Enum):
+    """Reasons why the automation runner exited."""
+
+    MAX_RUNS_REACHED = "max_runs_reached"
+    TARGET_LEVEL_REACHED = "target_level_reached"
+    SESSION_TIME_REACHED = "session_time_reached"
+    OUT_OF_HEARTS = "out_of_hearts"
+    CAPTCHA_DETECTED = "captcha_detected"
+    DEFEAT_DETECTED = "defeat_detected"
+    BATTLE_TIMEOUT = "battle_timeout"
+    UNKNOWN_TIMEOUT = "unknown_timeout"
+    USER_INTERRUPTED = "user_interrupted"
+
+
+class ScreenBackend(Protocol):
+    """Abstraction over screen grabbing (real mss or synthetic test frames)."""
+
+    def grab(self, region: GameRegion | None) -> tuple[np.ndarray, int, int]:
+        ...
+
+
+class InputBackend(Protocol):
+    """Abstraction over mouse/sleep actions (real pyautogui or test spy)."""
+
+    def click(self, x: int, y: int) -> None:
+        ...
+
+    def move(self, x: int, y: int, duration: float = 0.0) -> None:
+        ...
+
+    def sleep(self, seconds: float) -> None:
+        ...
+
+
+class MssScreenBackend:
+    """Fast persistent mss screen grabber."""
+
+    def __init__(self) -> None:
+        import mss
+
+        self._sct = mss.mss()
+
+    def grab(self, region: GameRegion | None) -> tuple[np.ndarray, int, int]:
+        monitor = region.to_mss_monitor() if region else self._sct.monitors[1]
+        shot = self._sct.grab(monitor)
+        frame = np.asarray(shot, dtype=np.uint8)[:, :, :3]
+        return np.ascontiguousarray(frame), int(monitor["left"]), int(monitor["top"])
+
+    def close(self) -> None:
+        self._sct.close()
+
+
+class PyAutoGuiInputBackend:
+    """Human-jittered Windows mouse backend respecting MacroController ON/OFF/STOP."""
+
+    def __init__(
+        self,
+        rng: random.Random | None = None,
+        emergency_stop_fn: Callable[[], bool] = is_emergency_stop_triggered,
+        controller: MacroController | None = None,
+    ) -> None:
+        import pyautogui
+
+        pyautogui.FAILSAFE = True
+        pyautogui.PAUSE = 0.0
+        self._pyautogui = pyautogui
+        self._rng = rng or random.Random()
+        self._emergency_stop_fn = emergency_stop_fn
+        self._controller = controller
+
+    def _check_control(self) -> None:
+        if self._controller is not None:
+            if self._controller.stop_requested:
+                raise KeyboardInterrupt("Dihentikan melalui kontrol macro")
+            if self._controller.is_paused:
+                raise MacroPausedInterrupt()
+        elif self._emergency_stop_fn():
+            raise KeyboardInterrupt("Emergency stop triggered (F8 atau pojok kiri-atas)")
+
+    def click(self, x: int, y: int) -> None:
+        self._check_control()
+        duration = self._rng.uniform(0.02, 0.05)
+        self._pyautogui.moveTo(x, y, duration=duration)
+        self._check_control()
+        self._pyautogui.click()
+
+    def move(self, x: int, y: int, duration: float = 0.0) -> None:
+        self._check_control()
+        self._pyautogui.moveTo(x, y, duration=max(0.0, duration))
+
+    def sleep(self, seconds: float) -> None:
+        if seconds <= 0:
+            self._check_control()
+            return
+        deadline = time.monotonic() + seconds
+        while True:
+            self._check_control()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self._controller is not None:
+                self._controller.sleep_interruptible(min(0.08, remaining))
+            else:
+                time.sleep(min(0.08, remaining))
+
+
+@dataclass(frozen=True)
+class StepOutcome:
+    """Summary of one state-machine evaluation tick."""
+
+    action: str
+    clicked_template: str | None = None
+    click_point: tuple[int, int] | None = None
+    stop_reason: StopReason | None = None
+
+
+class BossMissionRunner:
+    """Condition-driven runner for the 10-step Turkey -> Pumpkin Boss loop."""
+
+    def __init__(
+        self,
+        config: BotConfig,
+        templates: dict[str, LoadedTemplate],
+        screen: ScreenBackend,
+        inputs: InputBackend,
+        *,
+        dry_run: bool = False,
+        debug_dir: Path | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        rng: random.Random | None = None,
+        emergency_stop_fn: Callable[[], bool] | None = None,
+        controller: MacroController | None = None,
+        on_step: Callable[[StepOutcome, int, int], None] | None = None,
+        on_mission_switched: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.templates = templates
+        self.screen = screen
+        self.inputs = inputs
+        self.dry_run = dry_run
+        self.debug_dir = debug_dir
+        self.clock = clock
+        self.rng = rng or random.Random()
+        self.emergency_stop_fn = emergency_stop_fn
+        self.controller = controller
+        self.on_step = on_step
+        self.on_mission_switched = on_mission_switched
+        self.matcher = TemplateMatcher()
+
+        self.runs_completed: int = 0
+        self.token_refills_used: int = 0
+        self.in_battle: bool = False
+        self.battle_started_at: float | None = None
+        self.last_battle_activity_at: float | None = None
+        self.unknown_since: float | None = None
+        self.pumpkin_selected_this_round: bool = False
+        self.in_assassins_boss_wave: bool = False
+
+        # Per-turn combat state
+        self.action_taken_this_turn: bool = False
+        self.last_turn_action_kind: str | None = None
+        self.last_turn_action_at: float = 0.0
+        self.blocked_actions_this_turn: set[str] = set()
+        self.restriction_seen_this_turn: bool = False
+        self.jutsu_menu_opened_this_turn: bool = False
+        self.drawer_close_attempted: bool = False
+
+        # Navigation debounce
+        self.last_nav_click_name: str | None = None
+        self.last_nav_click_at: float = 0.0
+
+        # Per-round friend recruit state (Wyz & emdiphi on Main Menu)
+        self.recruit_done_this_round: bool = False
+        self.recruited_friends_this_round: set[str] = set()
+        self.recruit_attempts_this_round: dict[str, int] = {}
+        self.pending_recruit_friend: str | None = None
+        self.pending_recruit_at: float = 0.0
+        self.left_main_menu: bool = False
+        self.run_counted_this_cycle: bool = False
+
+        # Live mission timing, Level/XP tracking, and Target-Level ETA
+        self.progress = MissionProgressTracker(
+            mission_mode=config.mission_mode,
+            target_level=config.target_level,
+            clock=self.clock,
+        )
+        self.current_run_started_at: float | None = None
+        self._last_hud_scan_at: float = 0.0
+
+        # Discord inactivity watchdog & periodic character report
+        self.last_activity_at: float = self.clock()
+        self.last_activity_desc: str = "Menunggu mulai"
+        self.last_discord_alert_at: float = 0.0
+        self.last_discord_report_at: float = self.clock()
+
+        # Session timer, periodic auto-refresh, stuck auto-recovery, & auto-login
+        self.session_started_at: float = self.clock()
+        self.last_browser_refresh_at: float = self.clock()
+        self.last_recovery_at: float = 0.0
+        self.browser_refreshes_count: int = 0
+        self.auto_recoveries_count: int = 0
+        self._forest_walk_attempts: int = 0
+        self._repeat_click_name: str | None = None
+        self._repeat_click_count: int = 0
+        self._repeat_click_since: float = self.clock()
+        self.last_real_progress_at: float = self.clock()
+        self._last_login_check_at: float = 0.0
+        self._warned_missing_login_creds_at: float = 0.0
+
+        self.stop_reason: StopReason | None = None
+
+    def _inspect(
+        self,
+        name: str,
+        frame: np.ndarray,
+        offset_x: int,
+        offset_y: int,
+    ) -> MatchResult | None:
+        tmpl = self.templates.get(name)
+        if tmpl is None:
+            return None
+        return self.matcher.inspect(frame, tmpl, offset_x=offset_x, offset_y=offset_y)
+
+    def _pick_click_point(self, match: MatchResult) -> tuple[int, int]:
+        assert match.box is not None and match.center is not None
+        x, y, w, h = match.box
+        if w < 8 or h < 8:
+            return match.center
+        px = x + int(w * self.rng.uniform(0.28, 0.72))
+        py = y + int(h * self.rng.uniform(0.28, 0.72))
+        return (px, py)
+
+    def _perform_click(
+        self,
+        match: MatchResult,
+        description: str,
+        *,
+        unhover: bool = False,
+    ) -> tuple[int, int]:
+        px, py = self._pick_click_point(match)
+        if self.dry_run:
+            logger.info(
+                "[DRY-RUN] Akan klik %s (%s) di (%d, %d) skor=%.2f",
+                match.name,
+                description,
+                px,
+                py,
+                match.score,
+            )
+            return (px, py)
+
+        pre_delay = self.rng.uniform(*self.config.click_delay_range) * 0.25
+        self.inputs.sleep(pre_delay)
+        self.inputs.click(px, py)
+        if unhover:
+            # Move cursor clear of action buttons so hover glow doesn't distort next turn's icon.
+            park_y = max(40, py - 95)
+            self.inputs.move(px, park_y, duration=0.0)
+        now_clicked = self.clock()
+        self.last_activity_at = now_clicked
+        self.last_activity_desc = f"{match.name} ({description})"
+        self.last_discord_alert_at = 0.0
+        if match.name == self._repeat_click_name:
+            self._repeat_click_count += 1
+        else:
+            self._repeat_click_name = match.name
+            self._repeat_click_count = 1
+            self._repeat_click_since = now_clicked
+            self.last_real_progress_at = now_clicked
+        logger.info("Klik %s (%s) di (%d, %d) skor=%.2f", match.name, description, px, py, match.score)
+        return (px, py)
+
+    def _mark_in_battle(self, now: float) -> None:
+        if not self.in_battle:
+            self.in_battle = True
+            self.left_main_menu = True
+            self.run_counted_this_cycle = False
+            self._forest_walk_attempts = 0
+            self._repeat_click_name = None
+            self._repeat_click_count = 0
+            self.last_real_progress_at = now
+            if self.current_run_started_at is None:
+                self.current_run_started_at = now
+            self.battle_started_at = now
+            self.last_battle_activity_at = now
+            self.pumpkin_selected_this_round = False
+            logger.info("Masuk fase pertarungan vs Labu (Misi #%d).", self.runs_completed + 1)
+
+    def notify_external_reload(self) -> None:
+        """Reset refresh/stuck state after an external reload (e.g. Discord !refresh)."""
+        now = self.clock()
+        self._reset_battle_state()
+        self._reset_recruit_state()
+        self.in_assassins_boss_wave = False
+        self.left_main_menu = False
+        self.unknown_since = None
+        self.last_nav_click_name = None
+        self.last_nav_click_at = 0.0
+        self._forest_walk_attempts = 0
+        self._repeat_click_name = None
+        self._repeat_click_count = 0
+        self._repeat_click_since = now
+        self.last_browser_refresh_at = now
+        self.last_activity_at = now
+        self.last_real_progress_at = now
+
+    def _reset_turn_flags(self) -> None:
+        self.action_taken_this_turn = False
+        self.last_turn_action_kind = None
+        self.blocked_actions_this_turn.clear()
+        self.restriction_seen_this_turn = False
+        self.jutsu_menu_opened_this_turn = False
+        self.drawer_close_attempted = False
+
+    def _reset_battle_state(self) -> None:
+        self.in_battle = False
+        self.battle_started_at = None
+        self.last_battle_activity_at = None
+        self.pumpkin_selected_this_round = False
+        self._forest_walk_attempts = 0
+        self._reset_turn_flags()
+
+    def _reset_recruit_state(self) -> None:
+        self.recruit_done_this_round = False
+        self.recruited_friends_this_round.clear()
+        self.recruit_attempts_this_round.clear()
+        self.pending_recruit_friend = None
+        self.pending_recruit_at = 0.0
+
+    def _maybe_click_enemy_target(self) -> None:
+        if self.config.target_select_mode != "click_enemy" or self.dry_run:
+            return
+
+        self.inputs.sleep(0.28)
+        new_frame, ox, oy = self.screen.grab(self.config.game_region)
+        target_res = self._inspect("enemy_target", new_frame, ox, oy)
+        if target_res and target_res.matched:
+            self._perform_click(target_res, "target bos Labu")
+            return
+
+        if self.config.enemy_click_point is not None:
+            ex, ey = self.config.enemy_click_point
+            self.inputs.click(ex, ey)
+            logger.info("Klik titik fallback target musuh di (%d, %d)", ex, ey)
+
+    def _maybe_save_debug(
+        self,
+        frame: np.ndarray,
+        offset_x: int,
+        offset_y: int,
+        filename: str,
+    ) -> None:
+        if not self.debug_dir:
+            return
+        all_results = [
+            self.matcher.inspect(frame, tmpl, offset_x=offset_x, offset_y=offset_y)
+            for tmpl in self.templates.values()
+        ]
+        save_debug_frame(
+            frame,
+            all_results,
+            self.debug_dir / filename,
+            offset_x=offset_x,
+            offset_y=offset_y,
+        )
+
+    @staticmethod
+    def _is_visually_disabled(res: MatchResult | None) -> bool:
+        return bool(
+            res is not None
+            and res.reason.startswith(("brightness_mismatch", "desaturated", "color_shift"))
+        )
+
+    def _resolve_slot_action(
+        self,
+        action_kind: str,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+        atk_res: MatchResult | None,
+        chg_res: MatchResult | None,
+    ) -> MatchResult | None:
+        """Resolve left-to-right skill bar Slot 1..8 position and check whether active or dimmed."""
+        try:
+            slot_num = int(action_kind.split("_")[1])
+        except (IndexError, ValueError):
+            return None
+        if slot_num < 1 or slot_num > len(SLOT_DX_FROM_ATTACK):
+            return None
+
+        dx = SLOT_DX_FROM_ATTACK[slot_num - 1]
+        if atk_res and atk_res.matched and atk_res.center is not None:
+            sx = atk_res.center[0] + dx
+            sy = atk_res.center[1] + SLOT_DY_FROM_ATTACK
+        elif chg_res and chg_res.matched and chg_res.center is not None:
+            sx = chg_res.center[0] + dx
+            sy = chg_res.center[1] + SLOT_DY_FROM_CHARGE
+        else:
+            return None
+
+        lx = sx - ox
+        ly = sy - oy
+        half = 18
+        if (
+            lx - half < 0
+            or lx + half > frame.shape[1]
+            or ly - half < 0
+            or ly + half > frame.shape[0]
+        ):
+            return None
+
+        roi = frame[ly - half : ly + half, lx - half : lx + half]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mean_v = float(hsv[:, :, 2].mean())
+        p80_v = float(np.percentile(hsv[:, :, 2], 80))
+        mean_s = float(hsv[:, :, 1].mean())
+        box = (sx - half, sy - half, half * 2, half * 2)
+        if mean_v < 85.0 or p80_v < 125.0 or mean_s < 45.0:
+            return MatchResult(
+                name=action_kind,
+                matched=False,
+                score=0.0,
+                box=box,
+                center=(sx, sy),
+                reason=f"brightness_mismatch (slot {slot_num} redup/cooldown v={mean_v:.0f},s={mean_s:.0f})",
+            )
+        return MatchResult(
+            name=action_kind,
+            matched=True,
+            score=1.0,
+            box=box,
+            center=(sx, sy),
+            reason="ok",
+        )
+
+    def _estimate_cp_fill_ratio(
+        self,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> float | None:
+        """Estimate blue Mana/CP bar fill ratio (0.0..1.0) next to hud_cp_icon in top-left HUD."""
+        cp_tmpl = self.templates.get("hud_cp_icon")
+        if cp_tmpl is None:
+            return None
+        roi_h = max(cp_tmpl.height + 20, int(frame.shape[0] * 0.35))
+        roi_w = max(cp_tmpl.width + 190, int(frame.shape[1] * 0.45))
+        hud_roi = frame[: min(frame.shape[0], roi_h), : min(frame.shape[1], roi_w)]
+        if hud_roi.shape[0] < cp_tmpl.height or hud_roi.shape[1] < cp_tmpl.width:
+            return None
+        res = self.matcher.inspect(hud_roi, cp_tmpl, offset_x=ox, offset_y=oy)
+        if not (res.matched and res.box is not None):
+            return None
+        fx, fy, fw, fh = res.box
+        lx = fx - ox
+        ly = fy - oy
+        bx0 = lx + fw + 4
+        bx1 = min(frame.shape[1], bx0 + 168)
+        by0 = max(0, ly + 1)
+        by1 = min(frame.shape[0], ly + max(4, fh - 2))
+        if (bx1 - bx0) < 40 or (by1 - by0) < 3:
+            return None
+        bar = frame[by0:by1, bx0:bx1]
+        hsv = cv2.cvtColor(bar, cv2.COLOR_BGR2HSV)
+        blue = (hsv[:, :, 0] >= 92) & (hsv[:, :, 0] <= 125) & (hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 110)
+        col_blue = blue.mean(axis=0) > 0.25
+        blue_cols = np.where(col_blue)[0]
+        if len(blue_cols) == 0:
+            return 0.0
+        return float(blue_cols[-1] + 1) / float(bar.shape[1])
+
+    def _handle_combat_turn(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        inspected: dict[str, MatchResult | None] = {}
+
+        def _get(tmpl_name: str) -> MatchResult | None:
+            if tmpl_name not in inspected:
+                inspected[tmpl_name] = self._inspect(tmpl_name, frame, ox, oy)
+            return inspected[tmpl_name]
+
+        # Fast-check core turn bar anchors first; check remaining jutsus only if anchors absent.
+        core_anchors = ("btn_attack", "btn_charge", "btn_jutsu_purple", "btn_jutsu_menu", "btn_jutsu_close")
+        turn_ui_visible = any(
+            (res := _get(name)) is not None and res.matched
+            for name in core_anchors
+        )
+        if not turn_ui_visible:
+            for j_act in JUTSU_ACTIONS[1:]:
+                res = _get(f"btn_{j_act}")
+                if res is not None and res.matched:
+                    turn_ui_visible = True
+                    break
+
+        if not turn_ui_visible:
+            if self.in_battle:
+                self._reset_turn_flags()
+            return None
+
+        self.unknown_since = None
+        self._mark_in_battle(now)
+
+        # Check Restriction / "You cannot..." banner: immediately block all Jutsus and try Attack;
+        # if Attack still fails / cannot-act banner remains, fall back to Charge.
+        restriction_res = _get("banner_restriction")
+        cannot_res = _get("banner_cannot_act")
+        restriction_hit = bool(restriction_res and restriction_res.matched)
+        cannot_hit = bool(cannot_res and cannot_res.matched)
+
+        if restriction_hit and not self.restriction_seen_this_turn:
+            logger.info(
+                "Tanda Restriction terdeteksi ('You cannot use skills when afflicted by Restriction') "
+                "— semua Jutsu dilewati, coba Attack biasa."
+            )
+            self.restriction_seen_this_turn = True
+            self.blocked_actions_this_turn.update(JUTSU_ACTIONS)
+            self.blocked_actions_this_turn.update(SLOT_ACTIONS)
+            if self.action_taken_this_turn and self.last_turn_action_kind in (*JUTSU_ACTIONS, *SLOT_ACTIONS):
+                self.action_taken_this_turn = False
+
+        # Wait briefly for animation after a click; if UI remains unchanged past retry timeout
+        # (or cannot-act banner persists after trying Attack), escalate down priority chain.
+        if self.action_taken_this_turn:
+            elapsed = now - self.last_turn_action_at
+            retry_limit = self.config.turn_action_retry_seconds
+            if self.last_turn_action_kind == "attack" and (restriction_hit or cannot_hit):
+                # Allow brief ~0.75s window for Attack animation to take over if old toast is fading;
+                # if Attack was also rejected (non-skill "You cannot" or banner remains), go straight to Charge!
+                if cannot_hit and not restriction_hit and elapsed >= 0.25:
+                    retry_limit = 0.0
+                else:
+                    retry_limit = min(retry_limit, 0.75)
+
+            if elapsed < retry_limit:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="wait_animation_start")
+
+            if self.last_turn_action_kind:
+                logger.info(
+                    "%s tidak memicu serangan (masih ada tulisan tidak bisa / cooldown); lanjut prioritas berikutnya.",
+                    self.last_turn_action_kind,
+                )
+                self.blocked_actions_this_turn.add(self.last_turn_action_kind)
+            self.action_taken_this_turn = False
+
+        jutsu_menu = _get("btn_jutsu_menu")
+        jutsu_close = _get("btn_jutsu_close")
+
+        effective_priority = self.config.combat_priority
+        early_attack_only = False
+        if self.config.manual_attack_override:
+            ordered: list[str] = []
+            for act in self.config.manual_attack_order:
+                if act in MANUAL_ATTACK_OPTIONS and act not in ordered:
+                    ordered.append(act)
+            if "attack" not in ordered:
+                ordered.append("attack")
+            if "charge" not in ordered:
+                ordered.append("charge")
+            effective_priority = tuple(ordered)
+            early_attack_only = bool(effective_priority and effective_priority[0] == "attack")
+        elif self.config.mission_mode == "assassins_plot":
+            boss_lbl = _get("enemy_assassin_leader")
+            if boss_lbl and boss_lbl.matched:
+                self.in_assassins_boss_wave = True
+            else:
+                ninja_lbl = _get("enemy_ninja_assassin")
+                if ninja_lbl and ninja_lbl.matched and not self.in_assassins_boss_wave:
+                    effective_priority = ("attack", "charge")
+                    early_attack_only = True
+        elif self.config.mission_mode == "blacksmith_trouble":
+            effective_priority = ("jutsu_2",) + tuple(
+                act for act in effective_priority if act != "jutsu_2"
+            )
+
+        # Auto-Charge when blue Mana/CP bar is nearly empty (< ~200 CP / low_cp_charge_ratio)
+        if not early_attack_only and self.config.low_cp_charge_ratio > 0.0:
+            cp_ratio = self._estimate_cp_fill_ratio(frame, ox, oy)
+            if cp_ratio is not None and cp_ratio < self.config.low_cp_charge_ratio:
+                logger.info(
+                    "Mana/CP rendah (%.0f%% < %.0f%%) — pilih Charge dulu pada turn ini.",
+                    cp_ratio * 100.0,
+                    self.config.low_cp_charge_ratio * 100.0,
+                )
+                effective_priority = ("charge", "attack")
+
+        for action_kind in effective_priority:
+            if action_kind in self.blocked_actions_this_turn:
+                continue
+            if action_kind in SLOT_ACTIONS:
+                tmpl_name = action_kind
+                desc = f"Manual {MANUAL_ATTACK_LABELS.get(action_kind, action_kind)}"
+                outcome_action = f"cast_{action_kind}"
+                res = self._resolve_slot_action(
+                    action_kind,
+                    frame,
+                    ox,
+                    oy,
+                    _get("btn_attack"),
+                    _get("btn_charge"),
+                )
+            else:
+                entry = ACTION_DEFINITIONS.get(action_kind)
+                if entry is None:
+                    continue
+                tmpl_name, desc, outcome_action = entry
+                res = _get(tmpl_name)
+
+            if res and res.matched:
+                is_charge = action_kind == "charge"
+                pt = self._perform_click(
+                    res,
+                    desc,
+                    unhover=(is_charge or self.config.target_select_mode == "auto"),
+                )
+                if not is_charge:
+                    self._maybe_click_enemy_target()
+                self.action_taken_this_turn = True
+                self.last_turn_action_kind = action_kind
+                self.last_turn_action_at = self.clock()
+                self.last_battle_activity_at = self.last_turn_action_at
+                self.inputs.sleep(self.config.post_action_wait_seconds * 0.6)
+                return StepOutcome(
+                    action=outcome_action,
+                    clicked_template=tmpl_name,
+                    click_point=pt,
+                )
+
+            if self._is_visually_disabled(res):
+                assert res is not None
+                logger.info("%s redup/cooldown/restricted (%s); cek opsi berikutnya.", tmpl_name, res.reason)
+                self.blocked_actions_this_turn.add(action_kind)
+            elif (
+                action_kind == "jutsu_purple"
+                and jutsu_menu
+                and jutsu_menu.matched
+                and not self.jutsu_menu_opened_this_turn
+            ):
+                self.jutsu_menu_opened_this_turn = True
+                pt = self._perform_click(jutsu_menu, "buka panel Jutsu")
+                self.inputs.sleep(0.45)
+                return StepOutcome(
+                    action="open_jutsu_menu",
+                    clicked_template="btn_jutsu_menu",
+                    click_point=pt,
+                )
+
+        # If Jutsu drawer covers Attack/Charge while Jutsus are restricted, close it once.
+        if not self.drawer_close_attempted:
+            for closer_name, closer_res in (
+                ("btn_jutsu_close", jutsu_close),
+                ("btn_jutsu_menu", jutsu_menu),
+            ):
+                if closer_res and closer_res.matched:
+                    self.drawer_close_attempted = True
+                    pt = self._perform_click(closer_res, "tutup panel Jutsu")
+                    self.inputs.sleep(0.40)
+                    return StepOutcome(
+                        action="close_jutsu_menu",
+                        clicked_template=closer_name,
+                        click_point=pt,
+                    )
+
+        self.inputs.sleep(self.config.poll_interval_seconds)
+        return StepOutcome(action="wait_turn_recovery")
+
+    def _has_filled_heart_near_plus(
+        self,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+        plus_btn: MatchResult,
+    ) -> bool | None:
+        """Return True if a filled red heart exists left of '+', False if empty, None if template missing."""
+        hf_tmpl = self.templates.get("heart_filled")
+        if hf_tmpl is None:
+            return None
+        assert plus_btn.box is not None
+        px, py, pw, ph = plus_btn.box
+        lx = max(0, (px - ox) - max(520, pw * 9))
+        rx = max(0, px - ox)
+        ty = max(0, (py - oy) - 30)
+        by = min(frame.shape[0], (py - oy) + ph + 30)
+        if (rx - lx) >= hf_tmpl.width and (by - ty) >= hf_tmpl.height:
+            roi = frame[ty:by, lx:rx]
+            res = self.matcher.inspect(roi, hf_tmpl, offset_x=ox + lx, offset_y=oy + ty)
+            return res.matched
+        full_res = self.matcher.inspect(frame, hf_tmpl, offset_x=ox, offset_y=oy)
+        return full_res.matched
+
+    def _handle_heart_refill(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        token_ok = self._inspect("btn_token_ok", frame, ox, oy)
+        token_popup = self._inspect("popup_token_confirm", frame, ox, oy)
+        token_popup_ready = bool(
+            token_ok
+            and token_ok.matched
+            and (token_popup is None or token_popup.matched)
+        )
+        if token_popup_ready:
+            assert token_ok is not None
+            self.unknown_since = None
+            refill_cap_reached = (
+                self.config.max_token_refills is not None
+                and self.token_refills_used >= self.config.max_token_refills
+            )
+            if not self.config.allow_token_refill or (not self.dry_run and refill_cap_reached):
+                logger.error(
+                    "Popup beli Heart (30 Token) muncul tetapi refill dinonaktifkan atau mencapai batas (%s).",
+                    self.config.max_token_refills,
+                )
+                self.stop_reason = StopReason.OUT_OF_HEARTS
+                return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+            if self.last_nav_click_name == "btn_token_ok" and (now - self.last_nav_click_at) < 0.9:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="debounce_nav")
+
+            pt = self._perform_click(token_ok, "konfirmasi beli Heart (30 Token)")
+            if not self.dry_run:
+                self.token_refills_used += 1
+                cap_str = str(self.config.max_token_refills) if self.config.max_token_refills is not None else "∞"
+                logger.info(
+                    "Isi ulang Heart pakai 30 Token selesai (%d/%s).",
+                    self.token_refills_used,
+                    cap_str,
+                )
+            self.last_nav_click_name = "btn_token_ok"
+            self.last_nav_click_at = self.clock()
+            self.inputs.sleep(self.config.post_action_wait_seconds * 1.2)
+            return StepOutcome(
+                action="confirm_token_refill",
+                clicked_template="btn_token_ok",
+                click_point=pt,
+            )
+
+        plus_btn = self._inspect("btn_heart_plus", frame, ox, oy)
+        heart_empty = self._inspect("heart_empty", frame, ox, oy)
+
+        # Determine whether hearts are empty (prefer checking absence of bright red heart_filled
+        # next to '+' on the Boss Selection screen, falling back to explicit heart_empty template).
+        hearts_are_empty = False
+        if plus_btn and plus_btn.matched:
+            on_boss_screen = any(
+                (r is not None and r.matched)
+                for r in (
+                    self._inspect("enemy_pumpkin", frame, ox, oy),
+                    self._inspect("btn_battle_green", frame, ox, oy),
+                    heart_empty,
+                )
+            )
+            if on_boss_screen:
+                has_filled = self._has_filled_heart_near_plus(frame, ox, oy, plus_btn)
+                if has_filled is False:
+                    hearts_are_empty = True
+                elif has_filled is None and heart_empty and heart_empty.matched:
+                    hearts_are_empty = True
+        elif heart_empty and heart_empty.matched:
+            hearts_are_empty = True
+
+        if not hearts_are_empty:
+            return None
+
+        self.unknown_since = None
+        refill_cap_reached = (
+            self.config.max_token_refills is not None
+            and self.token_refills_used >= self.config.max_token_refills
+        )
+        if not self.config.allow_token_refill or (not self.dry_run and refill_cap_reached):
+            logger.error(
+                "Heart kosong, dan refill token dinonaktifkan atau mencapai batas (%s).",
+                self.config.max_token_refills,
+            )
+            self.stop_reason = StopReason.OUT_OF_HEARTS
+            return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+        if "btn_token_ok" not in self.templates and not self.dry_run:
+            logger.error(
+                "Heart kosong (0), tetapi template tombol OK hijau 30 Token (btn_token_ok.png) belum dicapture! "
+                "Capture dulu lewat setup_wizard.py."
+            )
+            self.stop_reason = StopReason.OUT_OF_HEARTS
+            return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+        if plus_btn and plus_btn.matched:
+            if self.last_nav_click_name == "btn_heart_plus" and (now - self.last_nav_click_at) < 1.0:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="debounce_nav")
+
+            pt = self._perform_click(plus_btn, "tombol '+' tambah Heart")
+            self.last_nav_click_name = "btn_heart_plus"
+            self.last_nav_click_at = self.clock()
+            self.inputs.sleep(self.config.post_action_wait_seconds * 1.1)
+            return StepOutcome(
+                action="click_heart_plus",
+                clicked_template="btn_heart_plus",
+                click_point=pt,
+            )
+
+        logger.warning("Heart kosong terdeteksi, tetapi template btn_heart_plus belum ditemukan.")
+        return None
+
+    def _handle_cannot_recruit_popup(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Dismiss 'You cannot recruit new teammate while you are in team with friends or NPC.'"""
+        popup = self._inspect("popup_cannot_recruit", frame, ox, oy)
+        if not (popup and popup.matched):
+            return None
+
+        self.unknown_since = None
+        self.pending_recruit_friend = None
+        self.recruit_done_this_round = True
+
+        if self.last_nav_click_name == "btn_recruit_error_ok" and (now - self.last_nav_click_at) < 0.7:
+            self.inputs.sleep(self.config.poll_interval_seconds)
+            return StepOutcome(action="debounce_nav")
+
+        for ok_name in ("btn_recruit_error_ok", "btn_token_ok", "btn_level_up_ok"):
+            ok_btn = self._inspect(ok_name, frame, ox, oy)
+            if ok_btn and ok_btn.matched:
+                pt = self._perform_click(
+                    ok_btn,
+                    "tutup popup 'You cannot recruit new teammate...' (centang hijau)",
+                )
+                self.last_nav_click_name = "btn_recruit_error_ok"
+                self.last_nav_click_at = self.clock()
+                self.inputs.sleep(self.config.post_action_wait_seconds)
+                logger.info("Party sudah penuh/aktif; lanjut langsung memilih misi.")
+                return StepOutcome(
+                    action="dismiss_cannot_recruit",
+                    clicked_template=ok_name,
+                    click_point=pt,
+                )
+
+        self.inputs.sleep(self.config.poll_interval_seconds)
+        return StepOutcome(action="wait_cannot_recruit_ok")
+
+    def _find_recruit_button_for_friend(
+        self,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+        friend_match: MatchResult,
+    ) -> MatchResult | None:
+        """Find the orange 'Recruit' button strictly below a specific friend's name label."""
+        rec_tmpl = self.templates.get("btn_recruit")
+        if rec_tmpl is None or friend_match.box is None:
+            return None
+        fx, fy, fw, fh = friend_match.box
+        lx = fx - ox
+        ly = fy - oy
+        rx0 = max(0, lx - 16)
+        rx1 = min(frame.shape[1], lx + fw + 16)
+        ry0 = max(0, ly + fh - 4)
+        ry1 = min(frame.shape[0], ly + fh + 48)
+        if (rx1 - rx0) < rec_tmpl.width or (ry1 - ry0) < rec_tmpl.height:
+            return None
+        roi = frame[ry0:ry1, rx0:rx1]
+        res = self.matcher.inspect(roi, rec_tmpl, offset_x=ox + rx0, offset_y=oy + ry0)
+        return res if res.matched else None
+
+    def _handle_friend_recruit(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Recruit configured friends (Wyz & emdiphi) on Main Menu before entering mission."""
+        if not self.config.auto_recruit_friends or self.recruit_done_this_round or self.in_battle:
+            return None
+
+        # Check if previous recruit click succeeded via '... joined your party!' banner.
+        if self.pending_recruit_friend is not None:
+            joined = self._inspect("banner_joined_party", frame, ox, oy)
+            if joined and joined.matched:
+                fname = self.pending_recruit_friend
+                self.recruited_friends_this_round.add(fname)
+                self.pending_recruit_friend = None
+                logger.info("Teman '%s' berhasil di-recruit ('joined your party!').", fname)
+            elif (now - self.pending_recruit_at) < 0.40:
+                self.unknown_since = None
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="wait_recruit_confirm")
+            else:
+                self.pending_recruit_friend = None
+
+        if self.config.recruit_mode == "smart":
+            btn_tmpl = self.templates.get("btn_recruit")
+            if btn_tmpl is None:
+                self.recruit_done_this_round = True
+                return None
+
+            my_level = self.progress.current_level
+            if my_level is None:
+                hud_stats = read_hud_xp_and_level(
+                    frame, ox, oy, self.matcher, self.templates.get("hud_cp_icon")
+                )
+                if hud_stats is not None:
+                    self.progress.update_hud_stats(hud_stats)
+                    my_level = hud_stats.level
+
+            cards = scan_friendlist_cards(frame, ox, oy, btn_tmpl, self.templates)
+            eligible = pick_smart_recruit_cards(cards, my_level, limit=2)
+            for idx, card in enumerate(eligible):
+                fkey = "".join(ch for ch in card.name.strip().lower() if ch.isalnum()) or f"smart{idx}"
+                if fkey in self.recruited_friends_this_round:
+                    continue
+                attempts = self.recruit_attempts_this_round.get(fkey, 0)
+                if attempts >= 2:
+                    continue
+                bx, by, bw, bh = card.recruit_box
+                rec_btn = MatchResult(
+                    name="btn_recruit",
+                    matched=True,
+                    score=1.0,
+                    box=card.recruit_box,
+                    center=(bx + bw // 2, by + bh // 2),
+                    reason="ok",
+                )
+                self.unknown_since = None
+                lv_desc = f"Lv {card.level}" if card.level is not None else "Lv?"
+                my_desc = f"Lv {my_level}" if my_level is not None else "Lv?"
+                pt = self._perform_click(
+                    rec_btn,
+                    f"Smart Recruit '{card.name}' ({lv_desc} <= {my_desc})",
+                )
+                self.pending_recruit_friend = fkey
+                self.pending_recruit_at = self.clock()
+                self.recruit_attempts_this_round[fkey] = attempts + 1
+                self.inputs.sleep(self.config.post_action_wait_seconds * 1.1)
+                return StepOutcome(
+                    action=f"recruit_{fkey}",
+                    clicked_template="btn_recruit",
+                    click_point=pt,
+                )
+
+            self.recruit_done_this_round = True
+            if self.recruited_friends_this_round:
+                logger.info(
+                    "Smart Recruit selesai (%s); lanjut memilih misi.",
+                    ", ".join(sorted(self.recruited_friends_this_round)),
+                )
+            return None
+
+        target_friends = self.config.recruit_friends
+        if not target_friends:
+            self.recruit_done_this_round = True
+            return None
+
+        for fname in target_friends:
+            fkey = "".join(ch for ch in fname.strip().lower() if ch.isalnum())
+            if not fkey or fkey in self.recruited_friends_this_round:
+                continue
+            attempts = self.recruit_attempts_this_round.get(fkey, 0)
+            if attempts >= 2:
+                continue
+
+            if "btn_recruit" not in self.templates:
+                self.recruit_attempts_this_round[fkey] = 2
+                continue
+
+            tmpl_name = f"friend_{fkey}"
+            rec_btn: MatchResult | None = None
+            if tmpl_name in self.templates:
+                f_res = self._inspect(tmpl_name, frame, ox, oy)
+                if f_res and f_res.matched:
+                    rec_btn = self._find_recruit_button_for_friend(frame, ox, oy, f_res)
+            else:
+                # Dynamic search in bottom friendlist for any custom typed friend name!
+                rec_btn = find_recruit_button_by_custom_name(
+                    frame,
+                    ox,
+                    oy,
+                    fname,
+                    self.templates.get("btn_recruit"),
+                )
+
+            if rec_btn is None:
+                self.recruit_attempts_this_round[fkey] = attempts + 1
+                continue
+
+            self.unknown_since = None
+            pt = self._perform_click(rec_btn, f"Recruit teman '{fname}'")
+            self.pending_recruit_friend = fkey
+            self.pending_recruit_at = self.clock()
+            self.recruit_attempts_this_round[fkey] = attempts + 1
+            self.inputs.sleep(self.config.post_action_wait_seconds * 1.1)
+            return StepOutcome(
+                action=f"recruit_{fkey}",
+                clicked_template="btn_recruit",
+                click_point=pt,
+            )
+
+        self.recruit_done_this_round = True
+        if self.recruited_friends_this_round:
+            logger.info(
+                "Recruit teman selesai (%s); lanjut memilih misi.",
+                ", ".join(sorted(self.recruited_friends_this_round)),
+            )
+        return None
+
+    def _handle_forest_walk_right(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+        tmpl_name: str,
+        desc: str,
+        action_label: str,
+    ) -> StepOutcome | None:
+        """Click to the right on the forest canvas so the character walks up and starts the encounter."""
+        if self.in_battle:
+            return None
+        npc = self._inspect(tmpl_name, frame, ox, oy)
+        if not (npc and npc.matched):
+            return None
+        self.unknown_since = None
+        if self.last_nav_click_name == tmpl_name and (now - self.last_nav_click_at) < 0.55:
+            self.inputs.sleep(self.config.poll_interval_seconds)
+            return StepOutcome(action="debounce_nav")
+        assert npc.center is not None
+        cx, cy = npc.center
+        attempt = self._forest_walk_attempts % 3
+        self._forest_walk_attempts += 1
+        if attempt == 0:
+            # Click directly on the enemy/dog first (works even if character is to its right/bottom-right)
+            walk_x = cx
+            walk_y = cy + 4
+        elif attempt == 1:
+            walk_x = min(ox + frame.shape[1] - 60, cx + 65)
+            walk_y = cy + 4
+        else:
+            walk_x = max(ox + 60, cx - 65)
+            walk_y = cy + 4
+        walk_y = max(oy + 80, min(oy + frame.shape[0] - 90, walk_y))
+        walk_target = MatchResult(
+            name=npc.name,
+            matched=True,
+            score=npc.score,
+            box=(walk_x - 8, walk_y - 8, 16, 16),
+            center=(walk_x, walk_y),
+            reason=npc.reason,
+        )
+        pt = self._perform_click(walk_target, desc, unhover=True)
+        self.last_nav_click_name = tmpl_name
+        self.last_nav_click_at = self.clock()
+        self.inputs.sleep(self.config.post_action_wait_seconds)
+        return StepOutcome(action=action_label, clicked_template=tmpl_name, click_point=pt)
+
+    def _handle_story_continue(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Click story cutscene 'click anywhere to continue' banner rapidly with short debounce."""
+        cont = self._inspect("banner_click_continue", frame, ox, oy)
+        if not (cont and cont.matched):
+            return None
+        self.unknown_since = None
+        fast_story = self.config.mission_mode in ("blacksmith_trouble", "rock_village")
+        cont_debounce = 0.06 if fast_story else 0.12
+        if self.last_nav_click_name == "banner_click_continue" and (now - self.last_nav_click_at) < cont_debounce:
+            self.inputs.sleep(self.config.poll_interval_seconds)
+            return StepOutcome(action="debounce_nav")
+        pt = self._perform_click(cont, "klik layar cerita ('click anywhere to continue')")
+        self.last_nav_click_name = "banner_click_continue"
+        self.last_nav_click_at = self.clock()
+        self.inputs.sleep(self.config.post_action_wait_seconds * 0.35)
+        return StepOutcome(
+            action="click_story_continue",
+            clicked_template="banner_click_continue",
+            click_point=pt,
+        )
+
+    def _trigger_browser_reload(
+        self,
+        now: float,
+        *,
+        reason: str,
+        is_recovery: bool = False,
+        frame: np.ndarray | None = None,
+    ) -> bool:
+        """Safely reload browser tab via CDP backend and reset per-round states."""
+        reload_fn = getattr(self.screen, "reload", None)
+        if not callable(reload_fn):
+            logger.debug("Reload dilewati karena backend layar tidak mendukung Page.reload.")
+            return False
+        if not bool(reload_fn()):
+            return False
+
+        self._reset_battle_state()
+        self._reset_recruit_state()
+        self.in_assassins_boss_wave = False
+        self.left_main_menu = False
+        self.unknown_since = None
+        self.last_nav_click_name = None
+        self.last_nav_click_at = 0.0
+        self._forest_walk_attempts = 0
+        self._repeat_click_name = None
+        self._repeat_click_count = 0
+        self._repeat_click_since = now
+        self.last_browser_refresh_at = now
+        self.last_activity_at = now
+        self.last_real_progress_at = now
+        self.last_discord_alert_at = 0.0
+        self.last_activity_desc = reason
+        if is_recovery:
+            self.auto_recoveries_count += 1
+        else:
+            self.browser_refreshes_count += 1
+
+        logger.info("%s — menunggu game termuat ulang...", reason)
+        if not self.dry_run and self.config.discord_webhook_url:
+            title = "🛠️ Auto-Recovery Browser" if is_recovery else "🔄 Auto-Refresh Browser"
+            color = 0xF97316 if is_recovery else 0x06B6D4
+            send_discord_webhook_async(
+                self.config.discord_webhook_url,
+                title=title,
+                description=(
+                    f"**Misi:** {self.config.mission_name}\n"
+                    f"**Misi Selesai:** {self.runs_completed}\n"
+                    f"**Detail:** {reason}\n"
+                    "**Tindakan:** Tab browser di-refresh otomatis, memilih karakter lalu melanjutkan misi."
+                ),
+                color=color,
+                frame_bgr=frame if is_recovery else None,
+            )
+        self.inputs.sleep(1.5)
+        return True
+
+    def step(self) -> StepOutcome:
+        """Evaluate the current screen once and execute at most one state transition."""
+        if self.controller is not None:
+            if self.controller.stop_requested:
+                self.stop_reason = StopReason.USER_INTERRUPTED
+                return StepOutcome(action="stop", stop_reason=self.stop_reason)
+            if self.controller.is_paused:
+                return StepOutcome(action="paused")
+        elif self.emergency_stop_fn and self.emergency_stop_fn():
+            self.stop_reason = StopReason.USER_INTERRUPTED
+            return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+        now = self.clock()
+        if (
+            not self.dry_run
+            and self.config.max_session_minutes is not None
+            and self.config.max_session_minutes > 0
+            and (now - self.session_started_at) >= self.config.max_session_minutes * 60.0
+        ):
+            logger.info(
+                "Batas durasi sesi %.0f menit tercapai. Bot berhenti otomatis.",
+                self.config.max_session_minutes,
+            )
+            self.stop_reason = StopReason.SESSION_TIME_REACHED
+            return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+        frame, ox, oy = self.screen.grab(self.config.game_region)
+
+        # 0. Periodic HUD Level/XP scan + Auto-Switch Mission + Auto-Stop at Target Level
+        self.progress.mission_mode = self.config.mission_mode
+        self.progress.target_level = self.config.target_level
+        if (now - self._last_hud_scan_at) >= 4.0:
+            self._last_hud_scan_at = now
+            hud_stats = read_hud_xp_and_level(
+                frame,
+                ox,
+                oy,
+                self.matcher,
+                self.templates.get("hud_cp_icon"),
+            )
+            if hud_stats is not None:
+                if (
+                    self.progress.current_level is not None
+                    and abs(hud_stats.level - self.progress.current_level) > 2
+                ):
+                    logger.warning(
+                        "Pembacaan level anomali diabaikan: Lv %d (sebelumnya Lv %d).",
+                        hud_stats.level,
+                        self.progress.current_level,
+                    )
+                    hud_stats = None
+            if hud_stats is not None:
+                self.progress.update_hud_stats(hud_stats)
+                if (
+                    self.config.auto_switch_mission_enabled
+                    and not self.in_battle
+                    and hud_stats.level >= self.config.auto_switch_at_level
+                    and self.config.mission_mode != self.config.auto_switch_to_mission
+                ):
+                    new_mode = self.config.auto_switch_to_mission
+                    new_name = MISSION_MODE_LABELS.get(new_mode, new_mode)
+                    self.config.mission_mode = new_mode
+                    self.config.mission_name = new_name
+                    self.progress.mission_mode = new_mode
+                    logger.info(
+                        "Level %d tercapai — otomatis pindah misi ke %s (%s).",
+                        hud_stats.level,
+                        new_name,
+                        new_mode,
+                    )
+                    if self.on_mission_switched is not None:
+                        try:
+                            self.on_mission_switched(new_mode, new_name)
+                        except Exception:
+                            pass
+                    if not self.dry_run and self.config.discord_webhook_url:
+                        send_discord_webhook_async(
+                            self.config.discord_webhook_url,
+                            title=f"🎯 Auto-Switch Misi (Lv {hud_stats.level})",
+                            description=(
+                                f"**Username:** `{self.config.character_name}`\n"
+                                f"**Misi Baru:** {new_name}\n"
+                                f"**Syarat:** Level >= {self.config.auto_switch_at_level}"
+                            ),
+                            color=0xA855F7,
+                        )
+                if (
+                    not self.dry_run
+                    and self.config.target_level is not None
+                    and hud_stats.level >= self.config.target_level
+                ):
+                    logger.info(
+                        "Target Level %d tercapai (Level saat ini: %d)! Bot berhenti otomatis.",
+                        self.config.target_level,
+                        hud_stats.level,
+                    )
+                    self.stop_reason = StopReason.TARGET_LEVEL_REACHED
+                    return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+        # 0b. Discord inactivity watchdog (alert if no new click/activity for >= discord_inactivity_seconds)
+        if (
+            not self.dry_run
+            and self.config.discord_webhook_url
+            and (now - self.last_activity_at) >= self.config.discord_inactivity_seconds
+            and (self.last_discord_alert_at == 0.0 or (now - self.last_discord_alert_at) >= 120.0)
+        ):
+            idle_sec = int(now - self.last_activity_at)
+            self.last_discord_alert_at = now
+            logger.warning(
+                "Tidak ada aktivitas baru selama %ds (terakhir: %s). Mengirim notifikasi Discord...",
+                idle_sec,
+                self.last_activity_desc,
+            )
+            send_discord_webhook_async(
+                self.config.discord_webhook_url,
+                title=f"⚠️ Macro Stuck ({idle_sec} detik tanpa aktivitas)",
+                description=(
+                    f"**Misi:** {self.config.mission_name}\n"
+                    f"**Misi Selesai:** {self.runs_completed}\n"
+                    f"**Aksi Terakhir:** `{self.last_activity_desc}`\n"
+                    f"**Status:** Tidak ada klik/log baru selama {idle_sec} detik. Cek layar game!"
+                ),
+                color=0xF59E0B,
+                frame_bgr=frame,
+            )
+
+        # 0c. Periodic Discord character status report (Username, Level, XP, XP/jam, Target & ETA)
+        if (
+            not self.dry_run
+            and self.config.discord_webhook_url
+            and self.config.discord_report_interval_seconds > 0.0
+            and (now - self.last_discord_report_at) >= self.config.discord_report_interval_seconds
+        ):
+            self.last_discord_report_at = now
+            snap = self.progress.snapshot()
+            lv_str = f"Lv {snap.current_level}" if snap.current_level is not None else "Belum terbaca"
+            if snap.current_xp is not None and snap.max_xp is not None and snap.max_xp > 0:
+                pct = (snap.current_xp / float(snap.max_xp)) * 100.0
+                xp_str = f"{snap.current_xp:,} / {snap.max_xp:,} ({pct:.1f}%)"
+            else:
+                xp_str = "Belum terbaca"
+            if snap.target_level is not None:
+                if snap.missions_to_target is not None:
+                    eta_str = format_duration_short(snap.eta_seconds)
+                    target_str = f"Lv {snap.target_level} — ~{snap.missions_to_target} misi lagi (ETA: {eta_str})"
+                else:
+                    target_str = f"Lv {snap.target_level} (menghitung...)"
+            else:
+                target_str = "Tidak diset"
+            avg_str = format_duration_short(snap.avg_run_seconds)
+            xp_hr_str = f"{int(round(snap.xp_per_hour)):,}" if snap.xp_per_hour is not None else "--"
+            gold_hr_str = f"{int(round(snap.gold_per_hour)):,}" if snap.gold_per_hour is not None else "--"
+            interval_min = max(1, int(round(self.config.discord_report_interval_seconds / 60.0)))
+            send_discord_webhook_async(
+                self.config.discord_webhook_url,
+                title=f"📊 Laporan Karakter (Tiap {interval_min} Menit)",
+                description=(
+                    f"**Username:** `{self.config.character_name}`\n"
+                    f"**Level:** {lv_str}\n"
+                    f"**EXP:** {xp_str}\n"
+                    f"**Kecepatan:** ~{xp_hr_str} XP/jam | ~{gold_hr_str} Gold/jam\n"
+                    f"**Total Sesi:** +{snap.total_xp_gained:,} XP | +{snap.total_gold_gained:,} Gold ({format_duration_short(snap.session_elapsed_seconds)})\n"
+                    f"**Target Level:** {target_str}\n"
+                    f"**Misi:** {self.config.mission_name} (Selesai: {self.runs_completed} | Rata-rata: {avg_str})"
+                ),
+                color=0x38BDF8,
+            )
+
+        # 1. Hard safety checks
+        captcha = self._inspect("popup_captcha", frame, ox, oy)
+        if captcha and captcha.matched:
+            logger.error("Verifikasi manusia / CAPTCHA terdeteksi! Bot berhenti demi keamanan.")
+            self.stop_reason = StopReason.CAPTCHA_DETECTED
+            return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+        defeat = self._inspect("popup_defeat", frame, ox, oy)
+        if defeat and defeat.matched:
+            logger.error("Layar kekalahan (Defeat) terdeteksi. Bot berhenti.")
+            self.stop_reason = StopReason.DEFEAT_DETECTED
+            return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+        # 1a. Auto-Recovery on prolonged stuck / repeat-click loop (runs only AFTER CAPTCHA/Defeat safety checks)
+        repeat_stuck = (
+            not self.in_battle
+            and self._repeat_click_name is not None
+            and self._repeat_click_name != "banner_click_continue"
+            and self._repeat_click_count >= 20
+            and (now - self._repeat_click_since) >= min(45.0, self.config.auto_recover_stuck_seconds)
+        )
+        no_progress_stuck = (
+            not self.in_battle
+            and (now - self.last_real_progress_at) >= self.config.auto_recover_stuck_seconds
+        )
+        idle_stuck = (now - self.last_activity_at) >= self.config.auto_recover_stuck_seconds
+        if (
+            not self.dry_run
+            and self.config.auto_recover_stuck_seconds > 0
+            and (idle_stuck or repeat_stuck or no_progress_stuck)
+            and (self.last_recovery_at == 0.0 or (now - self.last_recovery_at) >= 120.0)
+        ):
+            self.last_recovery_at = now
+            if repeat_stuck:
+                stuck_sec = int(now - self._repeat_click_since)
+                reason_txt = (
+                    f"Auto-Recovery stuck klik berulang {self._repeat_click_count}x "
+                    f"`{self._repeat_click_name}` selama {stuck_sec} detik"
+                )
+            elif no_progress_stuck and not idle_stuck:
+                stuck_sec = int(now - self.last_real_progress_at)
+                reason_txt = f"Auto-Recovery tidak ada progres nyata selama {stuck_sec} detik (terakhir: {self.last_activity_desc})"
+            else:
+                stuck_sec = int(now - self.last_activity_at)
+                reason_txt = f"Auto-Recovery stuck {stuck_sec} detik (terakhir: {self.last_activity_desc})"
+            if self._trigger_browser_reload(
+                now,
+                reason=reason_txt,
+                is_recovery=True,
+                frame=frame,
+            ):
+                return StepOutcome(action="auto_recover_reload")
+
+        battle_ref = (
+            self.last_battle_activity_at
+            if self.last_battle_activity_at is not None
+            else self.battle_started_at
+        )
+        if (
+            self.in_battle
+            and self.config.max_battle_seconds is not None
+            and battle_ref is not None
+            and (now - battle_ref) > self.config.max_battle_seconds
+        ):
+            logger.error(
+                "Pertarungan tidak ada progres selama %.0fs. Menghentikan bot.",
+                self.config.max_battle_seconds,
+            )
+            self._maybe_save_debug(frame, ox, oy, "debug_battle_timeout.png")
+            self.stop_reason = StopReason.BATTLE_TIMEOUT
+            return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+        # 1b. Dismiss 'You cannot recruit new teammate...' popup immediately if visible
+        cannot_recruit_outcome = self._handle_cannot_recruit_popup(now, frame, ox, oy)
+        if cannot_recruit_outcome is not None:
+            return cannot_recruit_outcome
+
+        # 1c. 'Mission Success!' screen (always handled regardless of mission_mode) & Grade A 'Victory!' popup
+        suc_banner = self._inspect("mission_success_banner", frame, ox, oy)
+        suc_ok_direct = self._inspect("btn_mission_success_ok", frame, ox, oy)
+        mission_success_hit = bool(
+            (suc_banner and suc_banner.matched)
+            or (not self.in_battle and suc_ok_direct and suc_ok_direct.matched and suc_ok_direct.score >= 0.85)
+        )
+        if mission_success_hit:
+            self.unknown_since = None
+            if self.last_nav_click_name == "btn_mission_success_ok" and (now - self.last_nav_click_at) < 0.45:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="debounce_nav")
+            for ok_name in ("btn_mission_success_ok", "btn_mission_victory_ok", "btn_level_up_ok"):
+                ok_btn = suc_ok_direct if ok_name == "btn_mission_success_ok" else self._inspect(ok_name, frame, ox, oy)
+                if ok_btn and ok_btn.matched:
+                    self._reset_battle_state()
+                    self.in_assassins_boss_wave = False
+                    self._reset_recruit_state()
+                    pt = self._perform_click(
+                        ok_btn,
+                        "centang hijau 'Mission Success!'",
+                        unhover=True,
+                    )
+                    self.last_nav_click_name = "btn_mission_success_ok"
+                    self.last_nav_click_at = self.clock()
+                    if not self.dry_run and not self.run_counted_this_cycle:
+                        self.runs_completed += 1
+                        self.run_counted_this_cycle = True
+                        dur = (now - self.current_run_started_at) if self.current_run_started_at is not None else None
+                        self.current_run_started_at = None
+                        self.progress.record_mission_completed(self.config.mission_mode, dur)
+                        self._last_hud_scan_at = 0.0
+                        logger.info(
+                            "Misi #%d selesai (%s).",
+                            self.runs_completed,
+                            self.config.mission_name,
+                        )
+                    if (
+                        not self.dry_run
+                        and self.config.max_runs is not None
+                        and self.runs_completed >= self.config.max_runs
+                    ):
+                        self.stop_reason = StopReason.MAX_RUNS_REACHED
+                        logger.info("Target %d putaran tercapai. Bot selesai.", self.config.max_runs)
+                        return StepOutcome(
+                            action="mission_success_and_stop",
+                            clicked_template=ok_name,
+                            click_point=pt,
+                            stop_reason=self.stop_reason,
+                        )
+                    self.inputs.sleep(self.config.post_action_wait_seconds)
+                    return StepOutcome(
+                        action="click_mission_success_ok",
+                        clicked_template=ok_name,
+                        click_point=pt,
+                    )
+
+        if self.config.mission_mode in GRADE_A_MISSION_MODES:
+            vic_banner = self._inspect("mission_victory_banner", frame, ox, oy)
+            if vic_banner and vic_banner.matched:
+                self.unknown_since = None
+                if self.last_nav_click_name == "btn_mission_victory_ok" and (now - self.last_nav_click_at) < 0.35:
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="debounce_nav")
+                for ok_name in ("btn_mission_victory_ok", "btn_mission_confirm_ok", "btn_level_up_ok"):
+                    ok_btn = self._inspect(ok_name, frame, ox, oy)
+                    if ok_btn and ok_btn.matched:
+                        self._reset_battle_state()
+                        pt = self._perform_click(ok_btn, "centang hijau kotak Victory!")
+                        self.last_nav_click_name = "btn_mission_victory_ok"
+                        self.last_nav_click_at = self.clock()
+                        self.inputs.sleep(self.config.post_action_wait_seconds)
+                        return StepOutcome(
+                            action="click_mission_victory_ok",
+                            clicked_template=ok_name,
+                            click_point=pt,
+                        )
+
+        # 1d. Fast-path story cutscene ('click anywhere to continue') before scanning all 12 combat templates
+        checked_story_early = False
+        if (
+            self.config.mission_mode in GRADE_A_MISSION_MODES
+            and not self.in_battle
+        ):
+            checked_story_early = True
+            story_outcome = self._handle_story_continue(now, frame, ox, oy)
+            if story_outcome is not None:
+                return story_outcome
+
+        # 2. Post-battle popups, Level Up (click repeatedly until menu returns), & Step 9 Victory Red 'X'
+        for post_name, desc, wait_scale in (
+            ("btn_level_up_ok", "centang hijau Level Up", 0.65),
+            ("level_up_banner", "notifikasi Level Up (klik sampai menu)", 0.65),
+            ("btn_victory_claim", "klaim hadiah sebelum tutup", 1.0),
+        ):
+            res = self._inspect(post_name, frame, ox, oy)
+            if res and res.matched:
+                self.unknown_since = None
+                pt = self._perform_click(res, desc)
+                self.inputs.sleep(self.config.post_action_wait_seconds * wait_scale)
+                return StepOutcome(action="click_post", clicked_template=post_name, click_point=pt)
+
+        # Guard: only treat red 'X' as Victory Close when we actually entered battle!
+        if self.in_battle:
+            win_close = self._inspect("btn_win_close", frame, ox, oy)
+            if win_close and win_close.matched:
+                self.unknown_since = None
+                self._reset_battle_state()
+                self._reset_recruit_state()
+                pt = self._perform_click(win_close, "tutup layar menang (X)")
+                if not self.dry_run and not self.run_counted_this_cycle:
+                    self.runs_completed += 1
+                    self.run_counted_this_cycle = True
+                    dur = (now - self.current_run_started_at) if self.current_run_started_at is not None else None
+                    self.current_run_started_at = None
+                    self.progress.record_mission_completed(self.config.mission_mode, dur)
+                    self._last_hud_scan_at = 0.0
+                    logger.info(
+                        "Misi #%d selesai (%s).",
+                        self.runs_completed,
+                        self.config.mission_name,
+                    )
+                if (
+                    not self.dry_run
+                    and self.config.max_runs is not None
+                    and self.runs_completed >= self.config.max_runs
+                ):
+                    self.stop_reason = StopReason.MAX_RUNS_REACHED
+                    logger.info("Target %d putaran tercapai. Bot selesai.", self.config.max_runs)
+                    return StepOutcome(
+                        action="win_close_and_stop",
+                        clicked_template="btn_win_close",
+                        click_point=pt,
+                        stop_reason=self.stop_reason,
+                    )
+                self.inputs.sleep(self.config.post_action_wait_seconds)
+                return StepOutcome(
+                    action="click_win_close",
+                    clicked_template="btn_win_close",
+                    click_point=pt,
+                )
+
+        # 3. Combat turn handling (Steps 6, 7, 8)
+        combat_outcome = self._handle_combat_turn(now, frame, ox, oy)
+        if combat_outcome is not None:
+            return combat_outcome
+
+        # 4 & 5. Mission-specific pre-battle navigation
+        if self.config.mission_mode in GRADE_A_MISSION_MODES:
+            is_blacksmith = self.config.mission_mode == "blacksmith_trouble"
+            is_rock_village = self.config.mission_mode == "rock_village"
+
+            # 4a. Story cutscene ('click anywhere to continue') — fallback when in_battle was True
+            if not checked_story_early:
+                story_outcome = self._handle_story_continue(now, frame, ox, oy)
+                if story_outcome is not None:
+                    return story_outcome
+
+            # 4b. Forest walk-right encounter
+            if is_blacksmith:
+                dog_outcome = self._handle_forest_walk_right(
+                    now,
+                    frame,
+                    ox,
+                    oy,
+                    "npc_battle_dog",
+                    "jalan ke kanan canvas arah anjing (Blacksmith's Trouble)",
+                    "click_npc_battle_dog",
+                )
+                if dog_outcome is not None:
+                    return dog_outcome
+            elif is_rock_village:
+                for rock_tmpl, rock_desc, rock_act in (
+                    ("npc_rock_red", "jalan mendekati musuh merah (Request from the Rock Village)", "click_npc_rock_red"),
+                    ("npc_rock_brown", "jalan mendekati musuh coklat (Request from the Rock Village)", "click_npc_rock_brown"),
+                ):
+                    rock_outcome = self._handle_forest_walk_right(
+                        now, frame, ox, oy, rock_tmpl, rock_desc, rock_act
+                    )
+                    if rock_outcome is not None:
+                        return rock_outcome
+            else:
+                npc_outcome = self._handle_forest_walk_right(
+                    now,
+                    frame,
+                    ox,
+                    oy,
+                    "npc_assassin_leader_purple",
+                    "jalan ke kanan canvas (babak terakhir)",
+                    "click_npc_assassin_leader",
+                )
+                if npc_outcome is not None:
+                    self.in_assassins_boss_wave = True
+                    return npc_outcome
+
+            # 4c. Mission Detail confirmation popup -> click green checkmark OK
+            confirm_ready = False
+            target_row_tmpl = "mission_rock_village" if is_rock_village else "mission_blacksmith_trouble"
+            if not is_blacksmith and not is_rock_village:
+                confirm_txt = self._inspect("mission_assassins_confirm", frame, ox, oy)
+                confirm_ready = bool(confirm_txt and confirm_txt.matched)
+            elif not self.in_battle:
+                ok_cand = self._inspect("btn_mission_confirm_ok", frame, ox, oy)
+                if ok_cand and ok_cand.matched:
+                    next_arrow = self._inspect("btn_mission_next_page", frame, ox, oy)
+                    target_row = self._inspect(target_row_tmpl, frame, ox, oy)
+                    grade_btn = self._inspect("btn_grade_a_mission", frame, ox, oy)
+                    confirm_ready = not (
+                        (next_arrow and next_arrow.matched)
+                        or (target_row and target_row.matched)
+                        or (grade_btn and grade_btn.matched)
+                    )
+
+            if confirm_ready:
+                self.unknown_since = None
+                if self.last_nav_click_name == "btn_mission_confirm_ok" and (now - self.last_nav_click_at) < 0.45:
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="debounce_nav")
+                confirm_meta = {
+                    "blacksmith_trouble": ("mulai misi 'Blacksmith's Trouble' (centang hijau)", "confirm_blacksmith_trouble"),
+                    "rock_village": ("mulai misi 'Request from the Rock Village' (centang hijau)", "confirm_rock_village"),
+                    "assassins_plot": ("mulai misi 'The Assassins' Plot' (centang hijau)", "confirm_assassins_plot"),
+                }
+                confirm_desc, confirm_action = confirm_meta[self.config.mission_mode]
+                for ok_name in ("btn_mission_confirm_ok", "btn_mission_victory_ok", "btn_level_up_ok"):
+                    ok_btn = self._inspect(ok_name, frame, ox, oy)
+                    if ok_btn and ok_btn.matched:
+                        pt = self._perform_click(ok_btn, confirm_desc)
+                        self.in_assassins_boss_wave = False
+                        self.last_nav_click_name = "btn_mission_confirm_ok"
+                        self.last_nav_click_at = self.clock()
+                        self.inputs.sleep(self.config.post_action_wait_seconds)
+                        return StepOutcome(
+                            action=confirm_action,
+                            clicked_template=ok_name,
+                            click_point=pt,
+                        )
+
+            # 4d. Grade A Mission navigation + Main Menu + Select Character
+            target_mission_map = {
+                "blacksmith_trouble": ("mission_blacksmith_trouble", "pilih misi 'Blacksmith's Trouble'", "select_blacksmith_trouble"),
+                "rock_village": ("mission_rock_village", "pilih misi 'Request from the Rock Village'", "select_rock_village"),
+                "assassins_plot": ("mission_assassins_plot", "pilih misi 'The Assassins' Plot'", "select_assassins_plot"),
+            }
+            nav_entries: list[tuple[str, str, str]] = [target_mission_map[self.config.mission_mode]]
+            if not is_rock_village:
+                nav_entries.append(("btn_mission_next_page", "panah kanan daftar misi (halaman berikutnya)", "mission_next_page"))
+            nav_entries.extend([
+                ("btn_grade_a_mission", "buka daftar Grade A Mission", "click_grade_a_mission"),
+                ("btn_mission_room", "buka gedung Mission Room di desa utama", "click_mission_room"),
+                ("btn_char_play", "masuk desa dengan karakter (Play)", "click_char_play"),
+                ("char_edgaar", "pilih karakter 'edgaar'", "select_char_edgaar"),
+                ("char_slot_level", "pilih karakter pertama (Select Character)", "select_char_slot"),
+            ])
+            for nav_name, desc, action_label in nav_entries:
+                res = self._inspect(nav_name, frame, ox, oy)
+                if not (res and res.matched):
+                    continue
+
+                if nav_name == "btn_mission_room":
+                    if self.left_main_menu:
+                        self.left_main_menu = False
+                        self._reset_recruit_state()
+                        if not self.dry_run and not self.run_counted_this_cycle and self.current_run_started_at is not None:
+                            self.runs_completed += 1
+                            self.run_counted_this_cycle = True
+                            dur = now - self.current_run_started_at
+                            self.current_run_started_at = None
+                            self.progress.record_mission_completed(self.config.mission_mode, dur)
+                            self._last_hud_scan_at = 0.0
+                            logger.info("Misi #%d selesai (kembali ke desa).", self.runs_completed)
+                    if (
+                        not self.dry_run
+                        and self.config.auto_refresh_minutes > 0
+                        and (now - self.last_browser_refresh_at) >= self.config.auto_refresh_minutes * 60.0
+                    ):
+                        if self._trigger_browser_reload(
+                            now,
+                            reason=f"Auto-Refresh berkala ({self.config.auto_refresh_minutes:g} menit) di sela misi",
+                            is_recovery=False,
+                            frame=frame,
+                        ):
+                            return StepOutcome(action="auto_refresh_reload")
+                    recruit_outcome = self._handle_friend_recruit(now, frame, ox, oy)
+                    if recruit_outcome is not None:
+                        return recruit_outcome
+
+                self.unknown_since = None
+                debounce_sec = 0.8 if nav_name == "btn_char_play" else (0.18 if nav_name == "btn_mission_next_page" else 0.25)
+                if self.last_nav_click_name == nav_name and (now - self.last_nav_click_at) < debounce_sec:
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="debounce_nav")
+
+                if nav_name == "btn_mission_room":
+                    self.in_assassins_boss_wave = False
+                    self.run_counted_this_cycle = False
+                    if self.current_run_started_at is None:
+                        self.current_run_started_at = now
+                if nav_name in ("btn_grade_a_mission", "mission_assassins_plot", "mission_blacksmith_trouble", "mission_rock_village"):
+                    self.recruit_done_this_round = True
+                    self.left_main_menu = True
+                if nav_name == "btn_char_play":
+                    self.left_main_menu = False
+                    self._reset_recruit_state()
+
+                pt = self._perform_click(
+                    res,
+                    desc,
+                    unhover=(nav_name == "btn_mission_next_page"),
+                )
+                self.last_nav_click_name = nav_name
+                self.last_nav_click_at = self.clock()
+                self.inputs.sleep(self.config.post_action_wait_seconds)
+                return StepOutcome(action=action_label, clicked_template=nav_name, click_point=pt)
+        else:
+            # 4. Step 3: Heart check & 30-Token refill before entering battle
+            heart_outcome = self._handle_heart_refill(now, frame, ox, oy)
+            if heart_outcome is not None:
+                return heart_outcome
+
+            # 5. Pre-battle navigation (Steps 4, 5, 2, 1)
+            if not self.pumpkin_selected_this_round:
+                pumpkin = self._inspect("enemy_pumpkin", frame, ox, oy)
+                if pumpkin and pumpkin.matched:
+                    self.unknown_since = None
+                    if self.last_nav_click_name == "enemy_pumpkin" and (now - self.last_nav_click_at) < 0.40:
+                        self.inputs.sleep(self.config.poll_interval_seconds)
+                        return StepOutcome(action="debounce_nav")
+                    pt = self._perform_click(pumpkin, "pilih musuh Labu (Pumpkin)")
+                    self.pumpkin_selected_this_round = True
+                    self.last_nav_click_name = "enemy_pumpkin"
+                    self.last_nav_click_at = self.clock()
+                    self.inputs.sleep(self.config.post_action_wait_seconds)
+                    return StepOutcome(
+                        action="select_pumpkin",
+                        clicked_template="enemy_pumpkin",
+                        click_point=pt,
+                    )
+
+            for nav_name, desc, action_label in (
+                ("btn_battle_green", "mulai battle melawan Labu (Hijau)", "click_battle_green"),
+                ("btn_battle_orange", "masuk halaman boss (Battle Oranye)", "click_battle_orange"),
+                ("btn_event_turkey", "buka misi event Turkey di menu kiri", "click_event_turkey"),
+                ("btn_char_play", "masuk desa dengan karakter (Play)", "click_char_play"),
+                ("char_edgaar", "pilih karakter 'edgaar'", "select_char_edgaar"),
+                ("char_slot_level", "pilih karakter pertama (Select Character)", "select_char_slot"),
+            ):
+                res = self._inspect(nav_name, frame, ox, oy)
+                if not (res and res.matched):
+                    continue
+
+                if nav_name == "btn_event_turkey":
+                    if self.left_main_menu:
+                        self.left_main_menu = False
+                        self._reset_recruit_state()
+                        if not self.dry_run and not self.run_counted_this_cycle and self.current_run_started_at is not None:
+                            self.runs_completed += 1
+                            self.run_counted_this_cycle = True
+                            dur = now - self.current_run_started_at
+                            self.current_run_started_at = None
+                            self.progress.record_mission_completed(self.config.mission_mode, dur)
+                            self._last_hud_scan_at = 0.0
+                            logger.info("Misi #%d selesai (kembali ke desa).", self.runs_completed)
+                    if (
+                        not self.dry_run
+                        and self.config.auto_refresh_minutes > 0
+                        and (now - self.last_browser_refresh_at) >= self.config.auto_refresh_minutes * 60.0
+                    ):
+                        if self._trigger_browser_reload(
+                            now,
+                            reason=f"Auto-Refresh berkala ({self.config.auto_refresh_minutes:g} menit) di sela misi",
+                            is_recovery=False,
+                            frame=frame,
+                        ):
+                            return StepOutcome(action="auto_refresh_reload")
+                    recruit_outcome = self._handle_friend_recruit(now, frame, ox, oy)
+                    if recruit_outcome is not None:
+                        return recruit_outcome
+
+                self.unknown_since = None
+                debounce_sec = 0.8 if nav_name == "btn_char_play" else 0.25
+                if self.last_nav_click_name == nav_name and (now - self.last_nav_click_at) < debounce_sec:
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="debounce_nav")
+
+                if nav_name in ("btn_battle_orange", "btn_event_turkey"):
+                    self.pumpkin_selected_this_round = False
+                if nav_name == "btn_event_turkey":
+                    self.run_counted_this_cycle = False
+                    if self.current_run_started_at is None:
+                        self.current_run_started_at = now
+                if nav_name in ("btn_battle_orange", "btn_battle_green"):
+                    self.recruit_done_this_round = True
+                    self.left_main_menu = True
+                if nav_name == "btn_char_play":
+                    self.left_main_menu = False
+                    self._reset_recruit_state()
+
+                pt = self._perform_click(
+                    res,
+                    desc,
+                    unhover=(nav_name == "btn_mission_next_page"),
+                )
+                self.last_nav_click_name = nav_name
+                self.last_nav_click_at = self.clock()
+                self.inputs.sleep(self.config.post_action_wait_seconds)
+                return StepOutcome(action=action_label, clicked_template=nav_name, click_point=pt)
+
+        # 6. Auto-Login fallback (PLAY NOW! -> clear/fill username & password -> LOGIN) + unknown timeout
+        if (
+            not self.in_battle
+            and not self.dry_run
+            and self.config.auto_login_enabled
+            and (now - self._last_login_check_at) >= 2.5
+        ):
+            self._last_login_check_at = now
+            login_fn = getattr(self.screen, "try_auto_login", None)
+            if callable(login_fn):
+                login_res = str(login_fn(self.config.login_username, self.config.login_password) or "none")
+                if login_res == "clicked_play_now":
+                    self.unknown_since = None
+                    self.last_activity_at = now
+                    self.last_real_progress_at = now
+                    self.last_activity_desc = "Auto-Login: klik PLAY NOW!"
+                    logger.info("Halaman awal terdeteksi — klik tombol PLAY NOW! menuju menu Login.")
+                    self.inputs.sleep(1.5)
+                    return StepOutcome(action="click_play_now")
+                if login_res == "submitted_login":
+                    self.unknown_since = None
+                    self.last_activity_at = now
+                    self.last_real_progress_at = now
+                    self.last_activity_desc = f"Auto-Login ({self.config.login_username})"
+                    logger.info("Halaman Login terdeteksi — mengisi username '%s' & password lalu klik LOGIN.", self.config.login_username)
+                    if self.config.discord_webhook_url:
+                        send_discord_webhook_async(
+                            self.config.discord_webhook_url,
+                            title="🔐 Auto-Login Dikirim",
+                            description=f"**Username:** `{self.config.login_username}`\nMengisi form login otomatis & masuk ke game...",
+                            color=0x22C55E,
+                        )
+                    self.inputs.sleep(3.0)
+                    return StepOutcome(action="auto_login_submitted")
+                if login_res == "login_form_no_credentials" and (now - self._warned_missing_login_creds_at) >= 60.0:
+                    self._warned_missing_login_creds_at = now
+                    logger.warning(
+                        "Halaman Login terdeteksi tetapi Username/Password belum diisi! Isi di HUD atau kirim '!login <user> <pass>' di Discord."
+                    )
+
+        if self.unknown_since is None:
+            self.unknown_since = now
+        elif (
+            self.config.max_unknown_seconds is not None
+            and (now - self.unknown_since) > self.config.max_unknown_seconds
+        ):
+            logger.error(
+                "Layar tidak dikenali selama %.0fs. Menghentikan bot agar aman.",
+                self.config.max_unknown_seconds,
+            )
+            self._maybe_save_debug(frame, ox, oy, "debug_unknown_timeout.png")
+            self.stop_reason = StopReason.UNKNOWN_TIMEOUT
+            return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+        self.inputs.sleep(self.config.poll_interval_seconds)
+        return StepOutcome(action="wait_animation_or_load")
+
+    def run_forever(self, *, max_seconds: float | None = None) -> StopReason:
+        """Run the state machine loop until completion, stop condition, or KeyboardInterrupt."""
+        started_at = self.clock()
+        target_str = f"{self.config.max_runs} putaran" if self.config.max_runs is not None else "Tanpa Batas"
+        logger.info(
+            "Memulai Smart Macro '%s' (target=%s, mode=%s, prioritas=%s).",
+            self.config.mission_name,
+            target_str,
+            "DRY-RUN" if self.dry_run else "AKTIF",
+            " -> ".join(self.config.combat_priority),
+        )
+        was_paused = False
+        try:
+            while self.stop_reason is None:
+                if self.controller is not None:
+                    if self.controller.is_paused:
+                        was_paused = True
+                    if not self.controller.wait_until_active():
+                        self.stop_reason = StopReason.USER_INTERRUPTED
+                        break
+                    if was_paused:
+                        was_paused = False
+                        self.unknown_since = None
+                        now_resumed = self.clock()
+                        self.last_activity_at = now_resumed
+                        self.last_discord_alert_at = 0.0
+                        if self.in_battle:
+                            self.battle_started_at = now_resumed
+                            self.last_battle_activity_at = now_resumed
+
+                if max_seconds is not None and (self.clock() - started_at) >= max_seconds:
+                    logger.info("Batas waktu sesi %.0fs tercapai.", max_seconds)
+                    self.stop_reason = StopReason.USER_INTERRUPTED
+                    break
+
+                try:
+                    outcome = self.step()
+                except MacroPausedInterrupt:
+                    was_paused = True
+                    continue
+
+                if self.on_step is not None:
+                    try:
+                        self.on_step(outcome, self.runs_completed, self.token_refills_used, self.progress.snapshot())
+                    except TypeError:
+                        self.on_step(outcome, self.runs_completed, self.token_refills_used)
+                if outcome.stop_reason is not None:
+                    if (
+                        not self.dry_run
+                        and self.config.discord_webhook_url
+                        and outcome.stop_reason != StopReason.USER_INTERRUPTED
+                    ):
+                        is_ok = outcome.stop_reason in (
+                            StopReason.MAX_RUNS_REACHED,
+                            StopReason.TARGET_LEVEL_REACHED,
+                            StopReason.SESSION_TIME_REACHED,
+                        )
+                        snap = self.progress.snapshot()
+                        lv_start = f"Lv {snap.start_level}" if snap.start_level is not None else "Lv ?"
+                        lv_now = f"Lv {snap.current_level}" if snap.current_level is not None else "Lv ?"
+                        xp_hr_str = f"{int(round(snap.xp_per_hour)):,}" if snap.xp_per_hour is not None else "--"
+                        send_discord_webhook_async(
+                            self.config.discord_webhook_url,
+                            title=("✅ Macro Selesai & Rekap Sesi" if is_ok else f"🛑 Macro Berhenti ({outcome.stop_reason.value})"),
+                            description=(
+                                f"**Username:** `{self.config.character_name}`\n"
+                                f"**Misi:** {self.config.mission_name}\n"
+                                f"**Misi Selesai:** {self.runs_completed} | **Durasi Sesi:** {format_duration_short(snap.session_elapsed_seconds)}\n"
+                                f"**Level:** {lv_start} → {lv_now}\n"
+                                f"**Total Didapat:** +{snap.total_xp_gained:,} XP | +{snap.total_gold_gained:,} Gold (~{xp_hr_str} XP/jam)\n"
+                                f"**Auto-Refresh / Recovery:** {self.browser_refreshes_count}x / {self.auto_recoveries_count}x\n"
+                                f"**Alasan:** `{outcome.stop_reason.value}`\n"
+                                f"**Aksi Terakhir:** `{self.last_activity_desc}`"
+                            ),
+                            color=(0x22C55E if is_ok else 0xEF4444),
+                        )
+                    break
+        except KeyboardInterrupt:
+            logger.info("Dihentikan oleh pengguna (F10 / STOP / Ctrl+C).")
+            self.stop_reason = StopReason.USER_INTERRUPTED
+        return self.stop_reason or StopReason.USER_INTERRUPTED

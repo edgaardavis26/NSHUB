@@ -1,0 +1,2778 @@
+"""Unit tests for Event Boss vision templates, 10-step state machine, and macro recorder."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.server
+import json
+import random
+import socketserver
+import struct
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from bot.browser_cdp import (
+    CdpBrowserSession,
+    CdpInputBackend,
+    CdpScreenBackend,
+    select_game_page_target,
+)
+from bot.cloud_web import CloudWebServer
+from bot.config import BotConfig, DEFAULT_COMBAT_PRIORITY, GameRegion, MISSION_MODE_LABELS, TemplateSpec, default_templates_dict, load_config, save_config
+from bot.hotkeys import GlobalHotkeyListener, MacroController
+from bot.progress import HudStats, MissionProgressTracker
+from bot.recorder import MacroReplayer, MouseMacroRecorder, RecordedEvent, RecordedMacro
+from bot.runner import BossMissionRunner, MacroPausedInterrupt, StopReason
+from bot.vision import LoadedTemplate, TemplateMatcher, load_template_from_array, load_templates
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+
+
+def make_distinct_patch(
+    height: int,
+    width: int,
+    bgr: tuple[int, int, int],
+    accent_bgr: tuple[int, int, int],
+    pattern: str = "bars",
+) -> np.ndarray:
+    """Create a synthetic high-contrast patch with unique geometry per pattern."""
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+    img[:, :] = bgr
+    cv2.rectangle(img, (2, 2), (width - 3, height - 3), accent_bgr, 2)
+    if pattern == "bars":
+        cv2.rectangle(img, (6, height // 4), (width - 6, height // 2), (240, 240, 240), -1)
+        cv2.rectangle(img, (8, (3 * height) // 5), (width - 8, height - 6), (20, 20, 20), -1)
+    elif pattern == "cross":
+        cv2.line(img, (5, 5), (width - 6, height - 6), (245, 245, 245), 3)
+        cv2.line(img, (width - 6, 5), (5, height - 6), (245, 245, 245), 3)
+    elif pattern == "circle":
+        cv2.circle(img, (width // 2, height // 2), min(width, height) // 3, (240, 240, 240), -1)
+        cv2.circle(img, (width // 2, height // 2), min(width, height) // 6, (20, 20, 20), -1)
+    elif pattern == "plus":
+        cv2.line(img, (width // 2, 4), (width // 2, height - 5), (250, 250, 250), 3)
+        cv2.line(img, (4, height // 2), (width - 5, height // 2), (250, 250, 250), 3)
+    else:
+        pts = np.array([[width // 2, 4], [width - 5, height - 5], [5, height - 5]], np.int32)
+        cv2.fillPoly(img, [pts], (240, 240, 240))
+    return img
+
+
+def place_patch(canvas: np.ndarray, patch: np.ndarray, x: int, y: int) -> None:
+    h, w = patch.shape[:2]
+    canvas[y : y + h, x : x + w] = patch
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakeScreenBackend:
+    def __init__(self, frames: list[np.ndarray], offset: tuple[int, int] = (0, 0)) -> None:
+        self.frames = list(frames)
+        self.index = 0
+        self.offset = offset
+
+    def grab(self, region: GameRegion | None) -> tuple[np.ndarray, int, int]:
+        frame = self.frames[min(self.index, len(self.frames) - 1)]
+        self.index += 1
+        return frame, self.offset[0], self.offset[1]
+
+
+class FakeInputBackend:
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock = clock
+        self.clicks: list[tuple[int, int]] = []
+        self.moves: list[tuple[int, int]] = []
+
+    def click(self, x: int, y: int) -> None:
+        self.clicks.append((x, y))
+
+    def move(self, x: int, y: int, duration: float = 0.0) -> None:
+        self.moves.append((x, y))
+
+    def sleep(self, seconds: float) -> None:
+        self.clock.advance(seconds)
+
+
+class RealSeededTemplateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = load_config(PROJECT_DIR / "config.json")
+        self.config.mission_mode = "turkey_pumpkin"
+        self.config.manual_attack_override = False
+        self.config.auto_switch_mission_enabled = False
+        self.templates = load_templates(self.config, PROJECT_DIR)
+        self.matcher = TemplateMatcher()
+
+    def test_seeded_user_templates_load_and_match_without_cross_confusion(self) -> None:
+        expected = {
+            "btn_event_turkey",
+            "btn_battle_orange",
+            "heart_filled",
+            "btn_heart_plus",
+            "popup_token_confirm",
+            "btn_token_ok",
+            "enemy_pumpkin",
+            "btn_battle_green",
+            "btn_jutsu_purple",
+            "btn_jutsu_2",
+            "btn_jutsu_3",
+            "btn_jutsu_4",
+            "btn_jutsu_5",
+            "btn_jutsu_6",
+            "btn_jutsu_7",
+            "btn_jutsu_8",
+            "btn_attack",
+            "btn_charge",
+            "banner_restriction",
+            "banner_cannot_act",
+            "btn_win_close",
+            "btn_level_up_ok",
+            "level_up_banner",
+        }
+        self.assertTrue(expected.issubset(self.templates.keys()))
+
+        canvas = np.full((660, 800, 3), 25, dtype=np.uint8)
+        place_patch(canvas, self.templates["btn_battle_orange"].bgr, 40, 40)
+        place_patch(canvas, self.templates["btn_battle_green"].bgr, 300, 40)
+        place_patch(canvas, self.templates["btn_jutsu_purple"].bgr, 40, 200)
+        place_patch(canvas, self.templates["btn_attack"].bgr, 120, 200)
+        place_patch(canvas, self.templates["btn_charge"].bgr, 200, 200)
+        place_patch(canvas, self.templates["btn_win_close"].bgr, 300, 200)
+        place_patch(canvas, self.templates["btn_level_up_ok"].bgr, 380, 200)
+        place_patch(canvas, self.templates["level_up_banner"].bgr, 40, 320)
+        place_patch(canvas, self.templates["popup_token_confirm"].bgr, 40, 450)
+        place_patch(canvas, self.templates["btn_token_ok"].bgr, 480, 450)
+
+        res_orange = self.matcher.inspect(canvas, self.templates["btn_battle_orange"])
+        res_green = self.matcher.inspect(canvas, self.templates["btn_battle_green"])
+        res_charge = self.matcher.inspect(canvas, self.templates["btn_charge"])
+        res_lvl_ok = self.matcher.inspect(canvas, self.templates["btn_level_up_ok"])
+        res_lvl_ban = self.matcher.inspect(canvas, self.templates["level_up_banner"])
+        res_tok_txt = self.matcher.inspect(canvas, self.templates["popup_token_confirm"])
+        res_tok_ok = self.matcher.inspect(canvas, self.templates["btn_token_ok"])
+        self.assertTrue(res_orange.matched)
+        self.assertTrue(res_green.matched)
+        self.assertTrue(res_charge.matched)
+        self.assertTrue(res_lvl_ok.matched)
+        self.assertTrue(res_lvl_ban.matched)
+        self.assertTrue(res_tok_txt.matched)
+        self.assertTrue(res_tok_ok.matched)
+        assert res_orange.center is not None and res_green.center is not None
+        self.assertLess(res_orange.center[0], 260)
+        self.assertGreater(res_green.center[0], 280)
+
+        # Verify real uploaded empty heart bar, 30-token popup, and full heart bar drive Step 3 accurately
+        orig_dir = PROJECT_DIR / "templates" / "originals"
+        empty_bar = cv2.imread(str(orig_dir / "heart_bar_empty_orig.png"))
+        token_pop = cv2.imread(str(orig_dir / "popup_token_30_orig.png"))
+        full_bar = cv2.imread(str(orig_dir / "heart_bar_full_orig.png"))
+        pumpkin_bgr = self.templates["enemy_pumpkin"].bgr
+
+        def compose_boss_screen(bar_img: np.ndarray) -> np.ndarray:
+            scr = np.full((600, 700, 3), 20, dtype=np.uint8)
+            place_patch(scr, bar_img, 40, 30)
+            place_patch(scr, pumpkin_bgr, 120, 150)
+            return scr
+
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            self.config,
+            self.templates,
+            FakeScreenBackend([
+                compose_boss_screen(empty_bar),
+                token_pop,
+                compose_boss_screen(full_bar),
+            ]),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(1),
+        )
+        o1 = runner.step()
+        o2 = runner.step()
+        o3 = runner.step()
+        self.assertEqual(o1.action, "click_heart_plus")
+        self.assertEqual(o2.action, "confirm_token_refill")
+        self.assertEqual(runner.token_refills_used, 1)
+        self.assertEqual(o3.action, "select_pumpkin")
+
+        # Orange template must NOT match a screen showing ONLY green Battle!
+        only_green = np.full((200, 300, 3), 25, dtype=np.uint8)
+        place_patch(only_green, self.templates["btn_battle_green"].bgr, 40, 40)
+        self.assertFalse(self.matcher.inspect(only_green, self.templates["btn_battle_orange"]).matched)
+
+        # Darkened (restricted/cooldown) Purple Jutsu must be rejected.
+        dark_jutsu_canvas = np.full((200, 200, 3), 25, dtype=np.uint8)
+        dark_patch = (self.templates["btn_jutsu_purple"].bgr.astype(np.float32) * 0.42).astype(np.uint8)
+        place_patch(dark_jutsu_canvas, dark_patch, 40, 40)
+        dark_res = self.matcher.inspect(dark_jutsu_canvas, self.templates["btn_jutsu_purple"])
+        self.assertFalse(dark_res.matched)
+        self.assertTrue(dark_res.reason.startswith("brightness_mismatch"))
+
+    def test_v5_8slot_skill_bar_matches_all_jutsus_with_toad_then_hellfire_first(self) -> None:
+        v5_raw = cv2.imread(str(PROJECT_DIR / "templates" / "originals" / "jutsu_bar_8slots_v5_orig.png"))
+        hf_battle = cv2.imread(str(PROJECT_DIR / "templates" / "originals" / "jutsu_hellfire_battle_orig.png"))
+        toad_battle = cv2.imread(str(PROJECT_DIR / "templates" / "originals" / "btn_jutsu_purple_orig.png"))
+        assert v5_raw is not None and hf_battle is not None and toad_battle is not None
+
+        bar_scene = np.full((200, 560, 3), 25, dtype=np.uint8)
+        v5_upscaled = cv2.resize(v5_raw, None, fx=1.18, fy=1.18, interpolation=cv2.INTER_CUBIC)
+        place_patch(bar_scene, v5_upscaled, 20, 40)
+
+        hf_battle = self.templates["btn_jutsu_2"].bgr
+        bar_names = (
+            "btn_jutsu_purple",
+            "btn_jutsu_3",
+            "btn_jutsu_4",
+            "btn_jutsu_5",
+            "btn_jutsu_6",
+            "btn_jutsu_7",
+            "btn_jutsu_8",
+        )
+        centers_x: list[int] = []
+        for name in bar_names:
+            res = self.matcher.inspect(bar_scene, self.templates[name])
+            self.assertTrue(res.matched, f"{name} failed to match v5 skill bar: {res}")
+            assert res.center is not None
+            centers_x.append(res.center[0])
+        self.assertEqual(len({cx // 30 for cx in centers_x}), 7)
+
+        # Live battle Slot 8 (Toad) & upgraded Hellfire match cleanly and reject darkened cooldown
+        live_scene = np.full((120, 220, 3), 25, dtype=np.uint8)
+        place_patch(live_scene, toad_battle, 20, 20)
+        place_patch(live_scene, hf_battle, 100, 20)
+        toad_res = self.matcher.inspect(live_scene, self.templates["btn_jutsu_purple"])
+        hf_res = self.matcher.inspect(live_scene, self.templates["btn_jutsu_2"])
+        self.assertTrue(toad_res.matched and hf_res.matched)
+        self.assertGreater(hf_res.score, 0.95)
+        hf_dark = self.matcher.inspect((live_scene.astype(np.float32) * 0.45).astype(np.uint8), self.templates["btn_jutsu_2"])
+        self.assertFalse(hf_dark.matched)
+
+        # Composite battle HUD: Toad #1 -> Hellfire #2 -> Martial Fire Combo #3 -> Attack -> Charge
+        def build_battle_frame(*, toad_ready: bool, hellfire_ready: bool) -> np.ndarray:
+            canvas = np.full((220, 560, 3), 25, dtype=np.uint8)
+            toad_img = toad_battle if toad_ready else (toad_battle.astype(np.float32) * 0.42).astype(np.uint8)
+            hf_img = hf_battle if hellfire_ready else (hf_battle.astype(np.float32) * 0.42).astype(np.uint8)
+            place_patch(canvas, self.templates["btn_jutsu_3"].bgr, 20, 40)
+            place_patch(canvas, self.templates["btn_jutsu_6"].bgr, 80, 40)
+            place_patch(canvas, self.templates["btn_attack"].bgr, 160, 10)
+            place_patch(canvas, self.templates["btn_charge"].bgr, 160, 75)
+            place_patch(canvas, hf_img, 290, 40)
+            place_patch(canvas, toad_img, 370, 40)
+            return canvas
+
+        clock = FakeClock()
+        inputs = FakeInputBackend(clock)
+        runner = BossMissionRunner(
+            self.config,
+            self.templates,
+            FakeScreenBackend([
+                build_battle_frame(toad_ready=True, hellfire_ready=True),
+                build_battle_frame(toad_ready=False, hellfire_ready=True),
+                build_battle_frame(toad_ready=False, hellfire_ready=False),
+            ]),
+            inputs,
+            clock=clock,
+            rng=random.Random(2),
+        )
+        o1 = runner.step()
+        self.assertEqual(o1.clicked_template, "btn_jutsu_purple")
+        runner._reset_turn_flags()
+        o2 = runner.step()
+        self.assertEqual(o2.clicked_template, "btn_jutsu_2")
+        runner._reset_turn_flags()
+        o3 = runner.step()
+        self.assertEqual(o3.clicked_template, "btn_jutsu_3")
+
+
+class BossMissionRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.patches = {
+            "btn_event_turkey": make_distinct_patch(32, 32, (40, 90, 190), (80, 150, 230), "circle"),
+            "btn_battle_orange": make_distinct_patch(28, 96, (20, 120, 240), (60, 180, 255), "bars"),
+            "heart_filled": make_distinct_patch(22, 22, (30, 40, 230), (80, 90, 255), "circle"),
+            "heart_empty": make_distinct_patch(24, 34, (30, 30, 180), (60, 60, 230), "cross"),
+            "btn_heart_plus": make_distinct_patch(24, 24, (40, 180, 60), (90, 240, 110), "plus"),
+            "btn_token_ok": make_distinct_patch(28, 76, (30, 190, 50), (80, 245, 90), "triangle"),
+            "enemy_pumpkin": make_distinct_patch(64, 48, (15, 130, 245), (40, 180, 255), "triangle"),
+            "btn_battle_green": make_distinct_patch(28, 96, (20, 185, 40), (60, 240, 90), "bars"),
+            "btn_jutsu_purple": make_distinct_patch(34, 34, (170, 30, 140), (220, 80, 200), "triangle"),
+            "btn_jutsu_2": make_distinct_patch(34, 34, (30, 120, 230), (60, 180, 255), "circle"),
+            "btn_jutsu_3": make_distinct_patch(34, 34, (220, 60, 160), (245, 130, 210), "bars"),
+            "btn_attack": make_distinct_patch(34, 34, (40, 80, 220), (80, 140, 255), "cross"),
+            "btn_charge": make_distinct_patch(34, 34, (210, 140, 30), (250, 190, 70), "circle"),
+            "banner_restriction": make_distinct_patch(24, 180, (235, 240, 245), (30, 30, 30), "bars"),
+            "banner_cannot_act": make_distinct_patch(24, 90, (235, 240, 245), (30, 30, 30), "cross"),
+            "btn_level_up_ok": make_distinct_patch(26, 70, (40, 200, 200), (80, 245, 245), "plus"),
+            "level_up_banner": make_distinct_patch(32, 120, (20, 160, 230), (70, 200, 255), "bars"),
+            "btn_win_close": make_distinct_patch(26, 26, (30, 30, 220), (70, 70, 255), "cross"),
+            "popup_defeat": make_distinct_patch(36, 90, (20, 20, 140), (50, 50, 190), "bars"),
+            "popup_captcha": make_distinct_patch(36, 90, (190, 190, 40), (240, 240, 90), "plus"),
+        }
+        specs = default_templates_dict()
+        self.loaded: dict[str, LoadedTemplate] = {
+            name: load_template_from_array(specs[name], patch)
+            for name, patch in self.patches.items()
+        }
+        self.config = BotConfig(
+            max_runs=1,
+            allow_token_refill=True,
+            max_token_refills=3,
+            poll_interval_seconds=0.1,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.2,
+            turn_action_retry_seconds=1.2,
+            max_battle_seconds=60.0,
+            max_unknown_seconds=10.0,
+            templates=specs,
+        )
+
+    def _blank(self) -> np.ndarray:
+        return np.full((340, 460, 3), 20, dtype=np.uint8)
+
+    def _frame(self, items: dict[str, tuple[int, int]], darkened: set[str] | None = None) -> np.ndarray:
+        canvas = self._blank()
+        darkened = darkened or set()
+        for name, (x, y) in items.items():
+            patch = self.patches[name]
+            if name in darkened:
+                patch = (patch.astype(np.float32) * 0.40).astype(np.uint8)
+            place_patch(canvas, patch, x, y)
+        return canvas
+
+    def test_full_10_step_loop_with_dodge_and_restriction_fallbacks(self) -> None:
+        # 1. Turkey -> 2. Orange Battle -> 3. Hearts OK -> 4. Pumpkin (with Green Battle also visible!)
+        # -> 5. Green Battle -> 6. Purple Jutsu -> Dodge -> Purple Jutsu -> Restriction (Attack)
+        # -> Restriction (both Jutsu & Attack disabled -> Charge) -> Level Up -> Win X -> Done!
+        frames = [
+            self._frame({"btn_event_turkey": (10, 120)}),
+            self._frame({"btn_battle_orange": (180, 250)}),
+            # Step 4 & 5: Boss screen also has filled heart near '+', top-right X (must NOT click X!), and Green Battle!
+            self._frame({
+                "heart_filled": (100, 22),
+                "btn_heart_plus": (240, 20),
+                "enemy_pumpkin": (180, 60),
+                "btn_battle_green": (160, 250),
+                "btn_win_close": (410, 15),
+            }),
+            self._frame({
+                "heart_filled": (100, 22),
+                "btn_heart_plus": (240, 20),
+                "enemy_pumpkin": (180, 60),
+                "btn_battle_green": (160, 250),
+                "btn_win_close": (410, 15),
+            }),
+            # Turn 1: Purple Jutsu
+            self._frame({"btn_jutsu_purple": (60, 280), "btn_attack": (110, 280), "btn_charge": (160, 280)}),
+            self._blank(),
+            # Turn 2: Enemy dodged! Purple Jutsu available again
+            self._frame({"btn_jutsu_purple": (60, 280), "btn_attack": (110, 280), "btn_charge": (160, 280)}),
+            self._blank(),
+            # Turn 3: Restricted Jutsu -> Purple darkened -> Basic Attack
+            self._frame(
+                {"btn_jutsu_purple": (60, 280), "btn_attack": (110, 280), "btn_charge": (160, 280)},
+                darkened={"btn_jutsu_purple"},
+            ),
+            self._blank(),
+            # Turn 4: Restricted both Jutsu and Attack -> Charge
+            self._frame(
+                {"btn_jutsu_purple": (60, 280), "btn_attack": (110, 280), "btn_charge": (160, 280)},
+                darkened={"btn_jutsu_purple", "btn_attack"},
+            ),
+            self._blank(),
+            # Victory: Level Up OK -> Red X
+            self._frame({"btn_level_up_ok": (180, 160)}),
+            self._frame({"btn_win_close": (350, 40)}),
+        ]
+
+        clock = FakeClock()
+        screen = FakeScreenBackend(frames)
+        inputs = FakeInputBackend(clock)
+        runner = BossMissionRunner(self.config, self.loaded, screen, inputs, clock=clock, rng=random.Random(42))
+
+        actions: list[str] = []
+        while runner.stop_reason is None:
+            actions.append(runner.step().action)
+
+        self.assertEqual(runner.stop_reason, StopReason.MAX_RUNS_REACHED)
+        self.assertEqual(runner.runs_completed, 1)
+        self.assertEqual(runner.token_refills_used, 0)
+        self.assertEqual(actions[:4], ["click_event_turkey", "click_battle_orange", "select_pumpkin", "click_battle_green"])
+        self.assertEqual(actions.count("cast_jutsu_purple"), 2)
+        self.assertEqual(actions.count("basic_attack"), 1)
+        self.assertEqual(actions.count("charge_chakra"), 1)
+        self.assertIn("click_post", actions)
+        self.assertEqual(actions[-1], "win_close_and_stop")
+
+    def test_step3_empty_heart_buys_30_token_before_pumpkin_and_respects_cap(self) -> None:
+        frames = [
+            # Boss screen with '+' and NO heart_filled -> hearts are 0! Must click '+', NOT Pumpkin!
+            self._frame({
+                "btn_heart_plus": (240, 20),
+                "enemy_pumpkin": (180, 60),
+                "btn_battle_green": (160, 250),
+            }),
+            # Confirmation popup with green OK
+            self._frame({
+                "btn_token_ok": (180, 180),
+            }),
+            # Hearts refilled (heart_filled now present left of '+') -> proceed to Pumpkin -> Green Battle -> quick win
+            self._frame({
+                "heart_filled": (100, 22),
+                "btn_heart_plus": (240, 20),
+                "enemy_pumpkin": (180, 60),
+                "btn_battle_green": (160, 250),
+            }),
+            self._frame({
+                "heart_filled": (100, 22),
+                "btn_heart_plus": (240, 20),
+                "enemy_pumpkin": (180, 60),
+                "btn_battle_green": (160, 250),
+            }),
+            self._frame({"btn_jutsu_purple": (60, 280), "btn_attack": (110, 280), "btn_charge": (160, 280)}),
+            self._blank(),
+            self._frame({"btn_win_close": (350, 40)}),
+        ]
+
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(frames),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(1),
+        )
+        actions: list[str] = []
+        while runner.stop_reason is None:
+            actions.append(runner.step().action)
+
+        self.assertEqual(runner.stop_reason, StopReason.MAX_RUNS_REACHED)
+        self.assertEqual(runner.token_refills_used, 1)
+        self.assertEqual(actions[:4], ["click_heart_plus", "confirm_token_refill", "select_pumpkin", "click_battle_green"])
+
+        # Now test token cap exhaustion (max_token_refills = 0)
+        self.config.max_token_refills = 0
+        cap_frames = [self._frame({"heart_empty": (20, 20), "btn_heart_plus": (65, 20), "enemy_pumpkin": (180, 60)})]
+        cap_inputs = FakeInputBackend(clock)
+        cap_runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(cap_frames),
+            cap_inputs,
+            clock=clock,
+        )
+        outcome = cap_runner.step()
+        self.assertEqual(outcome.stop_reason, StopReason.OUT_OF_HEARTS)
+        self.assertEqual(len(cap_inputs.clicks), 0)
+
+    def test_stuck_turn_escalates_from_jutsu_to_attack_to_charge(self) -> None:
+        # Even if restriction doesn't darken buttons visually, unchanged turn UI after retry timeout
+        # escalates jutsu_purple -> attack -> charge.
+        same_turn = self._frame({"btn_jutsu_purple": (60, 280), "btn_attack": (110, 280), "btn_charge": (160, 280)})
+        clock = FakeClock()
+        frames = [same_turn] * 40
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(frames),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(7),
+        )
+        actions = [runner.step().action for _ in range(30)]
+        self.assertIn("cast_jutsu_purple", actions)
+        self.assertIn("basic_attack", actions)
+        self.assertIn("charge_chakra", actions)
+        self.assertLess(actions.index("cast_jutsu_purple"), actions.index("basic_attack"))
+        self.assertLess(actions.index("basic_attack"), actions.index("charge_chakra"))
+
+    def test_safety_stops_captcha_defeat_and_emergency(self) -> None:
+        clock = FakeClock()
+        r1 = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend([self._frame({"popup_captcha": (100, 100)})]),
+            FakeInputBackend(clock),
+            clock=clock,
+        )
+        self.assertEqual(r1.step().stop_reason, StopReason.CAPTCHA_DETECTED)
+
+        r2 = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend([self._frame({"popup_defeat": (100, 100)})]),
+            FakeInputBackend(clock),
+            clock=clock,
+        )
+        self.assertEqual(r2.step().stop_reason, StopReason.DEFEAT_DETECTED)
+
+        r3 = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend([self._blank()]),
+            FakeInputBackend(clock),
+            clock=clock,
+            emergency_stop_fn=lambda: True,
+        )
+        # Verify repeated Level Up banner/checkmark clicks until menu returns
+        lvl_frames = [
+            self._frame({"level_up_banner": (140, 90)}),
+            self._frame({"level_up_banner": (140, 90), "btn_level_up_ok": (300, 240)}),
+            self._frame({"level_up_banner": (140, 90), "btn_level_up_ok": (300, 240)}),
+            self._frame({"btn_event_turkey": (10, 120)}),
+        ]
+        lvl_runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(lvl_frames),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(9),
+        )
+        o_lvl = [lvl_runner.step() for _ in range(4)]
+        self.assertEqual(o_lvl[0].clicked_template, "level_up_banner")
+        self.assertEqual(o_lvl[1].clicked_template, "btn_level_up_ok")
+        self.assertEqual(o_lvl[2].clicked_template, "btn_level_up_ok")
+        self.assertEqual(o_lvl[3].clicked_template, "btn_event_turkey")
+
+        self.assertEqual(r3.step().stop_reason, StopReason.USER_INTERRUPTED)
+
+    def test_uses_other_available_jutsus_before_basic_attack(self) -> None:
+        self.config.combat_priority = DEFAULT_COMBAT_PRIORITY
+        frames = [
+            # Turn 1: Toad (purple) on cooldown (darkened), Jutsu 2 & 3 available -> picks Jutsu 2 first!
+            self._frame(
+                {
+                    "btn_jutsu_purple": (40, 280),
+                    "btn_jutsu_2": (85, 280),
+                    "btn_jutsu_3": (130, 280),
+                    "btn_attack": (180, 280),
+                    "btn_charge": (230, 280),
+                },
+                darkened={"btn_jutsu_purple"},
+            ),
+            self._blank(),
+            # Turn 2: Toad AND Jutsu 2 darkened, Jutsu 3 bright -> picks Jutsu 3 BEFORE Attack!
+            self._frame(
+                {
+                    "btn_jutsu_purple": (40, 280),
+                    "btn_jutsu_2": (85, 280),
+                    "btn_jutsu_3": (130, 280),
+                    "btn_attack": (180, 280),
+                    "btn_charge": (230, 280),
+                },
+                darkened={"btn_jutsu_purple", "btn_jutsu_2"},
+            ),
+            self._blank(),
+            # Turn 3: All jutsus darkened -> falls back to Basic Attack!
+            self._frame(
+                {
+                    "btn_jutsu_purple": (40, 280),
+                    "btn_jutsu_2": (85, 280),
+                    "btn_jutsu_3": (130, 280),
+                    "btn_attack": (180, 280),
+                    "btn_charge": (230, 280),
+                },
+                darkened={"btn_jutsu_purple", "btn_jutsu_2", "btn_jutsu_3"},
+            ),
+            self._blank(),
+            self._frame({"btn_win_close": (350, 40)}),
+        ]
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(frames),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(5),
+        )
+        actions: list[str] = []
+        while runner.stop_reason is None:
+            actions.append(runner.step().action)
+
+        self.assertEqual(runner.stop_reason, StopReason.MAX_RUNS_REACHED)
+        self.assertIn("cast_jutsu_2", actions)
+        self.assertIn("cast_jutsu_3", actions)
+        self.assertIn("basic_attack", actions)
+        self.assertLess(actions.index("cast_jutsu_2"), actions.index("cast_jutsu_3"))
+        self.assertLess(actions.index("cast_jutsu_3"), actions.index("basic_attack"))
+
+    def test_macro_controller_toggle_on_off_and_hotkey_lifecycle(self) -> None:
+        ctrl = MacroController(start_active=False)
+        self.assertTrue(ctrl.is_paused)
+        self.assertFalse(ctrl.is_active)
+        self.assertTrue(ctrl.toggle("test"))
+        self.assertTrue(ctrl.is_active)
+        self.assertFalse(ctrl.toggle("test"))
+        self.assertTrue(ctrl.is_paused)
+
+        clock = FakeClock()
+        inputs = FakeInputBackend(clock)
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend([self._frame({"btn_event_turkey": (10, 120)})]),
+            inputs,
+            clock=clock,
+            controller=ctrl,
+        )
+        # While OFF (paused), step() returns 'paused' and never clicks
+        self.assertEqual(runner.step().action, "paused")
+        self.assertEqual(len(inputs.clicks), 0)
+
+        # Toggle ON -> step() clicks Turkey!
+        ctrl.set_active(True, "test")
+        self.assertEqual(runner.step().action, "click_event_turkey")
+        self.assertEqual(len(inputs.clicks), 1)
+
+        # Start and cleanly stop GlobalHotkeyListener thread
+        listener = GlobalHotkeyListener(ctrl, enable_corner_failsafe=False, poll_interval=0.02)
+        listener.start()
+        ctrl.request_stop("test_end")
+        listener.stop()
+
+    def test_restriction_banner_skips_all_jutsus_tries_attack_then_charge(self) -> None:
+        self.config.combat_priority = DEFAULT_COMBAT_PRIORITY
+        # Turn 1: Restriction banner appears -> skips Jutsu 1/2/3 immediately and tries Attack!
+        # Attack also produces 'banner_cannot_act' -> quickly falls back to Charge!
+        base_bar = {
+            "btn_jutsu_purple": (40, 280),
+            "btn_jutsu_2": (85, 280),
+            "btn_jutsu_3": (130, 280),
+            "btn_attack": (180, 280),
+            "btn_charge": (230, 280),
+        }
+        frames = [
+            self._frame({**base_bar, "banner_restriction": (120, 40)}),
+            # Still on turn after Attack click with 'You cannot...' banner -> escalate to Charge!
+            self._frame({**base_bar, "banner_cannot_act": (120, 40)}),
+            self._frame({**base_bar, "banner_cannot_act": (120, 40)}),
+            self._frame({**base_bar, "banner_cannot_act": (120, 40)}),
+            self._blank(),
+            self._frame({"btn_win_close": (350, 40)}),
+        ]
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(frames),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(11),
+        )
+        actions: list[str] = []
+        while runner.stop_reason is None:
+            actions.append(runner.step().action)
+
+        self.assertEqual(runner.stop_reason, StopReason.MAX_RUNS_REACHED)
+        # No jutsu clicked at all when restriction banner was present!
+        self.assertNotIn("cast_jutsu_purple", actions)
+        self.assertNotIn("cast_jutsu_2", actions)
+        self.assertNotIn("cast_jutsu_3", actions)
+        self.assertIn("basic_attack", actions)
+        self.assertIn("charge_chakra", actions)
+        self.assertLess(actions.index("basic_attack"), actions.index("charge_chakra"))
+
+    def test_unlimited_runs_and_refills_continue_past_multiple_cycles(self) -> None:
+        self.config.max_runs = None
+        self.config.max_token_refills = None
+
+        def one_refill_cycle() -> list[np.ndarray]:
+            return [
+                self._frame({"btn_event_turkey": (10, 120)}),
+                self._frame({"btn_battle_orange": (180, 250)}),
+                self._frame({
+                    "heart_empty": (20, 20),
+                    "btn_heart_plus": (240, 20),
+                    "enemy_pumpkin": (180, 60),
+                    "btn_battle_green": (160, 250),
+                }),
+                self._frame({"btn_token_ok": (180, 180)}),
+                self._frame({
+                    "heart_filled": (100, 22),
+                    "btn_heart_plus": (240, 20),
+                    "enemy_pumpkin": (180, 60),
+                    "btn_battle_green": (160, 250),
+                }),
+                self._frame({
+                    "heart_filled": (100, 22),
+                    "btn_heart_plus": (240, 20),
+                    "enemy_pumpkin": (180, 60),
+                    "btn_battle_green": (160, 250),
+                }),
+                self._frame({"btn_jutsu_purple": (60, 280), "btn_attack": (110, 280), "btn_charge": (160, 280)}),
+                self._blank(),
+                self._frame({"btn_win_close": (350, 40)}),
+            ]
+
+        frames = one_refill_cycle() + one_refill_cycle() + [self._frame({"btn_event_turkey": (10, 120)})]
+        clock = FakeClock()
+        ctrl = MacroController(start_active=True)
+
+        def on_step(_outcome, runs: int, _refills: int) -> None:
+            if runs >= 2:
+                ctrl.request_stop("two_cycles_done")
+
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(frames),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(3),
+            controller=ctrl,
+            on_step=on_step,
+        )
+        reason = runner.run_forever()
+        self.assertEqual(reason, StopReason.USER_INTERRUPTED)
+        self.assertEqual(runner.runs_completed, 2)
+        self.assertEqual(runner.token_refills_used, 2)
+
+    def test_config_null_limits_roundtrip_and_defaults(self) -> None:
+        cfg = BotConfig()
+        self.assertIsNone(cfg.max_runs)
+        self.assertIsNone(cfg.max_token_refills)
+        self.assertEqual(cfg.poll_interval_seconds, 0.025)
+        self.assertEqual(cfg.click_delay_range, (0.005, 0.015))
+        self.assertEqual(cfg.post_action_wait_seconds, 0.04)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            save_config(cfg, cfg_path)
+            loaded_cfg = load_config(cfg_path)
+            self.assertIsNone(loaded_cfg.max_runs)
+            self.assertIsNone(loaded_cfg.max_token_refills)
+
+            loaded_cfg.max_runs = 0
+            loaded_cfg.max_token_refills = 0
+            save_config(loaded_cfg, cfg_path)
+            zero_cfg = load_config(cfg_path)
+            self.assertIsNone(zero_cfg.max_runs)
+            self.assertEqual(zero_cfg.max_token_refills, 0)
+
+    def test_active_battle_resets_activity_timer_and_none_timeouts_never_exit(self) -> None:
+        self.config.max_battle_seconds = 5.0
+        self.config.max_unknown_seconds = 3.0
+
+        # Active battle turns separated by ~4.1s run well beyond total battle > 12s (> max_battle_seconds=5.0) without timing out
+        turn_frame = self._frame({"btn_jutsu_purple": (60, 280), "btn_attack": (110, 280), "btn_charge": (160, 280)})
+        clock = FakeClock()
+        frames = [turn_frame, self._blank(), turn_frame, self._blank(), turn_frame, self._blank(), self._frame({"btn_win_close": (350, 40)})]
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(frames),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(5),
+        )
+        for idx in range(6):
+            clock.advance(2.0)
+            out = runner.step()
+            self.assertIsNone(out.stop_reason, f"Step {idx} unexpectedly stopped: {out}")
+            if out.action.startswith("cast_"):
+                runner._reset_turn_flags()
+        fin = runner.step()
+        self.assertEqual(fin.stop_reason, StopReason.MAX_RUNS_REACHED)
+
+        # With max_unknown_seconds=None, blank screens wait indefinitely without exiting
+        self.config.max_battle_seconds = None
+        self.config.max_unknown_seconds = None
+        no_timeout_runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend([self._blank()] * 10),
+            FakeInputBackend(clock),
+            clock=clock,
+        )
+        for _ in range(5):
+            clock.advance(500.0)
+            self.assertIsNone(no_timeout_runner.step().stop_reason)
+
+
+class RecorderAndReplayerTests(unittest.TestCase):
+    def test_recorder_saves_preclick_crop_and_replayer_executes_sequence(self) -> None:
+        frame = np.full((200, 300, 3), 30, dtype=np.uint8)
+        cv2.circle(frame, (120, 90), 18, (0, 200, 255), -1)
+        clock = FakeClock()
+
+        # Sequence of ticks: tick 0 (hover, no click), tick 1 (move), tick 2 (left click at 120,90), tick 3 (F9 stop)
+        tick = {"i": 0}
+        cursors = [(100, 80), (120, 90), (120, 90), (120, 90)]
+        lbuttons = [False, False, True, False]
+        f9_states = [False, False, False, True]
+
+        def cursor_fn() -> tuple[int, int]:
+            return cursors[min(tick["i"], len(cursors) - 1)]
+
+        def key_fn(vk: int) -> bool:
+            idx = min(tick["i"], len(lbuttons) - 1)
+            if vk == 0x01:
+                return lbuttons[idx]
+            if vk == 0x78:  # VK_F9
+                return f9_states[idx]
+            return False
+
+        def sleep_fn(dt: float) -> None:
+            clock.advance(0.7 if tick["i"] == 2 else 0.08)
+            tick["i"] += 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp)
+            recorder = MouseMacroRecorder(
+                FakeScreenBackend([frame] * 10),
+                rec_dir,
+                game_region=GameRegion(0, 0, 300, 200),
+                crop_size=40,
+                clock=clock,
+                sleep_fn=sleep_fn,
+                cursor_pos_fn=cursor_fn,
+                key_pressed_fn=key_fn,
+            )
+            macro = recorder.record(name="test_run")
+            self.assertEqual(len(macro.click_events), 1)
+            click_ev = macro.click_events[0]
+            self.assertEqual((click_ev.x, click_ev.y), (120, 90))
+            self.assertIsNotNone(click_ev.crop_file)
+            assert click_ev.crop_file is not None
+            self.assertTrue((rec_dir / click_ev.crop_file).exists())
+
+            macro_path = rec_dir / "macro.json"
+            macro.save(macro_path)
+            loaded = RecordedMacro.load(macro_path)
+            self.assertEqual(len(loaded.click_events), 1)
+
+            inputs = FakeInputBackend(clock)
+            replayer = MacroReplayer(inputs, emergency_stop_fn=lambda: False)
+            completed = replayer.replay(loaded, runs=2, speed=2.0, between_runs_seconds=0.5)
+            self.assertEqual(completed, 2)
+            self.assertEqual(inputs.clicks, [(120, 90), (120, 90)])
+
+
+class CdpBrowserBackendTests(unittest.TestCase):
+    def test_select_game_page_target_and_config_roundtrip(self) -> None:
+        targets = [
+            {"type": "page", "url": "devtools://devtools/bundled/inspector.html", "webSocketDebuggerUrl": "ws://x/1"},
+            {"type": "page", "url": "https://example.com/", "webSocketDebuggerUrl": "ws://x/2"},
+            {"type": "page", "url": "https://ninjasaga.cc/play", "webSocketDebuggerUrl": "ws://x/3"},
+        ]
+        chosen = select_game_page_target(targets)
+        assert chosen is not None
+        self.assertEqual(chosen["webSocketDebuggerUrl"], "ws://x/3")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            cfg = BotConfig(input_mode="browser_cdp", browser_cdp_port=9333, browser_prefer_monitor="secondary")
+            save_config(cfg, path)
+            reloaded = load_config(path)
+            self.assertEqual(reloaded.input_mode, "browser_cdp")
+            self.assertEqual(reloaded.browser_cdp_port, 9333)
+            self.assertEqual(reloaded.browser_prefer_monitor, "secondary")
+
+    def test_cdp_screen_grab_css_scaling_and_cursor_free_clicks(self) -> None:
+        png_frame = np.full((150, 250, 3), 60, dtype=np.uint8)
+        cv2.rectangle(png_frame, (10, 10), (40, 40), (0, 255, 0), -1)
+        ok, enc = cv2.imencode(".png", png_frame)
+        self.assertTrue(ok)
+        png_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+
+        dispatched_mouse: list[dict] = []
+        ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+        def recv_exact(sock, n: int) -> bytes:
+            data = b""
+            while len(data) < n:
+                chunk = sock.recv(n - len(data))
+                if not chunk:
+                    raise EOFError
+                data += chunk
+            return data
+
+        def read_ws_text(sock) -> str | None:
+            b1, b2 = recv_exact(sock, 2)
+            if (b1 & 0x0F) == 0x8:
+                return None
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", recv_exact(sock, 2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", recv_exact(sock, 8))[0]
+            mask = recv_exact(sock, 4) if (b2 & 0x80) else b""
+            payload = recv_exact(sock, length)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            return payload.decode("utf-8")
+
+        def send_ws_text(sock, text: str) -> None:
+            raw = text.encode("utf-8")
+            hdr = bytearray([0x81])
+            if len(raw) < 126:
+                hdr.append(len(raw))
+            elif len(raw) < 65536:
+                hdr.append(126)
+                hdr.extend(struct.pack("!H", len(raw)))
+            else:
+                hdr.append(127)
+                hdr.extend(struct.pack("!Q", len(raw)))
+            sock.sendall(bytes(hdr) + raw)
+
+        class WsHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                req = b""
+                while b"\r\n\r\n" not in req:
+                    req += self.request.recv(4096)
+                key = ""
+                for line in req.decode("latin1").splitlines():
+                    if line.lower().startswith("sec-websocket-key:"):
+                        key = line.split(":", 1)[1].strip()
+                accept = base64.b64encode(hashlib.sha1((key + ws_guid).encode("ascii")).digest()).decode("ascii")
+                self.request.sendall(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                try:
+                    while True:
+                        msg_raw = read_ws_text(self.request)
+                        if msg_raw is None:
+                            break
+                        msg = json.loads(msg_raw)
+                        mid = msg["id"]
+                        method = msg["method"]
+                        params = msg.get("params", {})
+                        # Inject an unsolicited event first to verify CDP call loop skips events
+                        send_ws_text(self.request, json.dumps({"method": "Page.frameNavigated", "params": {}}))
+                        if method == "Page.captureScreenshot":
+                            result = {"data": png_b64}
+                        elif method == "Runtime.evaluate":
+                            result = {"result": {"value": [200, 120]}}  # 250/200 = 1.25x DPR
+                        elif method == "Input.dispatchMouseEvent":
+                            dispatched_mouse.append(params)
+                            result = {}
+                        else:
+                            result = {}
+                        send_ws_text(self.request, json.dumps({"id": mid, "result": result}))
+                except Exception:
+                    pass
+
+        class ThreadedTcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        ws_server = ThreadedTcpServer(("127.0.0.1", 0), WsHandler)
+        ws_port = ws_server.server_address[1]
+
+        class JsonHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = json.dumps([
+                    {
+                        "type": "page",
+                        "url": "https://ninjasaga.cc/play",
+                        "webSocketDebuggerUrl": f"ws://127.0.0.1:{ws_port}/devtools/page/test",
+                    }
+                ]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        http_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), JsonHandler)
+        http_port = http_server.server_address[1]
+
+        t_ws = threading.Thread(target=ws_server.serve_forever, daemon=True)
+        t_http = threading.Thread(target=http_server.serve_forever, daemon=True)
+        t_ws.start()
+        t_http.start()
+        try:
+            session = CdpBrowserSession(port=http_port, auto_launch=False)
+            ctrl = MacroController(start_active=True)
+            screen = CdpScreenBackend(session)
+            inputs = CdpInputBackend(session, rng=random.Random(0), controller=ctrl)
+
+            frame, ox, oy = screen.grab(GameRegion(100, 100, 1920, 1080))
+            self.assertEqual(frame.shape, (150, 250, 3))
+            self.assertEqual((ox, oy), (0, 0))
+
+            # Screenshot coord (125, 100) with 1.25x scale -> CSS coord (100.0, 80.0)
+            inputs.click(125, 100)
+            types = [ev["type"] for ev in dispatched_mouse]
+            self.assertEqual(types, ["mouseMoved", "mousePressed", "mouseReleased"])
+            self.assertAlmostEqual(dispatched_mouse[-1]["x"], 100.0)
+            self.assertAlmostEqual(dispatched_mouse[-1]["y"], 80.0)
+
+            # Pausing controller blocks clicks cleanly with MacroPausedInterrupt
+            ctrl.set_active(False, "test")
+            with self.assertRaises(MacroPausedInterrupt):
+                inputs.click(50, 50)
+
+            screen.close()
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            ws_server.shutdown()
+            ws_server.server_close()
+
+
+class CloudWebServerTests(unittest.TestCase):
+    def test_web_dashboard_health_status_toggle_and_screenshot(self) -> None:
+        import urllib.request
+
+        ctrl = MacroController(start_active=False)
+        cfg = BotConfig()
+        srv = CloudWebServer(ctrl, cfg, host="127.0.0.1", port=0)
+        # Allocate ephemeral port by starting normally with port=0 -> inspect server_address
+        srv.start()
+        assert srv._httpd is not None
+        actual_port = srv._httpd.server_address[1]
+        base = f"http://127.0.0.1:{actual_port}"
+        try:
+            with urllib.request.urlopen(f"{base}/health", timeout=2.0) as r:
+                self.assertEqual(r.status, 200)
+                self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+
+            with urllib.request.urlopen(f"{base}/api/status", timeout=2.0) as r:
+                st = json.loads(r.read().decode("utf-8"))
+                self.assertFalse(st["active"])
+
+            req = urllib.request.Request(f"{base}/api/toggle", method="POST", data=b"")
+            with urllib.request.urlopen(req, timeout=2.0) as r:
+                self.assertTrue(json.loads(r.read().decode("utf-8"))["active"])
+            self.assertTrue(ctrl.is_active)
+
+            srv.update_progress(3, 1, "cast_jutsu_purple")
+            srv.update_preview_frame(np.full((80, 120, 3), 40, dtype=np.uint8))
+            with urllib.request.urlopen(f"{base}/api/screenshot.jpg", timeout=2.0) as r:
+                self.assertEqual(r.status, 200)
+                self.assertGreater(len(r.read()), 100)
+
+            with urllib.request.urlopen(f"{base}/api/status", timeout=2.0) as r:
+                st2 = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(st2["runs"], 3)
+                self.assertEqual(st2["refills"], 1)
+                self.assertEqual(st2["last_action"], "cast_jutsu_purple")
+        finally:
+            srv.stop()
+
+
+class AutoRecruitFriendsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = BotConfig(
+            max_runs=None,
+            allow_token_refill=False,
+            auto_recruit_friends=True,
+            recruit_mode="manual",
+            recruit_friends=("wyz", "emdiphi"),
+            poll_interval_seconds=0.05,
+            click_delay_range=(0.01, 0.02),
+            post_action_wait_seconds=0.05,
+        )
+        self.tmpls_img: dict[str, np.ndarray] = {
+            "btn_event_turkey": make_distinct_patch(44, 44, (40, 120, 220), (20, 60, 180), "circle"),
+            "friend_wyz": make_distinct_patch(24, 52, (40, 180, 220), (20, 100, 140), "cross"),
+            "friend_emdiphi": make_distinct_patch(24, 62, (180, 190, 40), (90, 100, 20), "triangle"),
+            "btn_recruit": make_distinct_patch(26, 56, (20, 110, 245), (10, 60, 180), "bars"),
+            "banner_joined_party": make_distinct_patch(30, 120, (220, 220, 220), (140, 140, 140), "plus"),
+            "popup_cannot_recruit": make_distinct_patch(36, 160, (70, 95, 140), (30, 50, 80), "bars"),
+            "btn_recruit_error_ok": make_distinct_patch(36, 36, (45, 200, 70), (20, 120, 35), "circle"),
+        }
+        self.loaded = {
+            name: load_template_from_array(
+                TemplateSpec(name=name, filename=f"{name}.png", threshold=0.80, check_color=True),
+                img,
+            )
+            for name, img in self.tmpls_img.items()
+        }
+
+    def _compose(self, placements: list[tuple[str, int, int]]) -> np.ndarray:
+        frame = np.full((420, 520, 3), 24, dtype=np.uint8)
+        for name, x, y in placements:
+            img = self.tmpls_img[name]
+            h, w = img.shape[:2]
+            frame[y : y + h, x : x + w] = img
+        return frame
+
+    def test_auto_recruit_wyz_and_emdiphi_before_mission_and_never_clicks_other_friend(self) -> None:
+        # Layout: decoy Recruit at x=120, Wyz at x=240 (Recruit at y=288), emdiphi at x=340 (Recruit at y=288)
+        base_menu = [
+            ("btn_event_turkey", 20, 120),
+            ("btn_recruit", 120, 280),        # decoy friend (e.g. Mr.DNG) — must NOT be clicked!
+            ("friend_wyz", 240, 250),
+            ("btn_recruit", 238, 280),        # Wyz's Recruit button
+            ("friend_emdiphi", 340, 250),
+            ("btn_recruit", 343, 280),        # emdiphi's Recruit button
+        ]
+        frames = [
+            self._compose(base_menu),
+            self._compose(base_menu + [("banner_joined_party", 200, 16)]),
+            self._compose(base_menu + [("banner_joined_party", 200, 16)]),
+        ]
+        clock = FakeClock()
+        inputs = FakeInputBackend(clock)
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(frames),
+            inputs,
+            clock=clock,
+            rng=random.Random(42),
+        )
+
+        # Step 1: Recruits Wyz (clicks Wyz's Recruit button, NOT decoy at x=120)
+        o1 = runner.step()
+        self.assertEqual(o1.action, "recruit_wyz")
+        self.assertEqual(o1.clicked_template, "btn_recruit")
+        assert o1.click_point is not None
+        self.assertGreaterEqual(o1.click_point[0], 238)
+        self.assertLessEqual(o1.click_point[0], 294)
+
+        # Step 2: Sees 'joined your party!' for Wyz, then immediately recruits emdiphi
+        o2 = runner.step()
+        self.assertEqual(o2.action, "recruit_emdiphi")
+        self.assertEqual(o2.clicked_template, "btn_recruit")
+        assert o2.click_point is not None
+        self.assertGreaterEqual(o2.click_point[0], 343)
+        self.assertLessEqual(o2.click_point[0], 399)
+
+        # Step 3: Sees 'joined your party!' for emdiphi -> proceeds to click btn_event_turkey!
+        o3 = runner.step()
+        self.assertEqual(o3.action, "click_event_turkey")
+        self.assertEqual(o3.clicked_template, "btn_event_turkey")
+        self.assertEqual(runner.recruited_friends_this_round, {"wyz", "emdiphi"})
+
+    def test_cannot_recruit_popup_clicks_green_checkmark_and_proceeds_to_mission(self) -> None:
+        frames = [
+            self._compose([
+                ("popup_cannot_recruit", 180, 120),
+                ("btn_recruit_error_ok", 240, 210),
+            ]),
+            self._compose([
+                ("btn_event_turkey", 20, 120),
+                ("friend_wyz", 240, 250),
+                ("btn_recruit", 243, 288),
+            ]),
+        ]
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(frames),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(7),
+        )
+
+        o1 = runner.step()
+        self.assertEqual(o1.action, "dismiss_cannot_recruit")
+        self.assertEqual(o1.clicked_template, "btn_recruit_error_ok")
+        self.assertTrue(runner.recruit_done_this_round)
+
+        # Immediately proceeds to select mission without re-clicking Recruit
+        o2 = runner.step()
+        self.assertEqual(o2.action, "click_event_turkey")
+
+    def test_auto_recruit_toggle_off_skips_recruiting_immediately(self) -> None:
+        self.config.auto_recruit_friends = False
+        frames = [
+            self._compose([
+                ("btn_event_turkey", 20, 120),
+                ("friend_wyz", 240, 250),
+                ("btn_recruit", 243, 288),
+                ("friend_emdiphi", 340, 250),
+                ("btn_recruit", 343, 288),
+            ]),
+        ]
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(frames),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(3),
+        )
+        o1 = runner.step()
+        self.assertEqual(o1.action, "click_event_turkey")
+
+    def test_select_character_edgaar_then_play_enters_main_menu(self) -> None:
+        self.config.auto_recruit_friends = False
+        self.tmpls_img["char_edgaar"] = make_distinct_patch(30, 80, (55, 95, 160), (20, 180, 240), "cross")
+        self.tmpls_img["btn_char_play"] = make_distinct_patch(34, 96, (30, 180, 40), (15, 110, 20), "bars")
+        loaded = dict(self.loaded)
+        for name in ("char_edgaar", "btn_char_play"):
+            loaded[name] = load_template_from_array(
+                TemplateSpec(name=name, filename=f"{name}.png", threshold=0.80, check_color=True),
+                self.tmpls_img[name],
+            )
+        frames = [
+            self._compose([("char_edgaar", 180, 100)]),
+            self._compose([("char_edgaar", 180, 100), ("btn_char_play", 360, 320)]),
+            self._compose([("btn_event_turkey", 20, 120)]),
+        ]
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            self.config,
+            loaded,
+            FakeScreenBackend(frames),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(11),
+        )
+        self.assertEqual(runner.step().action, "select_char_edgaar")
+        self.assertEqual(runner.step().action, "click_char_play")
+        self.assertEqual(runner.step().action, "click_event_turkey")
+
+
+class AssassinsPlotMissionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = BotConfig(
+            mission_name="Grade A - The Assassins' Plot",
+            mission_mode="assassins_plot",
+            max_runs=1,
+            allow_token_refill=False,
+            auto_recruit_friends=False,
+            combat_priority=DEFAULT_COMBAT_PRIORITY,
+            poll_interval_seconds=0.04,
+            click_delay_range=(0.01, 0.02),
+            post_action_wait_seconds=0.04,
+        )
+        self.patches: dict[str, np.ndarray] = {
+            "btn_mission_room": make_distinct_patch(28, 90, (190, 210, 230), (40, 40, 60), "bars"),
+            "btn_grade_a_mission": make_distinct_patch(36, 120, (230, 120, 20), (140, 60, 10), "bars"),
+            "btn_mission_next_page": make_distinct_patch(30, 34, (140, 120, 100), (40, 40, 40), "triangle"),
+            "mission_assassins_plot": make_distinct_patch(28, 130, (100, 110, 130), (20, 20, 20), "cross"),
+            "mission_assassins_confirm": make_distinct_patch(34, 150, (200, 200, 200), (60, 60, 60), "plus"),
+            "btn_mission_confirm_ok": make_distinct_patch(36, 36, (40, 200, 50), (20, 110, 25), "circle"),
+            "banner_click_continue": make_distinct_patch(26, 140, (25, 25, 25), (220, 220, 220), "bars"),
+            "enemy_ninja_assassin": make_distinct_patch(22, 84, (90, 60, 140), (240, 240, 240), "cross"),
+            "mission_victory_banner": make_distinct_patch(36, 120, (30, 180, 240), (20, 60, 160), "triangle"),
+            "btn_mission_victory_ok": make_distinct_patch(38, 38, (50, 210, 60), (20, 120, 30), "circle"),
+            "npc_assassin_leader_purple": make_distinct_patch(64, 54, (150, 30, 130), (210, 180, 40), "plus"),
+            "enemy_assassin_leader": make_distinct_patch(22, 92, (160, 30, 140), (240, 240, 240), "bars"),
+            "mission_success_banner": make_distinct_patch(36, 150, (25, 165, 245), (15, 70, 160), "cross"),
+            "btn_mission_success_ok": make_distinct_patch(44, 44, (45, 220, 65), (20, 120, 30), "circle"),
+            "hud_cp_icon": make_distinct_patch(14, 22, (230, 160, 30), (255, 220, 120), "circle"),
+            "btn_jutsu_purple": make_distinct_patch(36, 36, (180, 40, 200), (100, 15, 115), "circle"),
+            "btn_jutsu_2": make_distinct_patch(36, 36, (20, 90, 240), (10, 40, 150), "cross"),
+            "btn_attack": make_distinct_patch(36, 36, (30, 50, 210), (180, 180, 180), "plus"),
+            "btn_charge": make_distinct_patch(36, 36, (210, 130, 30), (120, 70, 15), "triangle"),
+        }
+        self.loaded = {
+            name: load_template_from_array(
+                TemplateSpec(name=name, filename=f"{name}.png", threshold=0.80, check_color=True),
+                img,
+            )
+            for name, img in self.patches.items()
+        }
+
+    def _compose(self, placements: list[tuple[str, int, int]]) -> np.ndarray:
+        frame = np.full((460, 560, 3), 24, dtype=np.uint8)
+        for name, x, y in placements:
+            img = self.patches[name]
+            h, w = img.shape[:2]
+            frame[y : y + h, x : x + w] = img
+        return frame
+
+    def test_full_assassins_plot_flow_attack_early_waves_then_toad_hellfire_on_boss(self) -> None:
+        frames = [
+            # 1. Main menu -> Mission Room
+            self._compose([("btn_mission_room", 40, 120)]),
+            # 2. Grade screen -> Grade A Mission
+            self._compose([("btn_grade_a_mission", 240, 140)]),
+            # 3. Page 1/7 -> Next page arrow (click #1)
+            self._compose([("btn_mission_next_page", 440, 280)]),
+            # 3b. Page 2/7 -> Next page arrow (click #2, after unhover)
+            self._compose([("btn_mission_next_page", 440, 280)]),
+            # 4. Page 3/7 -> The Assassins' Plot
+            self._compose([("mission_assassins_plot", 220, 110), ("btn_mission_next_page", 440, 280)]),
+            # 5. Detail confirm -> Green checkmark
+            self._compose([("mission_assassins_confirm", 160, 110), ("btn_mission_confirm_ok", 380, 280)]),
+            # 6. Story intro -> Click anywhere to continue
+            self._compose([("banner_click_continue", 200, 360)]),
+            # 7. Early wave vs Ninja Assassin -> MUST use basic Attack ONLY (even though Toad/Hellfire bright!)
+            self._compose([
+                ("enemy_ninja_assassin", 360, 180),
+                ("btn_jutsu_purple", 40, 360),
+                ("btn_jutsu_2", 90, 360),
+                ("btn_attack", 150, 360),
+                ("btn_charge", 200, 360),
+            ]),
+            # 8. Wave 1 Victory! -> Green checkmark (NOT final run yet)
+            self._compose([("mission_victory_banner", 200, 60), ("btn_mission_victory_ok", 320, 280)]),
+            # 9. Forest final wave encounter -> Click purple Assassin Leader
+            self._compose([("npc_assassin_leader_purple", 260, 180)]),
+            # 10. Final boss 3-enemy battle Turn 1 -> Uses Advanced Toad Skill first!
+            self._compose([
+                ("enemy_assassin_leader", 360, 200),
+                ("btn_jutsu_purple", 40, 360),
+                ("btn_jutsu_2", 90, 360),
+                ("btn_attack", 150, 360),
+                ("btn_charge", 200, 360),
+            ]),
+            # Blank transition between turns
+            self._compose([]),
+            # 11. Final boss Turn 2 (Toad on cooldown -> absent) -> Uses Hell Fire III second!
+            self._compose([
+                ("enemy_assassin_leader", 360, 200),
+                ("btn_jutsu_2", 90, 360),
+                ("btn_attack", 150, 360),
+                ("btn_charge", 200, 360),
+            ]),
+            # 12. Final Boss Victory! -> Green checkmark -> Outro 'click anywhere' -> Mission Success!
+            self._compose([("mission_victory_banner", 200, 60), ("btn_mission_victory_ok", 320, 280)]),
+            self._compose([("banner_click_continue", 200, 360)]),
+            self._compose([("mission_success_banner", 180, 70), ("btn_mission_success_ok", 420, 280)]),
+        ]
+        clock = FakeClock()
+        inputs = FakeInputBackend(clock)
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend(frames),
+            inputs,
+            clock=clock,
+            rng=random.Random(9),
+        )
+        actions: list[str] = []
+        while runner.stop_reason is None and len(actions) < 35:
+            out = runner.step()
+            if out.action == "mission_next_page":
+                clock.advance(0.6)
+            if out.action not in ("wait_animation_or_load", "debounce_nav"):
+                actions.append(out.action)
+
+        self.assertEqual(runner.stop_reason, StopReason.MAX_RUNS_REACHED)
+        self.assertEqual(runner.runs_completed, 1)
+        self.assertGreaterEqual(len(inputs.moves), 2)
+        self.assertEqual(
+            actions,
+            [
+                "click_mission_room",
+                "click_grade_a_mission",
+                "mission_next_page",
+                "mission_next_page",
+                "select_assassins_plot",
+                "confirm_assassins_plot",
+                "click_story_continue",
+                "basic_attack",                 # Early wave: Ninja Assassin -> Basic Attack ONLY!
+                "click_mission_victory_ok",     # Wave 1 Victory!
+                "click_npc_assassin_leader",    # Forest purple NPC
+                "cast_jutsu_purple",            # Boss Turn 1: Advanced Toad Skill!
+                "cast_jutsu_2",                 # Boss Turn 2: Kinjutsu: Hell Fire III!
+                "click_mission_victory_ok",     # Boss Victory!
+                "click_story_continue",         # Outro 'Well done, edgaar!' click anywhere
+                "mission_success_and_stop",     # Mission Success! -> done!
+            ],
+        )
+
+    def test_low_cp_blue_bar_triggers_auto_charge_before_jutsu(self) -> None:
+        # Build battle frame with top-left hud_cp_icon + only 5% blue CP bar (< 9.5% threshold)
+        frame = self._compose([
+            ("hud_cp_icon", 30, 40),
+            ("enemy_assassin_leader", 360, 200),
+            ("btn_jutsu_purple", 40, 360),
+            ("btn_jutsu_2", 90, 360),
+            ("btn_attack", 150, 360),
+            ("btn_charge", 200, 360),
+        ])
+        # Draw empty tan bar (width 168) right of hud_cp_icon, with only 8px (~4.8%) blue filled on the left!
+        bar_x0 = 30 + 22 + 4
+        frame[41:53, bar_x0 : bar_x0 + 168] = (90, 120, 150)     # empty tan
+        frame[41:53, bar_x0 : bar_x0 + 8] = (230, 150, 15)       # low blue CP (~4.8%)
+
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            self.config,
+            self.loaded,
+            FakeScreenBackend([frame]),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(4),
+        )
+        out = runner.step()
+        self.assertEqual(out.action, "charge_chakra")
+        self.assertEqual(out.clicked_template, "btn_charge")
+
+
+class ProgressAndCustomRecruitTests(unittest.TestCase):
+    def test_ninja_saga_xp_curve_and_eta_tracker(self) -> None:
+        from bot.progress import (
+            HudStats,
+            MissionProgressTracker,
+            format_duration_short,
+            infer_level_from_max_xp,
+            xp_remaining_to_level,
+            xp_required_for_level,
+        )
+
+        self.assertEqual(xp_required_for_level(44), 178850)
+        self.assertEqual(xp_required_for_level(45), 197801)
+        self.assertEqual(xp_required_for_level(47), 241587)
+        self.assertEqual(xp_required_for_level(54), 479982)
+        self.assertEqual(infer_level_from_max_xp(241587), 47)
+        self.assertEqual(infer_level_from_max_xp(479982), 54)
+
+        rem = xp_remaining_to_level(54, 87248, 479982, 55)
+        self.assertEqual(rem, 479982 - 87248)
+
+        tracker = MissionProgressTracker(mission_mode="assassins_plot", target_level=55)
+        tracker.update_hud_stats(HudStats(level=54, current_xp=69919, max_xp=479982))
+        tracker.update_hud_stats(HudStats(level=54, current_xp=87248, max_xp=479982))
+        tracker.record_run_duration(50.0)
+        tracker.record_run_duration(70.0)
+
+        snap = tracker.snapshot()
+        self.assertAlmostEqual(snap.last_run_seconds or 0.0, 70.0)
+        self.assertAlmostEqual(snap.avg_run_seconds or 0.0, 60.0)
+        self.assertAlmostEqual(snap.avg_xp_per_run or 0.0, 17329.0)
+        self.assertEqual(snap.missions_to_target, 23)
+        self.assertAlmostEqual(snap.eta_seconds or 0.0, 23 * 60.0)
+        self.assertEqual(format_duration_short(snap.eta_seconds), "23m 00d")
+
+    def test_auto_stop_when_target_level_reached_on_real_hud(self) -> None:
+        from bot.progress import read_hud_xp_and_level
+
+        real_bar = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1795946947831_436c0dd3.png"
+        )
+        if not real_bar.exists():
+            self.skipTest("Real HUD sample image not present")
+
+        cfg = load_config(PROJECT_DIR / "config.json")
+        cfg.target_level = 54
+        tmpls = load_templates(cfg, PROJECT_DIR)
+        im = cv2.imread(str(real_bar))
+        assert im is not None
+
+        stats = read_hud_xp_and_level(im, 0, 0, TemplateMatcher(), tmpls.get("hud_cp_icon"))
+        self.assertIsNotNone(stats)
+        assert stats is not None
+        self.assertEqual((stats.level, stats.current_xp, stats.max_xp), (54, 87248, 479982))
+
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            cfg,
+            tmpls,
+            FakeScreenBackend([im]),
+            FakeInputBackend(clock),
+            clock=clock,
+        )
+        out = runner.step()
+        self.assertEqual(out.stop_reason, StopReason.TARGET_LEVEL_REACHED)
+
+    def test_custom_friend_name_dynamic_search_on_real_friendlist(self) -> None:
+        from bot.progress import find_recruit_button_by_custom_name
+
+        real_friends = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1795944105876_197a51e0.jpg"
+        )
+        if not real_friends.exists():
+            self.skipTest("Real friendlist sample image not present")
+
+        cfg = load_config(PROJECT_DIR / "config.json")
+        tmpls = load_templates(cfg, PROJECT_DIR)
+        im = cv2.imread(str(real_friends))
+        assert im is not None
+
+        # Verify custom name 'hfsif' (no static template) finds the rightmost card (~x=792)!
+        res_hfsif = find_recruit_button_by_custom_name(im, 0, 0, "hfsif", tmpls.get("btn_recruit"))
+        self.assertIsNotNone(res_hfsif)
+        assert res_hfsif is not None and res_hfsif.box is not None
+        self.assertGreaterEqual(res_hfsif.box[0], 770)
+
+    def test_returning_to_main_menu_after_manual_exit_resets_auto_recruit(self) -> None:
+        # Simulate user manually closing Mission Success! and returning to Main Menu:
+        # even though recruit_done_this_round was True, left_main_menu=True resets it and recruits Wyz!
+        cfg = BotConfig(
+            mission_mode="assassins_plot",
+            auto_recruit_friends=True,
+            recruit_mode="manual",
+            recruit_friends=("wyz",),
+            allow_token_refill=False,
+            poll_interval_seconds=0.04,
+            click_delay_range=(0.01, 0.02),
+            post_action_wait_seconds=0.04,
+        )
+        patches = {
+            "btn_mission_room": make_distinct_patch(28, 90, (190, 210, 230), (40, 40, 60), "bars"),
+            "friend_wyz": make_distinct_patch(24, 52, (40, 180, 220), (20, 100, 140), "cross"),
+            "btn_recruit": make_distinct_patch(26, 56, (20, 110, 245), (10, 60, 180), "bars"),
+        }
+        loaded = {
+            k: load_template_from_array(TemplateSpec(name=k, filename=f"{k}.png", threshold=0.80), v)
+            for k, v in patches.items()
+        }
+        frame = np.full((360, 420, 3), 24, dtype=np.uint8)
+        for k, x, y in [("btn_mission_room", 30, 80), ("friend_wyz", 200, 220), ("btn_recruit", 198, 250)]:
+            im = patches[k]
+            frame[y : y + im.shape[0], x : x + im.shape[1]] = im
+
+        clock = FakeClock()
+        runner = BossMissionRunner(cfg, loaded, FakeScreenBackend([frame]), FakeInputBackend(clock), clock=clock)
+        runner.recruit_done_this_round = True
+        runner.left_main_menu = True
+
+        out = runner.step()
+        self.assertEqual(out.action, "recruit_wyz")
+        self.assertEqual(out.clicked_template, "btn_recruit")
+
+    def test_scan_friendlist_reads_levels_and_filters_below_or_equal_my_level(self) -> None:
+        from bot.progress import filter_eligible_friends, scan_friendlist_cards
+
+        real_menu = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1795945932161_099f5131.jpg"
+        )
+        if not real_menu.exists():
+            self.skipTest("Real menu sample image not present")
+
+        cfg = load_config(PROJECT_DIR / "config.json")
+        tmpls = load_templates(cfg, PROJECT_DIR)
+        im = cv2.imread(str(real_menu))
+        assert im is not None
+
+        cards = scan_friendlist_cards(im, 0, 0, tmpls.get("btn_recruit"), tmpls)
+        self.assertEqual(len(cards), 5)
+        levels_by_name = {c.name: c.level for c in cards}
+        self.assertEqual(levels_by_name.get("siim"), 31)
+        self.assertEqual(levels_by_name.get("Mr.DNG"), 45)
+        self.assertEqual(levels_by_name.get("emdiphi"), 48)
+        self.assertEqual(levels_by_name.get("Wyz"), 48)
+        self.assertEqual(levels_by_name.get("hfsif"), 58)
+
+        # At Lv 54: hfsif (Lv 58) MUST be excluded; only Lv <= 54 remain!
+        eligible = filter_eligible_friends(cards, my_level=54)
+        names = [c.name for c in eligible]
+        self.assertNotIn("hfsif", names)
+        self.assertEqual(set(names), {"Wyz", "emdiphi", "Mr.DNG", "siim"})
+
+    def test_village_return_counts_run_and_records_duration_even_if_user_clicked_ok(self) -> None:
+        cfg = BotConfig(
+            mission_mode="assassins_plot",
+            auto_recruit_friends=False,
+            allow_token_refill=False,
+            poll_interval_seconds=0.04,
+            click_delay_range=(0.01, 0.02),
+            post_action_wait_seconds=0.04,
+        )
+        patches = {
+            "btn_mission_room": make_distinct_patch(28, 90, (190, 210, 230), (40, 40, 60), "bars"),
+        }
+        loaded = {
+            k: load_template_from_array(TemplateSpec(name=k, filename=f"{k}.png", threshold=0.80), v)
+            for k, v in patches.items()
+        }
+        frame = np.full((320, 400, 3), 24, dtype=np.uint8)
+        im = patches["btn_mission_room"]
+        frame[80 : 80 + im.shape[0], 30 : 30 + im.shape[1]] = im
+
+        clock = FakeClock()
+        runner = BossMissionRunner(cfg, loaded, FakeScreenBackend([frame]), FakeInputBackend(clock), clock=clock)
+        runner.left_main_menu = True
+        runner.run_counted_this_cycle = False
+        runner.current_run_started_at = 55.0  # 45s elapsed at clock.now == 100.0
+
+        out = runner.step()
+        self.assertEqual(out.action, "click_mission_room")
+        self.assertEqual(runner.runs_completed, 1)
+        snap = runner.progress.snapshot()
+        self.assertAlmostEqual(snap.last_run_seconds or 0.0, 45.0)
+        self.assertAlmostEqual(snap.avg_run_seconds or 0.0, 45.0)
+
+    def test_discord_webhook_sends_multipart_alert_with_screenshot_on_inactivity(self) -> None:
+        from bot.discord_notify import send_discord_webhook
+
+        received: list[tuple[str, bytes]] = []
+
+        class HookHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                ctype = self.headers.get("Content-Type", "")
+                received.append((ctype, self.rfile.read(length)))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HookHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{port}/webhook"
+            frame = np.full((120, 200, 3), 60, dtype=np.uint8)
+            ok = send_discord_webhook(
+                url,
+                title="Test Stuck",
+                description="Stuck di test",
+                frame_bgr=frame,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(len(received), 1)
+            ctype, body = received[0]
+            self.assertIn("multipart/form-data", ctype)
+            self.assertIn(b"Test Stuck", body)
+            self.assertIn(b"screenshot.jpg", body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_smart_recruit_picks_closest_levels_not_higher_than_player(self) -> None:
+        from bot.progress import FriendCard, pick_smart_recruit_cards
+
+        cards = [
+            FriendCard(name="hfsif", level=58, recruit_box=(100, 100, 60, 28)),
+            FriendCard(name="siim", level=31, recruit_box=(200, 100, 60, 28)),
+            FriendCard(name="Mr.DNG", level=50, recruit_box=(300, 100, 60, 28)),
+            FriendCard(name="Wyz", level=54, recruit_box=(400, 100, 60, 28)),
+        ]
+        picked = pick_smart_recruit_cards(cards, my_level=55, limit=2)
+        self.assertEqual([(c.name, c.level) for c in picked], [("Wyz", 54), ("Mr.DNG", 50)])
+
+    def test_manual_recruit_with_no_friends_proceeds_immediately(self) -> None:
+        cfg = BotConfig(
+            mission_mode="blacksmith_trouble",
+            auto_recruit_friends=True,
+            recruit_mode="manual",
+            recruit_friends=(),
+            allow_token_refill=False,
+            poll_interval_seconds=0.04,
+            click_delay_range=(0.01, 0.02),
+            post_action_wait_seconds=0.04,
+        )
+        patches = {
+            "btn_mission_room": make_distinct_patch(28, 90, (190, 210, 230), (40, 40, 60), "bars"),
+        }
+        loaded = {
+            k: load_template_from_array(TemplateSpec(name=k, filename=f"{k}.png", threshold=0.80), v)
+            for k, v in patches.items()
+        }
+        frame = np.full((320, 400, 3), 24, dtype=np.uint8)
+        im = patches["btn_mission_room"]
+        frame[80 : 80 + im.shape[0], 30 : 30 + im.shape[1]] = im
+        clock = FakeClock()
+        runner = BossMissionRunner(cfg, loaded, FakeScreenBackend([frame]), FakeInputBackend(clock), clock=clock)
+        out = runner.step()
+        self.assertEqual(out.action, "click_mission_room")
+        self.assertTrue(runner.recruit_done_this_round)
+
+    def test_live_cdp_friend_level_scan_reads_all_five_levels(self) -> None:
+        from bot.progress import pick_smart_recruit_cards, read_hud_xp_and_level, scan_friendlist_cards
+
+        live_img = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/scratch/live_now.png"
+        )
+        if not live_img.exists():
+            self.skipTest("Live CDP sample image not present")
+
+        cfg = load_config(PROJECT_DIR / "config.json")
+        tmpls = load_templates(cfg, PROJECT_DIR)
+        im = cv2.imread(str(live_img))
+        assert im is not None
+
+        stats = read_hud_xp_and_level(im, 0, 0, TemplateMatcher(), tmpls.get("hud_cp_icon"))
+        self.assertIsNotNone(stats)
+        assert stats is not None
+        self.assertEqual(stats.level, 55)
+
+        cards = scan_friendlist_cards(im, 0, 0, tmpls.get("btn_recruit"), tmpls)
+        self.assertEqual(len(cards), 5)
+        levels_by_name = {c.name: c.level for c in cards}
+        self.assertEqual(levels_by_name.get("siim"), 31)
+        self.assertEqual(levels_by_name.get("Mr.DNG"), 45)
+        self.assertEqual(levels_by_name.get("Wyz"), 48)
+        self.assertEqual(levels_by_name.get("emdiphi"), 48)
+        self.assertEqual(levels_by_name.get("hfsif"), 58)
+
+        picked = pick_smart_recruit_cards(cards, my_level=stats.level, limit=2)
+        self.assertEqual(len(picked), 2)
+        self.assertNotIn("hfsif", [c.name for c in picked])
+        self.assertEqual({c.name for c in picked}, {"Wyz", "emdiphi"})
+
+    def test_full_blacksmith_trouble_flow_hellfire_first_and_fast_cutscenes(self) -> None:
+        cfg = BotConfig(
+            mission_name="Grade A - Blacksmith's Trouble",
+            mission_mode="blacksmith_trouble",
+            max_runs=1,
+            allow_token_refill=False,
+            auto_recruit_friends=False,
+            combat_priority=DEFAULT_COMBAT_PRIORITY,
+            poll_interval_seconds=0.04,
+            click_delay_range=(0.01, 0.02),
+            post_action_wait_seconds=0.04,
+        )
+        patches = {
+            "btn_mission_room": make_distinct_patch(28, 90, (190, 210, 230), (40, 40, 60), "bars"),
+            "btn_grade_a_mission": make_distinct_patch(36, 120, (230, 120, 20), (140, 60, 10), "bars"),
+            "btn_mission_next_page": make_distinct_patch(30, 34, (140, 120, 100), (40, 40, 40), "triangle"),
+            "mission_blacksmith_trouble": make_distinct_patch(28, 130, (90, 120, 150), (20, 20, 20), "cross"),
+            "btn_mission_confirm_ok": make_distinct_patch(36, 36, (40, 200, 50), (20, 110, 25), "circle"),
+            "banner_click_continue": make_distinct_patch(26, 140, (25, 25, 25), (220, 220, 220), "bars"),
+            "npc_battle_dog": make_distinct_patch(52, 90, (40, 60, 90), (200, 180, 120), "triangle"),
+            "mission_victory_banner": make_distinct_patch(36, 120, (30, 180, 240), (20, 60, 160), "triangle"),
+            "btn_mission_victory_ok": make_distinct_patch(38, 38, (50, 210, 60), (20, 120, 30), "circle"),
+            "mission_success_banner": make_distinct_patch(36, 150, (25, 165, 245), (15, 70, 160), "cross"),
+            "btn_mission_success_ok": make_distinct_patch(44, 44, (45, 220, 65), (20, 120, 30), "circle"),
+            "btn_jutsu_purple": make_distinct_patch(36, 36, (180, 40, 200), (100, 15, 115), "circle"),
+            "btn_jutsu_2": make_distinct_patch(36, 36, (20, 90, 240), (10, 40, 150), "cross"),
+            "btn_attack": make_distinct_patch(36, 36, (30, 50, 210), (180, 180, 180), "plus"),
+            "btn_charge": make_distinct_patch(36, 36, (210, 130, 30), (120, 70, 15), "triangle"),
+        }
+        loaded = {
+            name: load_template_from_array(
+                TemplateSpec(name=name, filename=f"{name}.png", threshold=0.80, check_color=True),
+                img,
+            )
+            for name, img in patches.items()
+        }
+
+        def _comp(items: list[tuple[str, int, int]]) -> np.ndarray:
+            f = np.full((460, 560, 3), 24, dtype=np.uint8)
+            for name, x, y in items:
+                im = patches[name]
+                f[y : y + im.shape[0], x : x + im.shape[1]] = im
+            return f
+
+        frames = [
+            _comp([("btn_mission_room", 40, 120)]),
+            _comp([("btn_grade_a_mission", 240, 140)]),
+            _comp([("btn_mission_next_page", 440, 280)]),  # 1/7 -> 2/7
+            _comp([("mission_blacksmith_trouble", 220, 180), ("btn_mission_next_page", 440, 280)]),  # page 2/7
+            _comp([("btn_mission_confirm_ok", 380, 280)]),
+            _comp([("banner_click_continue", 200, 360)]),
+            _comp([("banner_click_continue", 200, 360)]),
+            _comp([("banner_click_continue", 200, 360)]),
+            _comp([("npc_battle_dog", 260, 180)]),
+            # Wave 1: both Toad & Hellfire ready -> MUST pick Hellfire (jutsu_2) FIRST!
+            _comp([("btn_jutsu_purple", 40, 360), ("btn_jutsu_2", 90, 360), ("btn_attack", 150, 360), ("btn_charge", 200, 360)]),
+            _comp([("mission_victory_banner", 200, 60), ("btn_mission_victory_ok", 320, 280)]),
+            _comp([("banner_click_continue", 200, 360)]),
+            # Wave 2: both Toad & Hellfire ready -> MUST pick Hellfire (jutsu_2) FIRST again!
+            _comp([("btn_jutsu_purple", 40, 360), ("btn_jutsu_2", 90, 360), ("btn_attack", 150, 360), ("btn_charge", 200, 360)]),
+            _comp([("mission_victory_banner", 200, 60), ("btn_mission_victory_ok", 320, 280)]),
+            _comp([("banner_click_continue", 200, 360)]),
+            _comp([("mission_success_banner", 180, 70), ("btn_mission_success_ok", 420, 280)]),
+        ]
+        clock = FakeClock()
+        runner = BossMissionRunner(cfg, loaded, FakeScreenBackend(frames), FakeInputBackend(clock), clock=clock)
+        actions: list[str] = []
+        while runner.stop_reason is None and len(actions) < 35:
+            out = runner.step()
+            if out.action in ("mission_next_page", "click_story_continue"):
+                clock.advance(0.25)
+            if out.action not in ("wait_animation_or_load", "debounce_nav"):
+                actions.append(out.action)
+
+        self.assertEqual(runner.stop_reason, StopReason.MAX_RUNS_REACHED)
+        self.assertEqual(runner.runs_completed, 1)
+        self.assertEqual(
+            actions,
+            [
+                "click_mission_room",
+                "click_grade_a_mission",
+                "mission_next_page",
+                "select_blacksmith_trouble",
+                "confirm_blacksmith_trouble",
+                "click_story_continue",
+                "click_story_continue",
+                "click_story_continue",
+                "click_npc_battle_dog",
+                "cast_jutsu_2",
+                "click_mission_victory_ok",
+                "click_story_continue",
+                "cast_jutsu_2",
+                "click_mission_victory_ok",
+                "click_story_continue",
+                "mission_success_and_stop",
+            ],
+        )
+
+    def test_coarse_to_fine_matcher_agrees_with_exact_on_large_frame(self) -> None:
+        cfg = load_config(PROJECT_DIR / "config.json")
+        loaded = load_templates(cfg, PROJECT_DIR)
+        matcher = TemplateMatcher()
+
+        cutscene_path = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1795962678529_0c8f1d33.png"
+        )
+        self.assertTrue(cutscene_path.exists())
+        frame = cv2.imread(str(cutscene_path))
+        self.assertIsNotNone(frame)
+
+        # Ensure masked jutsu templates and cutscene banner match _inspect_exact on full-res frames
+        for name in (
+            "banner_click_continue",
+            "btn_jutsu_purple",
+            "btn_jutsu_2",
+            "btn_jutsu_3",
+            "btn_mission_success_ok",
+            "btn_attack",
+            "npc_battle_dog",
+        ):
+            tmpl = loaded[name]
+            exact = matcher._inspect_exact(frame, tmpl)
+            fast = matcher.inspect(frame, tmpl)
+            self.assertEqual(fast.matched, exact.matched, msg=f"Mismatch on {name}: fast={fast} vs exact={exact}")
+            if exact.matched:
+                self.assertEqual(fast.box, exact.box)
+
+    def test_cutscene_fast_path_skips_combat_templates_and_uses_short_debounce(self) -> None:
+        cfg = load_config(PROJECT_DIR / "config.json")
+        loaded = load_templates(cfg, PROJECT_DIR)
+
+        cutscene_path = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1795962678529_0c8f1d33.png"
+        )
+        cutscene_frame = cv2.imread(str(cutscene_path))
+        self.assertIsNotNone(cutscene_frame)
+
+        clock = FakeClock()
+        inputs = FakeInputBackend(clock)
+        runner = BossMissionRunner(
+            cfg,
+            loaded,
+            FakeScreenBackend([cutscene_frame, cutscene_frame, cutscene_frame]),
+            inputs,
+            clock=clock,
+        )
+
+        inspected_names: list[str] = []
+        orig_inspect = runner._inspect
+
+        def spy_inspect(name: str, frame: np.ndarray, ox: int, oy: int):
+            inspected_names.append(name)
+            return orig_inspect(name, frame, ox, oy)
+
+        runner._inspect = spy_inspect  # type: ignore[method-assign]
+
+        out1 = runner.step()
+        self.assertEqual(out1.action, "click_story_continue")
+        # Must NOT scan any jutsu/attack/charge templates when not in battle and cutscene is visible
+        self.assertFalse(any(n.startswith("btn_jutsu") or n in ("btn_attack", "btn_charge") for n in inspected_names))
+
+        # Advancing only 0.07s (>= 0.06s debounce in blacksmith_trouble) allows immediate 2nd click
+        clock.advance(0.07)
+        out2 = runner.step()
+        self.assertEqual(out2.action, "click_story_continue")
+
+
+class LongSessionAutomationTests(unittest.TestCase):
+    def test_xp_gold_per_hour_and_config_roundtrip(self) -> None:
+        clock = FakeClock()
+        tracker = MissionProgressTracker(mission_mode="blacksmith_trouble", target_level=60, clock=clock)
+        tracker.update_hud_stats(HudStats(level=55, current_xp=20000, max_xp=528656))
+        clock.advance(60.0)
+        tracker.record_mission_completed("blacksmith_trouble", duration_seconds=60.0)
+        snap = tracker.snapshot()
+        self.assertEqual(snap.start_level, 55)
+        self.assertEqual(snap.runs_completed, 1)
+        self.assertEqual(snap.total_xp_gained, 11630)
+        self.assertEqual(snap.total_gold_gained, 2200)
+        self.assertAlmostEqual(snap.xp_per_hour or 0.0, 11630.0 * 60.0, delta=1.0)
+        self.assertAlmostEqual(snap.xp_per_minute or 0.0, 11630.0, delta=1.0)
+        self.assertAlmostEqual(snap.gold_per_hour or 0.0, 2200.0 * 60.0, delta=1.0)
+
+        cfg = BotConfig(
+            auto_refresh_minutes=90.0,
+            auto_recover_stuck_seconds=180.0,
+            max_session_minutes=240.0,
+            auto_crop_game_area=False,
+            low_resource_browser_mode=False,
+            auto_switch_mission_enabled=True,
+            auto_switch_at_level=56,
+            auto_switch_to_mission="assassins_plot",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg.json"
+            save_config(cfg, p)
+            loaded_cfg = load_config(p)
+            self.assertEqual(loaded_cfg.auto_refresh_minutes, 90.0)
+            self.assertEqual(loaded_cfg.auto_recover_stuck_seconds, 180.0)
+            self.assertEqual(loaded_cfg.max_session_minutes, 240.0)
+            self.assertFalse(loaded_cfg.auto_crop_game_area)
+            self.assertFalse(loaded_cfg.low_resource_browser_mode)
+            self.assertTrue(loaded_cfg.auto_switch_mission_enabled)
+            self.assertEqual(loaded_cfg.auto_switch_at_level, 56)
+            self.assertEqual(loaded_cfg.auto_switch_to_mission, "assassins_plot")
+
+    def test_periodic_auto_refresh_waits_for_main_menu_then_resumes(self) -> None:
+        patches = {
+            "btn_mission_room": make_distinct_patch(30, 110, (50, 150, 90), (100, 220, 150), "circle"),
+            "char_edgaar": make_distinct_patch(30, 80, (180, 120, 40), (240, 190, 80), "bars"),
+            "btn_char_play": make_distinct_patch(32, 90, (40, 190, 60), (90, 245, 110), "triangle"),
+            "btn_jutsu_2": make_distinct_patch(40, 40, (20, 60, 230), (60, 120, 255), "cross"),
+            "btn_attack": make_distinct_patch(32, 32, (200, 60, 40), (255, 110, 80), "plus"),
+        }
+        loaded = {
+            k: load_template_from_array(TemplateSpec(name=k, filename=f"{k}.png", threshold=0.80, check_color=True), v)
+            for k, v in patches.items()
+        }
+
+        def _comp(items: list[tuple[str, int, int]]) -> np.ndarray:
+            f = np.full((360, 460, 3), 24, dtype=np.uint8)
+            for name, x, y in items:
+                im = patches[name]
+                f[y : y + im.shape[0], x : x + im.shape[1]] = im
+            return f
+
+        class ReloadableScreen(FakeScreenBackend):
+            def __init__(self, frames: list[np.ndarray]) -> None:
+                super().__init__(frames)
+                self.reloads = 0
+
+            def reload(self) -> bool:
+                self.reloads += 1
+                return True
+
+        cfg = BotConfig(
+            mission_mode="blacksmith_trouble",
+            auto_recruit_friends=False,
+            auto_refresh_minutes=120.0,
+            auto_recover_stuck_seconds=0.0,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        screen = ReloadableScreen([
+            _comp([("btn_jutsu_2", 60, 280), ("btn_attack", 140, 280)]),  # in battle after 121m -> MUST NOT reload
+            _comp([("btn_mission_room", 40, 100)]),                        # back in Main Menu -> triggers auto_refresh_reload
+            _comp([("char_edgaar", 120, 160)]),                            # selects edgaar
+            _comp([("btn_char_play", 260, 220)]),                          # clicks Play
+            _comp([("btn_mission_room", 40, 100)]),                        # resumes mission!
+        ])
+        clock = FakeClock()
+        runner = BossMissionRunner(cfg, loaded, screen, FakeInputBackend(clock), clock=clock)
+        clock.advance(121 * 60.0)
+
+        out1 = runner.step()
+        self.assertEqual(out1.action, "cast_jutsu_2")
+        self.assertEqual(screen.reloads, 0)
+
+        runner._reset_battle_state()
+        out2 = runner.step()
+        self.assertEqual(out2.action, "auto_refresh_reload")
+        self.assertEqual(screen.reloads, 1)
+        self.assertEqual(runner.browser_refreshes_count, 1)
+
+        out3 = runner.step()
+        out4 = runner.step()
+        out5 = runner.step()
+        self.assertEqual([out3.action, out4.action, out5.action], ["select_char_edgaar", "click_char_play", "click_mission_room"])
+
+    def test_auto_recovery_on_stuck_never_reloads_on_captcha_and_session_timer_stops(self) -> None:
+        patches = {
+            "popup_captcha": make_distinct_patch(40, 140, (220, 220, 40), (255, 255, 110), "bars"),
+        }
+        loaded = {
+            k: load_template_from_array(TemplateSpec(name=k, filename=f"{k}.png", threshold=0.80, check_color=False), v)
+            for k, v in patches.items()
+        }
+
+        class ReloadableScreen(FakeScreenBackend):
+            def __init__(self, frames: list[np.ndarray]) -> None:
+                super().__init__(frames)
+                self.reloads = 0
+
+            def reload(self) -> bool:
+                self.reloads += 1
+                return True
+
+        blank = np.full((300, 400, 3), 24, dtype=np.uint8)
+        cap = blank.copy()
+        cap[80:120, 100:240] = patches["popup_captcha"]
+
+        cfg = BotConfig(
+            auto_refresh_minutes=0.0,
+            auto_recover_stuck_seconds=100.0,
+            max_session_minutes=10.0,
+            max_unknown_seconds=None,
+            poll_interval_seconds=0.01,
+        )
+        # 1. CAPTCHA visible after 120s idle -> MUST stop (CAPTCHA_DETECTED), NEVER reload!
+        clock1 = FakeClock()
+        scr1 = ReloadableScreen([cap])
+        r1 = BossMissionRunner(cfg, loaded, scr1, FakeInputBackend(clock1), clock=clock1)
+        clock1.advance(120.0)
+        o_cap = r1.step()
+        self.assertEqual(o_cap.stop_reason, StopReason.CAPTCHA_DETECTED)
+        self.assertEqual(scr1.reloads, 0)
+
+        # 2. Blank stuck screen after 120s idle -> auto_recover_reload!
+        clock2 = FakeClock()
+        scr2 = ReloadableScreen([blank, blank])
+        r2 = BossMissionRunner(cfg, loaded, scr2, FakeInputBackend(clock2), clock=clock2)
+        clock2.advance(120.0)
+        o_rec = r2.step()
+        self.assertEqual(o_rec.action, "auto_recover_reload")
+        self.assertEqual(scr2.reloads, 1)
+        self.assertEqual(r2.auto_recoveries_count, 1)
+
+        # 3. Session timer >= 10 minutes -> StopReason.SESSION_TIME_REACHED
+        clock2.advance(600.0)
+        o_stop = r2.step()
+        self.assertEqual(o_stop.stop_reason, StopReason.SESSION_TIME_REACHED)
+
+    def test_auto_switch_mission_by_level_outside_battle_and_cdp_crop_reload(self) -> None:
+        from unittest.mock import patch
+
+        cfg = load_config(PROJECT_DIR / "config.json")
+        cfg.mission_mode = "blacksmith_trouble"
+        cfg.mission_name = MISSION_MODE_LABELS["blacksmith_trouble"]
+        cfg.auto_switch_mission_enabled = True
+        cfg.auto_switch_at_level = 55
+        cfg.auto_switch_to_mission = "assassins_plot"
+        cfg.target_level = None
+        cfg.auto_refresh_minutes = 0.0
+        cfg.auto_recover_stuck_seconds = 0.0
+
+        loaded = load_templates(cfg, PROJECT_DIR)
+        live_path = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/scratch/live_now.png"
+        )
+        self.assertTrue(live_path.exists())
+        live_frame = cv2.imread(str(live_path))
+        self.assertIsNotNone(live_frame)
+
+        switched: list[tuple[str, str]] = []
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            cfg,
+            loaded,
+            FakeScreenBackend([live_frame]),
+            FakeInputBackend(clock),
+            clock=clock,
+            on_mission_switched=lambda m, n: switched.append((m, n)),
+        )
+        runner._last_hud_scan_at = -10.0
+        runner.step()
+        self.assertEqual(cfg.mission_mode, "assassins_plot")
+        self.assertEqual(switched, [("assassins_plot", MISSION_MODE_LABELS["assassins_plot"])])
+
+        # Verify CDP auto-crop clip & Page.reload
+        sess = CdpBrowserSession(port=9222, auto_launch=False, auto_crop_game_area=True, low_resource_browser_mode=True)
+        crop_img = np.full((400, 600, 3), 50, dtype=np.uint8)
+        ok, enc = cv2.imencode(".jpg", crop_img)
+        self.assertTrue(ok)
+        jpg_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+        calls: list[tuple[str, dict]] = []
+
+        def fake_call(method: str, params=None):
+            calls.append((method, dict(params or {})))
+            if method == "Runtime.evaluate":
+                return {"result": {"value": [1000, 1200, 100, 120, 600, 400]}}
+            if method == "Page.captureScreenshot":
+                return {"data": jpg_b64}
+            return {}
+
+        with patch.object(sess, "call", side_effect=fake_call):
+            frame, ox, oy = sess.capture_frame_with_offset()
+            self.assertEqual(frame.shape, (400, 600, 3))
+            self.assertGreater(ox, 0)
+            self.assertGreater(oy, 0)
+            shot_params = [p for m, p in calls if m == "Page.captureScreenshot"][0]
+            self.assertIn("clip", shot_params)
+            self.assertTrue(sess.reload())
+            self.assertIn(("Page.reload", {"ignoreCache": False}), calls)
+
+    def test_manual_attack_override_slots_1_to_8_and_config_roundtrip(self) -> None:
+        battle_img_path = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1795946859569_2fa55a78.jpg"
+        )
+        self.assertTrue(battle_img_path.exists())
+        frame_full = cv2.imread(str(battle_img_path))
+        self.assertIsNotNone(frame_full)
+
+        cfg = load_config(PROJECT_DIR / "config.json")
+        cfg.mission_mode = "assassins_plot"
+        cfg.manual_attack_override = True
+        cfg.manual_attack_order = ("slot_8", "slot_4", "attack")
+        cfg.low_cp_charge_ratio = 0.0
+        loaded = load_templates(cfg, PROJECT_DIR)
+
+        # Frame 1: Slot 8 active -> overrides assassins_plot early-wave and clicks Slot 8 (~748, 461)
+        # Frame 2: Darken Slot 8 (cooldown) -> automatically falls back to Slot 4 (~416, 461)
+        frame_slot8_dark = frame_full.copy()
+        frame_slot8_dark[437:485, 724:772] = (frame_slot8_dark[437:485, 724:772].astype(np.float32) * 0.35).astype(np.uint8)
+        # Frame 3: Darken both Slot 8 & Slot 4 -> falls back to Attack Biasa ('basic_attack')
+        frame_both_dark = frame_slot8_dark.copy()
+        frame_both_dark[437:485, 392:440] = (frame_both_dark[437:485, 392:440].astype(np.float32) * 0.35).astype(np.uint8)
+
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            cfg,
+            loaded,
+            FakeScreenBackend([frame_full, frame_slot8_dark, frame_both_dark]),
+            FakeInputBackend(clock),
+            clock=clock,
+            rng=random.Random(0),
+        )
+        o1 = runner.step()
+        self.assertEqual(o1.action, "cast_slot_8")
+        assert o1.click_point is not None
+        self.assertTrue(730 <= o1.click_point[0] <= 766 and 443 <= o1.click_point[1] <= 479)
+
+        runner._reset_turn_flags()
+        o2 = runner.step()
+        self.assertEqual(o2.action, "cast_slot_4")
+        assert o2.click_point is not None
+        self.assertTrue(398 <= o2.click_point[0] <= 434 and 443 <= o2.click_point[1] <= 479)
+
+        runner._reset_turn_flags()
+        o3 = runner.step()
+        self.assertEqual(o3.action, "basic_attack")
+
+        # When override is OFF, normal script runs (in blacksmith_trouble it casts Hellfire / btn_jutsu_2)
+        cfg_script = load_config(PROJECT_DIR / "config.json")
+        cfg_script.mission_mode = "blacksmith_trouble"
+        cfg_script.manual_attack_override = False
+        cfg_script.low_cp_charge_ratio = 0.0
+        # Add upgraded Hellfire at Slot 2 center just in case battle screenshot had old Hellfire
+        frame_script = frame_full.copy()
+        hf = loaded["btn_jutsu_2"].bgr
+        frame_script[461 - hf.shape[0] // 2 : 461 - hf.shape[0] // 2 + hf.shape[0], 310 - hf.shape[1] // 2 : 310 - hf.shape[1] // 2 + hf.shape[1]] = hf
+        r_script = BossMissionRunner(cfg_script, loaded, FakeScreenBackend([frame_script]), FakeInputBackend(clock), clock=clock)
+        self.assertEqual(r_script.step().action, "cast_jutsu_2")
+
+        # Config roundtrip for manual_attack_override & manual_attack_order
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "manual.json"
+            save_config(cfg, p)
+            loaded_cfg = load_config(p)
+            self.assertTrue(loaded_cfg.manual_attack_override)
+            self.assertEqual(loaded_cfg.manual_attack_order, ("slot_8", "slot_4", "attack"))
+
+    def test_corrupted_hud_level_80_read_rejected_and_outlier_ignored(self) -> None:
+        from unittest.mock import patch
+        from bot.progress import infer_level_from_max_xp, read_hud_xp_and_level
+
+        # 1. Tightened 2.0% tolerance rejects corrupted 7-digit Lv 55 read (~5,286,561 -> Lv 80 false positive)
+        self.assertIsNone(infer_level_from_max_xp(5286561))
+        self.assertEqual(infer_level_from_max_xp(528656), 55)
+        self.assertEqual(infer_level_from_max_xp(528555), 55)
+        self.assertEqual(infer_level_from_max_xp(479982), 54)
+
+        cfg = load_config(PROJECT_DIR / "config.json")
+        tmpls = load_templates(cfg, PROJECT_DIR)
+        matcher = TemplateMatcher()
+
+        live_path = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/scratch/live_now.png"
+        )
+        bar54_path = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1795946947831_436c0dd3.png"
+        )
+        self.assertTrue(live_path.exists() and bar54_path.exists())
+        live_im = cv2.imread(str(live_path))
+        bar54_im = cv2.imread(str(bar54_path))
+        assert live_im is not None and bar54_im is not None
+
+        stats_live = read_hud_xp_and_level(live_im, 0, 0, matcher, tmpls.get("hud_cp_icon"))
+        self.assertIsNotNone(stats_live)
+        assert stats_live is not None
+        self.assertEqual(stats_live.level, 55)
+
+        stats_54 = read_hud_xp_and_level(bar54_im, 0, 0, matcher, tmpls.get("hud_cp_icon"))
+        self.assertIsNotNone(stats_54)
+        assert stats_54 is not None
+        self.assertEqual(stats_54.level, 54)
+
+        # 2. If yellow badge is masked/conflicts (say Lv 55 badge vs forged Lv 80 max_xp), cross-check rejects it
+        with patch("bot.progress._read_hud_badge_level", return_value=80):
+            self.assertIsNone(read_hud_xp_and_level(live_im, 0, 0, matcher, tmpls.get("hud_cp_icon")))
+
+        # 3. Extra noise digit painted far right on XP bar does not contaminate contiguous string
+        noisy_live = live_im.copy()
+        cv2.putText(noisy_live, "1", (292, 426), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        stats_noisy = read_hud_xp_and_level(noisy_live, 0, 0, matcher, tmpls.get("hud_cp_icon"))
+        self.assertIsNotNone(stats_noisy)
+        assert stats_noisy is not None
+        self.assertEqual(stats_noisy.level, 55)
+
+        # 4. BossMissionRunner ignores outlier level jump (Lv 55 -> Lv 80) without stopping or switching mission
+        cfg.mission_mode = "blacksmith_trouble"
+        cfg.target_level = 60
+        cfg.auto_switch_mission_enabled = True
+        cfg.auto_switch_at_level = 60
+        cfg.auto_switch_to_mission = "assassins_plot"
+        clock = FakeClock()
+        runner = BossMissionRunner(
+            cfg,
+            tmpls,
+            FakeScreenBackend([np.full((400, 500, 3), 24, dtype=np.uint8)]),
+            FakeInputBackend(clock),
+            clock=clock,
+        )
+        runner.progress.current_level = 55
+        runner._last_hud_scan_at = -10.0
+        with patch("bot.runner.read_hud_xp_and_level", return_value=HudStats(level=80, current_xp=100, max_xp=5109405)):
+            out = runner.step()
+        self.assertIsNone(out.stop_reason)
+        self.assertEqual(cfg.mission_mode, "blacksmith_trouble")
+        self.assertEqual(runner.progress.current_level, 55)
+
+    def test_auto_shutdown_config_roundtrip_and_mocked_power_commands(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from bot.power import abort_pc_shutdown, schedule_pc_shutdown
+
+        default_cfg = BotConfig()
+        self.assertFalse(default_cfg.auto_shutdown_on_complete)
+
+        cfg = BotConfig(auto_shutdown_on_complete=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "shutdown_cfg.json"
+            save_config(cfg, p)
+            loaded = load_config(p)
+            self.assertTrue(loaded.auto_shutdown_on_complete)
+
+        recorded_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            recorded_cmds.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch("bot.power.sys.platform", "win32"), patch("bot.power.subprocess.run", side_effect=fake_run):
+            self.assertTrue(schedule_pc_shutdown(60, "target_level_reached"))
+            self.assertTrue(abort_pc_shutdown())
+
+        self.assertEqual(recorded_cmds[0][:4], ["shutdown", "/s", "/t", "60"])
+        self.assertEqual(recorded_cmds[1], ["shutdown", "/a"])
+
+    def test_discord_remote_bot_commands_screenshot_and_rest_helpers(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from bot.discord_remote import (
+            DiscordRemoteBot,
+            resolve_channel_id_from_webhook,
+            send_discord_channel_message,
+        )
+
+        # 1. Config JSON roundtrip
+        cfg = BotConfig(
+            discord_bot_token="tok_secret_123",
+            discord_channel_id="987654321",
+            discord_allowed_user_ids=("111222333",),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "discord_cfg.json"
+            save_config(cfg, p)
+            loaded = load_config(p)
+            self.assertEqual(loaded.discord_bot_token, "tok_secret_123")
+            self.assertEqual(loaded.discord_channel_id, "987654321")
+            self.assertEqual(loaded.discord_allowed_user_ids, ("111222333",))
+
+        # 2. All !commands via handle_command
+        ctrl = MacroController(start_active=False)
+        sample_frame = np.full((180, 320, 3), 85, dtype=np.uint8)
+        tracker = MissionProgressTracker(mission_mode="blacksmith_trouble", target_level=60)
+        tracker.update_hud_stats(HudStats(level=55, current_xp=50000, max_xp=528656))
+        tracker.record_mission_completed("blacksmith_trouble", duration_seconds=118.0)
+
+        changed_count = [0]
+        reloads = [0]
+        shutdown_pending_states: list[bool] = []
+        bot = DiscordRemoteBot(
+            cfg,
+            ctrl,
+            capture_frame_fn=lambda: sample_frame,
+            get_status_fn=lambda: {"snap": tracker.snapshot(), "runs": 1, "refills": 0, "last_action": "cast_jutsu_2"},
+            reload_browser_fn=lambda: reloads.__setitem__(0, reloads[0] + 1) or True,
+            on_config_changed=lambda: changed_count.__setitem__(0, changed_count[0] + 1),
+            on_shutdown_changed=lambda pending: shutdown_pending_states.append(pending),
+        )
+
+        self.assertIsNone(bot.handle_command("halo biasa"))
+        r_help = bot.handle_command("!help")
+        self.assertIsNotNone(r_help)
+        assert r_help is not None
+        self.assertIn("!ss", r_help.description)
+
+        r_ss = bot.handle_command("!ss")
+        assert r_ss is not None
+        self.assertIsNotNone(r_ss.frame_bgr)
+        self.assertIn("Lv 55", r_ss.description)
+
+        r_stat = bot.handle_command("!status")
+        assert r_stat is not None
+        self.assertIn("XP/jam", r_stat.description)
+
+        bot.handle_command("!on")
+        self.assertTrue(ctrl.is_active)
+        bot.handle_command("!off")
+        self.assertFalse(ctrl.is_active)
+
+        bot.handle_command("!mission assassins")
+        self.assertEqual(cfg.mission_mode, "assassins_plot")
+
+        bot.handle_command("!recruit smart")
+        self.assertTrue(cfg.auto_recruit_friends)
+        self.assertEqual(cfg.recruit_mode, "smart")
+
+        bot.handle_command("!attack 8 4 attack")
+        self.assertTrue(cfg.manual_attack_override)
+        self.assertEqual(cfg.manual_attack_order, ("slot_8", "slot_4", "attack"))
+
+        bot.handle_command("!attack script")
+        self.assertFalse(cfg.manual_attack_override)
+
+        bot.handle_command("!target 65")
+        self.assertEqual(cfg.target_level, 65)
+        bot.handle_command("!target off")
+        self.assertIsNone(cfg.target_level)
+
+        r_ref = bot.handle_command("!refresh")
+        assert r_ref is not None
+        self.assertEqual(reloads[0], 1)
+
+        with patch("bot.discord_remote.schedule_pc_shutdown", return_value=True) as m_sched, patch(
+            "bot.discord_remote.abort_pc_shutdown", return_value=True
+        ) as m_abort:
+            bot.handle_command("!shutdown on")
+            self.assertTrue(cfg.auto_shutdown_on_complete)
+            bot.handle_command("!shutdown now")
+            m_sched.assert_called_once()
+            bot.handle_command("!shutdown batal")
+            m_abort.assert_called_once()
+        self.assertEqual(shutdown_pending_states, [True, False])
+        self.assertGreaterEqual(changed_count[0], 6)
+
+        bot.handle_command("!stop")
+        self.assertTrue(ctrl.stop_requested)
+
+        # 3. REST helpers with mocked urlopen
+        captured_reqs: list[tuple[str, str, bytes | None]] = []
+
+        class FakeResp:
+            def __init__(self, status: int, data: bytes) -> None:
+                self.status = status
+                self._data = data
+
+            def read(self) -> bytes:
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args) -> None:
+                pass
+
+        def fake_urlopen(req, timeout=10.0):
+            captured_reqs.append((req.get_method(), req.full_url, req.data))
+            if req.get_method() == "GET":
+                return FakeResp(200, json.dumps({"channel_id": "555666777"}).encode("utf-8"))
+            return FakeResp(200, json.dumps({"id": "999"}).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            cid = resolve_channel_id_from_webhook("https://discord.com/api/webhooks/1/abc")
+            self.assertEqual(cid, "555666777")
+            ok_send = send_discord_channel_message(
+                cid,
+                "tok_secret_123",
+                title="Test",
+                description="Body",
+                frame_bgr=sample_frame,
+            )
+            self.assertTrue(ok_send)
+        self.assertEqual(captured_reqs[1][0], "POST")
+        self.assertIn("/channels/555666777/messages", captured_reqs[1][1])
+        assert captured_reqs[1][2] is not None
+        self.assertIn(b"screenshot.jpg", captured_reqs[1][2])
+
+    def test_forest_walk_fix_repeat_stuck_recovery_and_auto_login(self) -> None:
+        from unittest.mock import patch
+        from bot.discord_remote import DiscordRemoteBot
+
+        # 1. Config defaults & login_history roundtrip
+        default_cfg = BotConfig()
+        self.assertFalse(default_cfg.auto_crop_game_area)
+        self.assertTrue(default_cfg.auto_login_enabled)
+
+        cfg_login = BotConfig(
+            auto_login_enabled=True,
+            login_username="edgaar",
+            login_password="secret_pw",
+            login_history=[{"username": "edgaar", "password": "secret_pw"}],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "login_cfg.json"
+            save_config(cfg_login, p)
+            loaded_cfg = load_config(p)
+            self.assertEqual(loaded_cfg.login_username, "edgaar")
+            self.assertEqual(loaded_cfg.login_password, "secret_pw")
+            self.assertEqual(loaded_cfg.login_history, [{"username": "edgaar", "password": "secret_pw"}])
+
+        # 2. Forest walk clicks directly on dog -> slightly right -> slightly left (never bottom-right corner)
+        patches = {
+            "npc_battle_dog": make_distinct_patch(40, 120, (55, 55, 70), (200, 180, 140), "triangle"),
+        }
+        loaded = {
+            k: load_template_from_array(TemplateSpec(name=k, filename=f"{k}.png", threshold=0.80, check_color=False), v)
+            for k, v in patches.items()
+        }
+        dog_frame = np.full((520, 760, 3), 24, dtype=np.uint8)
+        dog_frame[200:240, 300:420] = patches["npc_battle_dog"]  # center = (360, 220)
+
+        class ReloadAndLoginScreen(FakeScreenBackend):
+            def __init__(self, frames: list[np.ndarray], login_seq: list[str] | None = None) -> None:
+                super().__init__(frames)
+                self.reloads = 0
+                self.login_seq = list(login_seq or [])
+                self.login_calls: list[tuple[str, str]] = []
+
+            def reload(self) -> bool:
+                self.reloads += 1
+                return True
+
+            def try_auto_login(self, u: str, pw: str) -> str:
+                self.login_calls.append((u, pw))
+                return self.login_seq.pop(0) if self.login_seq else "none"
+
+        cfg = BotConfig(
+            mission_mode="blacksmith_trouble",
+            auto_recruit_friends=False,
+            auto_refresh_minutes=120.0,
+            auto_recover_stuck_seconds=120.0,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+            login_username="edgaar",
+            login_password="pw123",
+        )
+        scr_walk = ReloadAndLoginScreen([dog_frame] * 30)
+        clock = FakeClock()
+        runner = BossMissionRunner(cfg, loaded, scr_walk, FakeInputBackend(clock), clock=clock, rng=random.Random(0))
+
+        xs_walk: list[int] = []
+        ys_walk: list[int] = []
+        for _ in range(3):
+            out = runner.step()
+            self.assertEqual(out.action, "click_npc_battle_dog")
+            assert out.click_point is not None
+            xs_walk.append(out.click_point[0])
+            ys_walk.append(out.click_point[1])
+            clock.advance(0.6)
+        # Attempt 0: on dog (~360), Attempt 1: slightly right (~425), Attempt 2: slightly left (~295), Y stays near dog (224, not +45)
+        self.assertTrue(350 <= xs_walk[0] <= 370)
+        self.assertTrue(415 <= xs_walk[1] <= 435)
+        self.assertTrue(285 <= xs_walk[2] <= 305)
+        self.assertTrue(all(214 <= y <= 234 for y in ys_walk))
+
+        # 3. Repeat clicking npc_battle_dog >= 20 times over >= 45s triggers auto_recover_reload!
+        for _ in range(18):
+            runner.step()
+            clock.advance(2.5)
+        out_rec = runner.step()
+        self.assertEqual(out_rec.action, "auto_recover_reload")
+        self.assertEqual(scr_walk.reloads, 1)
+
+        # 4. External reload resets refresh timer so auto-refresh does not fire immediately after
+        runner.last_browser_refresh_at = clock() - (125 * 60.0)
+        runner.notify_external_reload()
+        self.assertEqual(runner.last_browser_refresh_at, clock())
+
+        # 5. Runner auto-clicks PLAY NOW! then submits Login credentials
+        blank = np.full((300, 400, 3), 24, dtype=np.uint8)
+        scr_login = ReloadAndLoginScreen([blank, blank], login_seq=["clicked_play_now", "submitted_login"])
+        r_login = BossMissionRunner(cfg, {}, scr_login, FakeInputBackend(clock), clock=clock)
+        clock.advance(5.0)
+        self.assertEqual(r_login.step().action, "click_play_now")
+        clock.advance(5.0)
+        self.assertEqual(r_login.step().action, "auto_login_submitted")
+        self.assertEqual(scr_login.login_calls, [("edgaar", "pw123"), ("edgaar", "pw123")])
+
+        # 6. CdpBrowserSession.try_web_auto_login DOM calls
+        sess = CdpBrowserSession(port=9222, auto_launch=False)
+        with patch.object(sess, "call", return_value={"result": {"value": "submitted_login"}}) as m_call:
+            self.assertEqual(sess.try_web_auto_login("edgaar", 'p"w'), "submitted_login")
+            m_call.assert_called_once()
+
+        # 7. Discord !login & !akun mask password and save history
+        ctrl = MacroController(start_active=False)
+        changed = [0]
+        login_triggers: list[tuple[str, str]] = []
+
+        def fake_try_login(u: str, pw: str) -> str:
+            login_triggers.append((u, pw))
+            return "clicked_play_now" if len(login_triggers) == 1 else "submitted_login"
+
+        bot = DiscordRemoteBot(
+            cfg,
+            ctrl,
+            capture_frame_fn=lambda: blank,
+            get_status_fn=lambda: {"snap": None, "runs": 0, "refills": 0, "last_action": "-"},
+            reload_browser_fn=lambda: True,
+            on_config_changed=lambda: changed.__setitem__(0, changed[0] + 1),
+            try_login_fn=fake_try_login,
+        )
+        with patch("bot.discord_remote.time.sleep"):
+            res_set = bot.handle_command("!login altuser mySuperSecret")
+        assert res_set is not None
+        self.assertNotIn("mySuperSecret", res_set.description)
+        self.assertIn("altuser", res_set.description)
+        self.assertEqual(cfg.login_username, "altuser")
+        self.assertEqual(cfg.login_password, "mySuperSecret")
+        self.assertEqual(login_triggers, [("altuser", "mySuperSecret"), ("altuser", "mySuperSecret")])
+
+        res_list = bot.handle_command("!akun")
+        assert res_list is not None
+        self.assertIn("altuser", res_list.description)
+        self.assertNotIn("mySuperSecret", res_list.description)
+
+        with patch("bot.discord_remote.time.sleep"):
+            bot.handle_command("!akun altuser")
+        self.assertEqual(cfg.login_username, "altuser")
+        self.assertGreaterEqual(changed[0], 2)
+
+    def test_rock_village_mission_flow_and_discord_alias(self) -> None:
+        from bot.config import MISSION_MODES, MISSION_MODE_LABELS, TEMPLATE_CATALOG
+        from bot.discord_remote import DiscordRemoteBot
+        from bot.progress import DEFAULT_MISSION_GOLD, DEFAULT_MISSION_XP
+
+        self.assertIn("rock_village", MISSION_MODES)
+        self.assertIn("rock_village", MISSION_MODE_LABELS)
+        self.assertEqual(DEFAULT_MISSION_XP["rock_village"], 6880)
+        self.assertEqual(DEFAULT_MISSION_GOLD["rock_village"], 1400)
+        cat_names = {item.name for item in TEMPLATE_CATALOG}
+        self.assertTrue({"mission_rock_village", "npc_rock_red", "npc_rock_brown"}.issubset(cat_names))
+
+        patches = {
+            "btn_mission_room": make_distinct_patch(36, 72, (70, 120, 180), (240, 230, 120), "box"),
+            "btn_grade_a_mission": make_distinct_patch(36, 90, (30, 110, 200), (255, 255, 255), "circle"),
+            "btn_mission_next_page": make_distinct_patch(36, 42, (110, 110, 110), (235, 235, 235), "triangle"),
+            "mission_rock_village": make_distinct_patch(32, 140, (120, 95, 75), (255, 255, 255), "cross"),
+            "btn_mission_confirm_ok": make_distinct_patch(40, 40, (25, 165, 40), (255, 255, 255), "circle"),
+            "banner_click_continue": make_distinct_patch(28, 130, (20, 20, 20), (255, 220, 180), "cross"),
+            "npc_rock_red": make_distinct_patch(64, 52, (45, 45, 195), (220, 190, 160), "box"),
+            "npc_rock_brown": make_distinct_patch(60, 48, (75, 105, 145), (230, 200, 170), "triangle"),
+            "btn_attack": make_distinct_patch(38, 38, (40, 80, 210), (255, 240, 100), "triangle"),
+            "btn_charge": make_distinct_patch(38, 38, (210, 120, 40), (140, 240, 255), "circle"),
+            "mission_victory_banner": make_distinct_patch(36, 120, (55, 40, 30), (255, 215, 70), "box"),
+            "btn_mission_victory_ok": make_distinct_patch(40, 40, (30, 180, 45), (255, 255, 255), "triangle"),
+            "mission_success_banner": make_distinct_patch(38, 140, (50, 50, 50), (255, 200, 60), "box"),
+            "btn_mission_success_ok": make_distinct_patch(42, 42, (20, 175, 35), (255, 255, 255), "cross"),
+        }
+        loaded = {
+            k: load_template_from_array(
+                TemplateSpec(name=k, filename=f"{k}.png", threshold=0.80, check_color=False),
+                v,
+            )
+            for k, v in patches.items()
+        }
+
+        def make_frame(*keys: str, offsets: dict[str, tuple[int, int]] | None = None) -> np.ndarray:
+            canvas = np.full((520, 760, 3), 24, dtype=np.uint8)
+            default_pos = [
+                (40, 40),
+                (40, 200),
+                (40, 400),
+                (260, 40),
+                (260, 260),
+                (260, 440),
+                (410, 120),
+            ]
+            for idx, k in enumerate(keys):
+                patch = patches[k]
+                h, w = patch.shape[:2]
+                y, x = (offsets[k] if (offsets and k in offsets) else default_pos[idx % len(default_pos)])
+                canvas[y : y + h, x : x + w] = patch
+            return canvas
+
+        frames = [
+            make_frame("btn_mission_room"),
+            make_frame("btn_grade_a_mission"),
+            make_frame("btn_mission_next_page"),  # page 1 transition: must NOT click next_page
+            make_frame("mission_rock_village", "btn_mission_next_page"),
+            make_frame("btn_mission_confirm_ok"),
+            make_frame("banner_click_continue"),
+            make_frame("npc_rock_red", "npc_rock_brown"),  # wave 1: approaches red first
+            make_frame("btn_attack", "btn_charge"),
+            make_frame("mission_victory_banner", "btn_mission_victory_ok"),
+            make_frame("npc_rock_brown"),  # wave 2/3: approaches brown after victory reset
+            make_frame("banner_click_continue"),
+            make_frame("mission_success_banner", "btn_mission_success_ok"),
+        ]
+
+        cfg = BotConfig(
+            mission_mode="rock_village",
+            mission_name=MISSION_MODE_LABELS["rock_village"],
+            auto_recruit_friends=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+            auto_refresh_minutes=0.0,
+        )
+        clock = FakeClock()
+        scr = FakeScreenBackend(frames)
+        runner = BossMissionRunner(cfg, loaded, scr, FakeInputBackend(clock), clock=clock, rng=random.Random(0))
+
+        actions: list[str] = []
+        for _ in range(len(frames)):
+            out = runner.step()
+            actions.append(out.action)
+            clock.advance(0.7)
+
+        self.assertNotIn("mission_next_page", actions)
+        self.assertEqual(
+            actions,
+            [
+                "click_mission_room",
+                "click_grade_a_mission",
+                "wait_animation_or_load",
+                "select_rock_village",
+                "confirm_rock_village",
+                "click_story_continue",
+                "click_npc_rock_red",
+                "basic_attack",
+                "click_mission_victory_ok",
+                "click_npc_rock_brown",
+                "click_story_continue",
+                "click_mission_success_ok",
+            ],
+        )
+        self.assertEqual(runner.runs_completed, 1)
+        self.assertEqual(runner.progress.total_xp_gained, 6880)
+        self.assertEqual(runner.progress.total_gold_gained, 1400)
+
+        ctrl = MacroController(start_active=False)
+        bot = DiscordRemoteBot(
+            cfg,
+            ctrl,
+            capture_frame_fn=lambda: frames[0],
+            get_status_fn=lambda: {"snap": None, "runs": 0, "refills": 0, "last_action": "-"},
+            reload_browser_fn=lambda: True,
+            on_config_changed=lambda: None,
+        )
+        cfg.mission_mode = "blacksmith_trouble"
+        res_cmd = bot.handle_command("!mission rock")
+        assert res_cmd is not None
+        self.assertEqual(cfg.mission_mode, "rock_village")
+        self.assertIn("Rock Village", res_cmd.description)
+
+    def test_generic_char_slot_select_and_clean_friend_export(self) -> None:
+        import json
+        import zipfile
+        from export_untuk_teman import build_friend_zip
+
+        # 1. Verify generic char_slot_level -> btn_char_play works in both Grade A & Turkey modes
+        patches = {
+            "char_slot_level": make_distinct_patch(24, 58, (30, 120, 210), (255, 215, 60), "box"),
+            "btn_char_play": make_distinct_patch(38, 111, (25, 160, 40), (255, 255, 255), "circle"),
+        }
+        loaded = {
+            k: load_template_from_array(
+                TemplateSpec(name=k, filename=f"{k}.png", threshold=0.80, check_color=False),
+                v,
+            )
+            for k, v in patches.items()
+        }
+        frame_select = np.full((520, 760, 3), 24, dtype=np.uint8)
+        frame_select[180:204, 240:298] = patches["char_slot_level"]
+
+        frame_play = frame_select.copy()
+        frame_play[360:398, 520:631] = patches["btn_char_play"]
+
+        for mode in ("rock_village", "turkey_pumpkin"):
+            cfg = BotConfig(
+                mission_mode=mode,
+                auto_recruit_friends=False,
+                poll_interval_seconds=0.01,
+                click_delay_range=(0.0, 0.0),
+                post_action_wait_seconds=0.01,
+                auto_refresh_minutes=0.0,
+            )
+            clock = FakeClock()
+            scr = FakeScreenBackend([frame_select, frame_play])
+            runner = BossMissionRunner(cfg, loaded, scr, FakeInputBackend(clock), clock=clock)
+            self.assertEqual(runner.step().action, "select_char_slot")
+            clock.advance(0.6)
+            self.assertEqual(runner.step().action, "click_char_play")
+
+        # 2. Verify build_friend_zip creates a sanitized, credential-free ZIP
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            out_zip = Path(tmp) / "NinjaSagaMacro_UntukTeman.zip"
+            built_path, count = build_friend_zip(repo_root, out_zip)
+            self.assertTrue(built_path.exists())
+            self.assertGreater(count, 20)
+
+            with zipfile.ZipFile(built_path, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("NinjaSagaMacro/config.json", names)
+                self.assertIn("NinjaSagaMacro/0_INSTALL_UNTUK_TEMAN.bat", names)
+                self.assertIn("NinjaSagaMacro/CARA_PAKAI_TEMAN.txt", names)
+                self.assertIn("NinjaSagaMacro/templates/char_slot_level.png", names)
+                self.assertIn("NinjaSagaMacro/templates/mission_rock_village.png", names)
+
+                for forbidden_part in (
+                    "browser_profile",
+                    ".venv",
+                    "debug",
+                    "char_edgaar.png",
+                    "friend_wyz.png",
+                    "friend_emdiphi.png",
+                    "originals",
+                ):
+                    self.assertFalse(
+                        any(forbidden_part in n for n in names),
+                        f"File sensitif/pribadi '{forbidden_part}' tidak boleh masuk ZIP!",
+                    )
+
+                exported_cfg = json.loads(zf.read("NinjaSagaMacro/config.json").decode("utf-8"))
+                self.assertEqual(exported_cfg["login_username"], "")
+                self.assertEqual(exported_cfg["login_password"], "")
+                self.assertEqual(exported_cfg["login_history"], [])
+                self.assertEqual(exported_cfg["discord_bot_token"], "")
+                self.assertEqual(exported_cfg["discord_webhook_url"], "")
+                self.assertEqual(exported_cfg["discord_channel_id"], "")
+                self.assertIsNone(exported_cfg["game_region"])
+                self.assertEqual(exported_cfg["browser_prefer_monitor"], "primary")
+                self.assertTrue(exported_cfg["manual_attack_override"])
+                self.assertEqual(exported_cfg["recruit_mode"], "smart")
+
+                # Validate exported JSON loads cleanly through load_config()
+                tmp_cfg_path = Path(tmp) / "exported_cfg.json"
+                tmp_cfg_path.write_text(json.dumps(exported_cfg), encoding="utf-8")
+                parsed_cfg = load_config(tmp_cfg_path)
+                self.assertEqual(parsed_cfg.browser_prefer_monitor, "primary")
+
+        # 3. Verify repo collaboration files (.gitignore + config.example.json)
+        gitignore_txt = (repo_root / ".gitignore").read_text(encoding="utf-8")
+        for ignored_entry in ("config.json", "browser_profile/", ".venv/", "debug/", "*.zip", "templates/char_edgaar.png"):
+            self.assertIn(ignored_entry, gitignore_txt)
+
+        example_cfg_path = repo_root / "config.example.json"
+        self.assertTrue(example_cfg_path.exists())
+        example_cfg = load_config(example_cfg_path)
+        self.assertEqual(example_cfg.login_username, "")
+        self.assertEqual(example_cfg.login_password, "")
+        self.assertEqual(example_cfg.login_history, [])
+        self.assertEqual(example_cfg.discord_bot_token, "")
+        self.assertEqual(example_cfg.discord_webhook_url, "")
+        self.assertEqual(example_cfg.discord_channel_id, "")
+        self.assertEqual(example_cfg.browser_prefer_monitor, "primary")
+        self.assertTrue(example_cfg.manual_attack_override)
+        self.assertEqual(example_cfg.recruit_mode, "smart")
+
+
+if __name__ == "__main__":
+    unittest.main()
