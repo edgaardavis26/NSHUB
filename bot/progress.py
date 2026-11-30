@@ -490,16 +490,66 @@ def read_friend_card_level(frame: np.ndarray, lx: int, ly: int, bw: int) -> int 
     return None
 
 
-def _preprocess_name_crop_for_ocr(strip: np.ndarray, *, top_white: bool = False) -> np.ndarray:
-    """Isolate bright yellow/white friend name text on black-on-white 4x upscaled canvas."""
-    hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+def _preprocess_name_crop_for_ocr(
+    strip: np.ndarray,
+    *,
+    top_white: bool = False,
+    mode: str = "smooth",
+) -> np.ndarray:
+    """Upscale 4x bicubic first so thin ~10px Ninja Saga text stays unbroken, then extract crisp dark-on-white text."""
+    up = cv2.resize(strip, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+    hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
+    v_chan = hsv[:, :, 2].astype(np.float32)
+    s_chan = hsv[:, :, 1]
     if top_white:
-        mask = ((hsv[:, :, 2] > 190) & (hsv[:, :, 1] < 55)).astype(np.uint8) * 255
+        v_chan = np.where(s_chan < 95, v_chan, v_chan * 0.25)
+
+    if mode == "sharp":
+        thr_val = 190 if top_white else 160
+        mask = (v_chan >= thr_val).astype(np.uint8) * 255
+        if top_white:
+            mask = ((v_chan >= 185) & (s_chan < 75)).astype(np.uint8) * 255
+        inv = 255 - mask
     else:
-        mask = ((hsv[:, :, 2] > 165) & (hsv[:, :, 1] < 130)).astype(np.uint8) * 255
-    inv = 255 - mask
-    padded = cv2.copyMakeBorder(inv, 16, 16, 24, 24, cv2.BORDER_CONSTANT, value=255)
-    return cv2.resize(padded, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+        lo = float(np.percentile(v_chan, 20))
+        hi = max(lo + 25.0, float(np.percentile(v_chan, 98)))
+        norm = np.clip((v_chan - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
+        inv = 255 - norm
+
+    return cv2.copyMakeBorder(inv, 20, 20, 28, 28, cv2.BORDER_CONSTANT, value=255)
+
+
+def _normalize_ocr_fuzzy(text: str) -> str:
+    """Fold common 10px bitmap OCR confusions (q/g, 0/o, 1/i/l, rn/m, vv/w) for resilient comparison."""
+    alnum = "".join(ch for ch in (text or "").strip().lower() if ch.isalnum())
+    alnum = alnum.replace("rn", "m").replace("vv", "w")
+    return alnum.translate(str.maketrans({"q": "g", "0": "o", "1": "l", "i": "l"}))
+
+
+def _ocr_read_quality(text: str) -> float:
+    alnum = "".join(ch for ch in text if ch.isalnum())
+    if len(alnum) < 2:
+        return 0.0
+    letters = sum(1 for ch in alnum if ch.isalpha())
+    return float(len(alnum)) + (letters / float(len(alnum))) * 2.0
+
+
+def _pick_best_ocr_name(bot_smooth: str, bot_sharp: str, top_smooth: str) -> str:
+    """Pick the cleanest friend name from 3 OCR passes (smooth bottom, sharp bottom, smooth top)."""
+    bs = _sanitize_ocr_username(bot_smooth)
+    bh = _sanitize_ocr_username(bot_sharp)
+    ts = _sanitize_ocr_username(top_smooth)
+
+    if bs and bh and _normalize_ocr_fuzzy(bs) == _normalize_ocr_fuzzy(bh) and len(bs) >= 2:
+        return bs
+    if bs and len(bs) >= 3 and (not ts or len(ts) < 3):
+        return bs
+    if (not bs or len(bs) < 3) and ts and len(ts) >= 3:
+        return ts
+    cands = [c for c in (bs, ts, bh) if c]
+    if not cands:
+        return ""
+    return max(cands, key=_ocr_read_quality)
 
 
 def _sanitize_ocr_username(text: str) -> str:
@@ -597,8 +647,8 @@ def scan_friendlist_cards(
     }
     levels: list[int | None] = []
     matched_names: list[str | None] = []
-    ocr_indices: list[int] = []
-    ocr_bottom_crops: list[np.ndarray] = []
+    ocr_meta: list[tuple[int, int]] = []  # (card_idx, pass_id: 0=bot_smooth, 1=bot_sharp, 2=top_smooth)
+    ocr_crops: list[np.ndarray] = []
 
     for idx, btn in enumerate(buttons):
         assert btn.box is not None
@@ -629,35 +679,29 @@ def scan_friendlist_cards(
                 max(0, ly - 23) : max(1, ly - 2),
                 max(0, lx - 10) : min(frame.shape[1], lx + bw + 10),
             ]
+            top_crop = frame[
+                max(0, ly - 126) : max(1, ly - 108),
+                max(0, lx - 10) : min(frame.shape[1], lx + bw + 10),
+            ]
             if bot_crop.shape[0] >= 8 and bot_crop.shape[1] >= 16:
-                ocr_indices.append(idx)
-                ocr_bottom_crops.append(_preprocess_name_crop_for_ocr(bot_crop, top_white=False))
+                ocr_meta.append((idx, 0))
+                ocr_crops.append(_preprocess_name_crop_for_ocr(bot_crop, top_white=False, mode="smooth"))
+                ocr_meta.append((idx, 1))
+                ocr_crops.append(_preprocess_name_crop_for_ocr(bot_crop, top_white=False, mode="sharp"))
+            if top_crop.shape[0] >= 8 and top_crop.shape[1] >= 16:
+                ocr_meta.append((idx, 2))
+                ocr_crops.append(_preprocess_name_crop_for_ocr(top_crop, top_white=True, mode="smooth"))
 
-    if read_names and ocr_bottom_crops:
-        bot_texts = _batch_ocr_windows_winrt(ocr_bottom_crops)
-        fallback_indices: list[int] = []
-        fallback_crops: list[np.ndarray] = []
-        for pos, text in zip(ocr_indices, bot_texts):
-            if text:
-                matched_names[pos] = text
-            else:
-                btn_box = buttons[pos].box
-                assert btn_box is not None
-                lx = btn_box[0] - ox
-                ly = btn_box[1] - oy
-                bw = btn_box[2]
-                top_crop = frame[
-                    max(0, ly - 126) : max(1, ly - 104),
-                    max(0, lx - 10) : min(frame.shape[1], lx + bw + 10),
-                ]
-                if top_crop.shape[0] >= 8 and top_crop.shape[1] >= 16:
-                    fallback_indices.append(pos)
-                    fallback_crops.append(_preprocess_name_crop_for_ocr(top_crop, top_white=True))
-        if fallback_crops:
-            top_texts = _batch_ocr_windows_winrt(fallback_crops)
-            for pos, text in zip(fallback_indices, top_texts):
-                if text:
-                    matched_names[pos] = text
+    if read_names and ocr_crops:
+        texts = _batch_ocr_windows_winrt(ocr_crops)
+        per_card: dict[int, list[str]] = {}
+        for (card_idx, pass_id), text in zip(ocr_meta, texts):
+            bucket = per_card.setdefault(card_idx, ["", "", ""])
+            bucket[pass_id] = text
+        for card_idx, (bs, bh, ts) in per_card.items():
+            picked = _pick_best_ocr_name(bs, bh, ts)
+            if picked:
+                matched_names[card_idx] = picked
 
     cards: list[FriendCard] = []
     for idx, btn in enumerate(buttons, start=1):
@@ -729,7 +773,7 @@ def find_recruit_button_by_custom_name(
         assert btn.box is not None
         lx = btn.box[0] - ox
         ly = btn.box[1] - oy
-        # Inspect both the bottom yellow name (just above Recruit) and top white name (above avatar)
+        # Inspect both the bottom yellow name (just above Recruit) and top white name (strictly above avatar head)
         strips = [
             (
                 False,
@@ -737,7 +781,7 @@ def find_recruit_button_by_custom_name(
             ),
             (
                 True,
-                frame[max(0, ly - 126) : max(1, ly - 96), max(0, lx - 6) : min(frame.shape[1], lx + rw + 6)],
+                frame[max(0, ly - 126) : max(1, ly - 108), max(0, lx - 6) : min(frame.shape[1], lx + rw + 6)],
             ),
         ]
         best_for_btn = 0.0
@@ -773,13 +817,13 @@ def find_recruit_button_by_custom_name(
             lx = btn.box[0] - ox
             ly = btn.box[1] - oy
             bot_crop = frame[max(0, ly - 24) : max(1, ly - 1), max(0, lx - 10) : min(frame.shape[1], lx + rw + 10)]
-            top_crop = frame[max(0, ly - 126) : max(1, ly - 104), max(0, lx - 10) : min(frame.shape[1], lx + rw + 10)]
+            top_crop = frame[max(0, ly - 126) : max(1, ly - 108), max(0, lx - 10) : min(frame.shape[1], lx + rw + 10)]
             if bot_crop.shape[0] >= 8 and bot_crop.shape[1] >= 16:
                 ocr_meta.append(idx)
-                ocr_crops.append(_preprocess_name_crop_for_ocr(bot_crop, top_white=False))
+                ocr_crops.append(_preprocess_name_crop_for_ocr(bot_crop, top_white=False, mode="smooth"))
             if top_crop.shape[0] >= 8 and top_crop.shape[1] >= 16:
                 ocr_meta.append(idx)
-                ocr_crops.append(_preprocess_name_crop_for_ocr(top_crop, top_white=True))
+                ocr_crops.append(_preprocess_name_crop_for_ocr(top_crop, top_white=True, mode="smooth"))
 
         if ocr_crops:
             ocr_texts = _batch_ocr_windows_winrt(ocr_crops)
@@ -788,21 +832,28 @@ def find_recruit_button_by_custom_name(
             for btn_idx, txt in zip(ocr_meta, ocr_texts):
                 obs_low = txt.strip().lower()
                 obs_alnum = "".join(ch for ch in obs_low if ch.isalnum())
+                obs_fuzzy = _normalize_ocr_fuzzy(obs_low)
                 if not obs_alnum or obs_low.startswith("teman #"):
                     continue
                 for cname in candidate_names:
                     tgt_low = cname.strip().lower()
                     tgt_alnum = "".join(ch for ch in tgt_low if ch.isalnum())
+                    tgt_fuzzy = _normalize_ocr_fuzzy(tgt_low)
                     if not tgt_alnum:
                         continue
-                    if obs_alnum == tgt_alnum:
+                    if obs_alnum == tgt_alnum or (tgt_fuzzy and obs_fuzzy == tgt_fuzzy):
                         ratio = 1.0
-                    elif tgt_alnum in obs_alnum or obs_alnum in tgt_alnum:
+                    elif (
+                        tgt_alnum in obs_alnum
+                        or obs_alnum in tgt_alnum
+                        or (tgt_fuzzy and (tgt_fuzzy in obs_fuzzy or obs_fuzzy in tgt_fuzzy))
+                    ):
                         ratio = 0.92
                     else:
                         ratio = max(
                             difflib.SequenceMatcher(None, tgt_low, obs_low).ratio(),
                             difflib.SequenceMatcher(None, tgt_alnum, obs_alnum).ratio(),
+                            difflib.SequenceMatcher(None, tgt_fuzzy, obs_fuzzy).ratio(),
                         )
                     if ratio > best_ratio:
                         best_ratio = ratio

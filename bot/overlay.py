@@ -247,7 +247,7 @@ class MacroToggleHUD:
         self.root = tk.Tk()
         self.root.title("NSHUB · Ninja Saga Unified Smart Macro")
         self.root.attributes("-topmost", True)
-        self.root.resizable(False, False)
+        self.root.resizable(False, True)
         self.root.geometry(position)
         self.root.configure(bg=_BG_ROOT)
         self.root.protocol("WM_DELETE_WINDOW", self._on_stop)
@@ -323,9 +323,149 @@ class MacroToggleHUD:
         )
         self.error_lbl.pack(fill=tk.X, padx=10, pady=(0, 2))
 
+        # --- Bottom bar & live Status/Log pinned first so laptops (768p) NEVER clip controls ---
+        self._initial_position = position
+        bottom = tk.Frame(self.root, bg=_BG_ROOT)
+        bottom.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 8))
+        tk.Label(
+            bottom, text="Alt+X / F8 | Ctrl+Alt+Q", bg=_BG_ROOT, fg=_FG_MUTED, font=("Segoe UI", 8)
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            bottom,
+            text="STOP",
+            command=self._on_stop,
+            bg="#dc2626",
+            activebackground="#b91c1c",
+            fg="#ffffff",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=8,
+            pady=2,
+        ).pack(side=tk.RIGHT)
+
+        self.git_upload_btn = tk.Button(
+            bottom,
+            text="⬆ Upload",
+            command=self._on_git_upload_clicked,
+            bg="#4f46e5",
+            activebackground="#4338ca",
+            fg="#ffffff",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=7,
+            pady=2,
+        )
+        self.git_upload_btn.pack(side=tk.RIGHT, padx=(0, 5))
+
+        self.git_update_btn = tk.Button(
+            bottom,
+            text="⬇ Update",
+            command=self._on_git_update_clicked,
+            bg="#0284c7",
+            activebackground="#0369a1",
+            fg="#ffffff",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=7,
+            pady=2,
+        )
+        self.git_update_btn.pack(side=tk.RIGHT, padx=(0, 5))
+
+        log_frame = tk.Frame(self.root, bg=_BG_ROOT)
+        log_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 4))
+        self.log_text = tk.Text(
+            log_frame,
+            height=4,
+            width=46,
+            bg="#040710",
+            fg="#cbd5e1",
+            insertbackground="#cbd5e1",
+            font=("Consolas", 8),
+            relief=tk.FLAT,
+            wrap=tk.WORD,
+            state=tk.DISABLED,
+        )
+        self.log_text.tag_configure("WARN", foreground="#fbbf24")
+        self.log_text.tag_configure("ERR", foreground="#f87171")
+        self.log_text.tag_configure("OK", foreground="#4ade80")
+        log_scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=log_scroll.set)
+        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.status_lbl = tk.Label(
+            self.root,
+            text="",
+            bg=_BG_CARD,
+            fg=_FG_PRIMARY,
+            font=("Segoe UI", 8),
+            padx=10,
+            pady=5,
+            justify=tk.LEFT,
+            anchor=tk.W,
+            highlightthickness=1,
+            highlightbackground=_BORDER_CARD,
+        )
+        self.status_lbl.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(2, 4))
+
+        # --- Scrollable middle container for the 3-Tab Notebook ---
+        self._body_wrap = tk.Frame(self.root, bg=_BG_ROOT)
+        self._body_wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(2, 2))
+        self._body_canvas = tk.Canvas(
+            self._body_wrap,
+            bg=_BG_ROOT,
+            highlightthickness=0,
+            bd=0,
+        )
+        self._body_scroll = ttk.Scrollbar(self._body_wrap, orient=tk.VERTICAL, command=self._body_canvas.yview)
+        self._body_canvas.configure(yscrollcommand=self._body_scroll.set)
+        self._body_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self._body_inner = tk.Frame(self._body_canvas, bg=_BG_ROOT)
+        self._body_win_id = self._body_canvas.create_window((0, 0), window=self._body_inner, anchor=tk.NW)
+
+        def _sync_body_canvas(_event: tk.Event | None = None) -> None:
+            try:
+                req_w = self._body_inner.winfo_reqwidth()
+                req_h = self._body_inner.winfo_reqheight()
+                if self._body_canvas.winfo_width() != req_w and req_w > 40:
+                    self._body_canvas.configure(width=req_w)
+                self._body_canvas.configure(scrollregion=(0, 0, req_w, req_h))
+                vis_h = self._body_canvas.winfo_height()
+                if vis_h > 10 and req_h > vis_h + 2:
+                    if not self._body_scroll.winfo_ismapped():
+                        self._body_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+                else:
+                    if self._body_scroll.winfo_ismapped():
+                        self._body_scroll.pack_forget()
+            except tk.TclError:
+                pass
+
+        self._body_inner.bind("<Configure>", _sync_body_canvas)
+        self._body_canvas.bind("<Configure>", _sync_body_canvas)
+
+        def _on_mousewheel(event: tk.Event) -> None:
+            try:
+                if event.widget is self.log_text:
+                    return
+                if not self._body_scroll.winfo_ismapped():
+                    return
+                delta = -1 if event.delta > 0 else 1
+                self._body_canvas.yview_scroll(delta * 2, "units")
+            except tk.TclError:
+                pass
+
+        self._body_canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
         # --- Compact 3-Tab Notebook ---
-        self.notebook = ttk.Notebook(self.root, style="Nshub.TNotebook")
-        self.notebook.pack(fill=tk.X, padx=10, pady=(2, 4))
+        self.notebook = ttk.Notebook(self._body_inner, style="Nshub.TNotebook")
+        self.notebook.pack(fill=tk.X, expand=True)
 
         tab_main = tk.Frame(self.notebook, bg=_BG_CARD, padx=8, pady=6)
         tab_auto = tk.Frame(self.notebook, bg=_BG_CARD, padx=8, pady=6)
@@ -940,98 +1080,35 @@ class MacroToggleHUD:
         self.bot_channel_entry.bind("<Return>", self._on_discord_bot_changed)
         self.bot_channel_entry.bind("<FocusOut>", self._on_discord_bot_changed)
 
-        # ==================== LIVE STATUS & LOGS (PINNED) ====================
-        self.status_lbl = tk.Label(
-            self.root,
-            text="",
-            bg=_BG_CARD,
-            fg=_FG_PRIMARY,
-            font=("Segoe UI", 8),
-            padx=10,
-            pady=5,
-            justify=tk.LEFT,
-            anchor=tk.W,
-            highlightthickness=1,
-            highlightbackground=_BORDER_CARD,
-        )
-        self.status_lbl.pack(fill=tk.X, padx=10, pady=(0, 4))
-
-        log_frame = tk.Frame(self.root, bg=_BG_ROOT)
-        log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 4))
-        self.log_text = tk.Text(
-            log_frame,
-            height=5,
-            width=46,
-            bg="#040710",
-            fg="#cbd5e1",
-            insertbackground="#cbd5e1",
-            font=("Consolas", 8),
-            relief=tk.FLAT,
-            wrap=tk.WORD,
-            state=tk.DISABLED,
-        )
-        self.log_text.tag_configure("WARN", foreground="#fbbf24")
-        self.log_text.tag_configure("ERR", foreground="#f87171")
-        self.log_text.tag_configure("OK", foreground="#4ade80")
-        log_scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=log_scroll.set)
-        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-
-        bottom = tk.Frame(self.root, bg=_BG_ROOT)
-        bottom.pack(fill=tk.X, padx=10, pady=(0, 8))
-        tk.Label(
-            bottom, text="Alt+X / F8 | Ctrl+Alt+Q", bg=_BG_ROOT, fg=_FG_MUTED, font=("Segoe UI", 8)
-        ).pack(side=tk.LEFT)
-        tk.Button(
-            bottom,
-            text="STOP",
-            command=self._on_stop,
-            bg="#dc2626",
-            activebackground="#b91c1c",
-            fg="#ffffff",
-            activeforeground="#ffffff",
-            font=("Segoe UI", 8, "bold"),
-            relief=tk.FLAT,
-            cursor="hand2",
-            padx=8,
-            pady=2,
-        ).pack(side=tk.RIGHT)
-
-        self.git_upload_btn = tk.Button(
-            bottom,
-            text="⬆ Upload",
-            command=self._on_git_upload_clicked,
-            bg="#4f46e5",
-            activebackground="#4338ca",
-            fg="#ffffff",
-            activeforeground="#ffffff",
-            font=("Segoe UI", 8, "bold"),
-            relief=tk.FLAT,
-            cursor="hand2",
-            padx=7,
-            pady=2,
-        )
-        self.git_upload_btn.pack(side=tk.RIGHT, padx=(0, 5))
-
-        self.git_update_btn = tk.Button(
-            bottom,
-            text="⬇ Update",
-            command=self._on_git_update_clicked,
-            bg="#0284c7",
-            activebackground="#0369a1",
-            fg="#ffffff",
-            activeforeground="#ffffff",
-            font=("Segoe UI", 8, "bold"),
-            relief=tk.FLAT,
-            cursor="hand2",
-            padx=7,
-            pady=2,
-        )
-        self.git_update_btn.pack(side=tk.RIGHT, padx=(0, 5))
-
         self.controller.add_listener(lambda _a, _s: self._schedule_refresh())
         self._refresh_ui()
+        self._fit_window_to_screen()
+
+    def _fit_window_to_screen(self) -> None:
+        """Clamp HUD height & coordinates inside the visible screen so laptops (768p) never clip controls."""
+        try:
+            self.root.update_idletasks()
+            req_w = max(390, self.root.winfo_reqwidth())
+            inner_h = self._body_inner.winfo_reqheight()
+            non_body_h = (
+                self.root.winfo_reqheight() - self._body_canvas.winfo_reqheight()
+            )
+            desired_h = max(360, non_body_h + inner_h + 6)
+            screen_w = max(800, self.root.winfo_screenwidth())
+            screen_h = max(600, self.root.winfo_screenheight())
+            max_h = max(440, screen_h - 68)
+            final_h = min(desired_h, max_h)
+            canvas_h = max(160, final_h - max(120, non_body_h))
+            self._body_canvas.configure(width=max(360, self._body_inner.winfo_reqwidth()), height=canvas_h)
+            self.root.update_idletasks()
+
+            cur_x = self.root.winfo_x()
+            cur_y = self.root.winfo_y()
+            safe_x = cur_x if cur_x >= screen_w else max(8, min(cur_x, max(8, screen_w - req_w - 16)))
+            safe_y = max(8, min(cur_y, max(8, screen_h - final_h - 48)))
+            self.root.geometry(f"{req_w}x{final_h}+{safe_x}+{safe_y}")
+        except tk.TclError:
+            pass
 
     def _configure_ttk_styles(self) -> None:
         style = ttk.Style()

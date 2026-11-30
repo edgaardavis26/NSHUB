@@ -2186,6 +2186,8 @@ class LongSessionAutomationTests(unittest.TestCase):
         cfg_script = load_config(PROJECT_DIR / "config.json")
         cfg_script.mission_mode = "blacksmith_trouble"
         cfg_script.manual_attack_override = False
+        cfg_script.combat_skill_mode = "classic"
+        cfg_script.combat_script_file = ""
         cfg_script.low_cp_charge_ratio = 0.0
         # Add upgraded Hellfire at Slot 2 center just in case battle screenshot had old Hellfire
         frame_script = frame_full.copy()
@@ -2759,7 +2761,9 @@ class LongSessionAutomationTests(unittest.TestCase):
             with zipfile.ZipFile(built_path, "r") as zf:
                 names = set(zf.namelist())
                 self.assertIn("NinjaSagaMacro/config.json", names)
-                self.assertIn("NinjaSagaMacro/0_INSTALL_UNTUK_TEMAN.bat", names)
+                self.assertIn("NinjaSagaMacro/Install.bat", names)
+                self.assertIn("NinjaSagaMacro/NinjaSagaMacro.bat", names)
+                self.assertIn("NinjaSagaMacro/tools/UPDATE_TERBARU.bat", names)
                 self.assertIn("NinjaSagaMacro/CARA_PAKAI_TEMAN.txt", names)
                 self.assertIn("NinjaSagaMacro/templates/char_slot_level.png", names)
                 self.assertIn("NinjaSagaMacro/templates/mission_rock_village.png", names)
@@ -3616,6 +3620,57 @@ class CombatScriptEngineTests(unittest.TestCase):
         rbot.handle_component_interaction("nshub_toggle_random")
         self.assertEqual(cfg.remaining_skills_random, not prev_rand)
         self.assertGreaterEqual(len(changed_calls), 4)
+
+    def test_cdp_hidpi_canonical_960_normalization_and_fuzzy_friend_ocr(self) -> None:
+        from unittest.mock import patch
+        from bot.browser_cdp import MonitorBounds
+        from bot.progress import _normalize_ocr_fuzzy, _pick_best_ocr_name, _preprocess_name_crop_for_ocr
+
+        # 1. Verify _launch_browser passes --force-device-scale-factor=1 for cross-PC/laptop DPI parity
+        sess_launch = CdpBrowserSession(port=9222, auto_launch=True, browser_exe=Path("chrome.exe"))
+        launched_cmds: list[list[str]] = []
+        with patch("bot.browser_cdp.pick_target_monitor", return_value=MonitorBounds(0, 0, 1366, 768, True)), patch(
+            "bot.browser_cdp.is_tcp_port_available", return_value=True
+        ), patch("bot.browser_cdp.subprocess.Popen", side_effect=lambda cmd, **_kw: launched_cmds.append(list(cmd))):
+            sess_launch._launch_browser()
+        self.assertTrue(launched_cmds)
+        self.assertIn("--force-device-scale-factor=1", launched_cmds[0])
+        self.assertIn("--high-dpi-support=1", launched_cmds[0])
+
+        # 2. Verify 1.5x HiDPI laptop frame (1440px wide stage at 1.5x DPR) normalizes to canonical 960px (1.0x)
+        raw_img = np.full((900, 1500, 3), 30, dtype=np.uint8)
+        ok, enc = cv2.imencode(".jpg", raw_img)
+        self.assertTrue(ok)
+        img_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+
+        sess = CdpBrowserSession(port=9222, auto_launch=False, normalize_stage_scale=True, canonical_stage_width=960)
+
+        def fake_call(method: str, params=None):
+            if method == "Page.captureScreenshot":
+                return {"data": img_b64}
+            if method == "Runtime.evaluate":
+                # Viewport 1000x600 CSS px, DPR=1.5 -> screenshot is 1500x900; Flash stage is 960 CSS px (1440 raw px)
+                return {"result": {"value": [1000, 600, 1.5, 960]}}
+            return {}
+
+        with patch.object(sess, "call", side_effect=fake_call):
+            norm_frame, ox, oy = sess.capture_frame_with_offset()
+
+        self.assertEqual((ox, oy), (0, 0))
+        self.assertEqual(norm_frame.shape[:2], (600, 1000))
+        css_x, css_y = sess.screenshot_to_css(436, 358)
+        self.assertAlmostEqual(css_x, 436.0, places=2)
+        self.assertAlmostEqual(css_y, 358.0, places=2)
+
+        # 3. Verify 4x smooth OCR preprocessing + fuzzy typo folding
+        strip = np.full((22, 80, 3), 25, dtype=np.uint8)
+        cv2.putText(strip, "test", (10, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 230, 230), 1)
+        up_ocr = _preprocess_name_crop_for_ocr(strip, top_white=False, mode="smooth")
+        self.assertEqual(up_ocr.shape, (22 * 4 + 40, 80 * 4 + 56))
+        self.assertEqual(_normalize_ocr_fuzzy("edqaar"), _normalize_ocr_fuzzy("edgaar"))
+        self.assertEqual(_normalize_ocr_fuzzy("Anqel1c War"), _normalize_ocr_fuzzy("Angelic War"))
+        self.assertEqual(_pick_best_ocr_name("", "x", "hfsif"), "hfsif")
+        self.assertEqual(_pick_best_ocr_name("opang67", "opang67", "siim"), "opang67")
 
 
 if __name__ == "__main__":

@@ -32,47 +32,44 @@ ROOT_EXPORT_FILES: tuple[str, ...] = (
     "setup_wizard.py",
     "requirements.txt",
     "README.md",
-    "0_INSTALL_UNTUK_TEMAN.bat",
-    "1_setup_dan_rekam.bat",
-    "2_test_dry_run.bat",
-    "3_run_smart_macro.bat",
-    "4_run_monitor_kanan_tanpa_kursor.bat",
-    "UPDATE_TERBARU.bat",
-    "UPLOAD_UPDATE.bat",
+    "Install.bat",
+    "NinjaSagaMacro.bat",
+    "config.example.json",
+    "tools/1_setup_dan_rekam.bat",
+    "tools/2_test_dry_run.bat",
+    "tools/3_run_smart_macro.bat",
+    "tools/4_rekam_gerakan.bat",
+    "tools/UPDATE_TERBARU.bat",
+    "tools/UPLOAD_UPDATE.bat",
 )
 
 CARA_PAKAI_TEMAN_TEXT = """============================================================
-  Ninja Saga Macro - Panduan Cepat (Plug & Play)
+  Ninja Saga Smart Macro - Panduan Cepat (Plug & Play)
 ============================================================
 
 1. PERSYARATAN (Cukup Sekali)
    - Pastikan Google Chrome atau Microsoft Edge sudah terinstall.
    - Install Python 3.10+ dari https://www.python.org/downloads/
      (PENTING: centang "Add Python to PATH" saat menginstall!).
-   - Pastikan Zoom browser berada di 100%.
 
 2. INSTALL OTOMATIS (Cukup Sekali)
-   - Klik 2x file: 0_INSTALL_UNTUK_TEMAN.bat
+   - Klik 2x file: Install.bat
    - Tunggu sampai muncul tulisan "SELESAI! Macro siap digunakan."
 
-3. CARA MENJALANKAN
-   - Klik 2x file: 4_run_monitor_kanan_tanpa_kursor.bat
-     (Browser game + jendela kontrol HUD Macro akan terbuka otomatis).
+3. CARA MENJALANKAN (Tanpa Mengganggu Kursor)
+   - Klik 2x file: NinjaSagaMacro.bat
+     (Browser game + jendela kontrol HUD Macro akan terbuka otomatis,
+      otomatis menyesuaikan skala 960px / 1.0x di laptop maupun PC!).
    - Login ke akun Ninja Saga kamu di browser, ATAU isi User & Pass
-     di baris Login pada HUD Macro lalu klik "Simpan".
-   - Pilih Misi di dropdown HUD (misal: Grade A - Blacksmith's Trouble,
-     Request from the Rock Village, atau Assassins' Plot).
-   - Biarkan mode "Attack: MANUAL" menyala dan pilih Attack 1, 2, 3
-     sesuai letak slot jutsu akun kamu (Slot 1-8 dari kiri ke kanan,
-     atau Attack Biasa). Mode manual langsung jalan tanpa perlu
-     capture ulang ikon jutsu!
-   - Klik tombol "ON" di HUD Macro (atau tekan hotkey F8).
+     di tab "Akun & Otomasi" pada HUD Macro lalu klik "Simpan".
+   - Pilih Misi, Slot Karakter, dan atur Combat Script / Universal Skill
+     atau Attack Manual (Slot 1-8) sesuai selera, lalu klik tombol "ON".
 
-4. OPSIONAL: AUTO-RECRUIT & DISCORD REMOTE
-   - Auto-Recruit bawaan memakai mode "SMART" (otomatis ajak 2 teman
-     teratas dengan level <= level karaktermu). Jika mau solo, ubah ke OFF.
-   - Jika ingin kontrol/notifikasi Discord sendiri, isi Bot Token,
-     Channel ID, dan/atau Webhook URL milikmu sendiri di config.json.
+4. KOLABORASI UPDATE GITHUB
+   - Di dalam HUD bagian bawah ada tombol "⬇ Update" & "⬆ Upload"
+     (atau lewat tools\\UPDATE_TERBARU.bat & tools\\UPLOAD_UPDATE.bat).
+   - File config.json dan login milikmu TIDAK akan pernah ikut ter-upload
+     atau tertimpa saat menarik update terbaru.
 """
 
 

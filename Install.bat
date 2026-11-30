@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
 echo ============================================================
-echo   Ninja Saga Macro - Installer Otomatis (Sekali Pakai)
+echo   Ninja Saga Smart Macro - Installer Otomatis (Sekali Pakai)
 echo ============================================================
 echo.
 
@@ -23,7 +23,7 @@ if "%PY_CMD%"=="" (
     echo   1. Buka https://www.python.org/downloads/
     echo   2. Download Python 3.10 atau lebih baru
     echo   3. PENTING: Centang "Add Python to PATH" di layar pertama installer
-    echo   4. Setelah selesai, jalankan ulang file ini.
+    echo   4. Setelah selesai, jalankan ulang Install.bat.
     echo.
     pause
     exit /b 1
@@ -62,10 +62,8 @@ echo   SELESAI! Macro siap digunakan.
 echo ============================================================
 echo   Langkah berikutnya:
 echo     1. Pastikan Google Chrome / Edge sudah terinstall.
-echo     2. Jalankan: 4_run_monitor_kanan_tanpa_kursor.bat
-echo     3. Di HUD Macro: atur Misi + Attack 1-3 (Slot 1-8)
-echo        dengan mode Attack: MANUAL tetap aktif.
-echo     4. Isi User ^& Pass Login (opsional) lalu klik ON.
+echo     2. Jalankan: NinjaSagaMacro.bat
+echo     3. Atur Misi, Attack/Combat Script ^& Login di HUD lalu klik ON.
 echo ============================================================
 echo.
 pause

@@ -1,5 +1,5 @@
 @echo off
-cd /d "%~dp0"
+cd /d "%~dp0.."
 echo ============================================================
 echo   Ninja Saga Macro - Tarik Update Terbaru ^(Git Pull^)
 echo ============================================================

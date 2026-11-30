@@ -371,6 +371,8 @@ class CdpBrowserSession:
         browser_exe: Path | None = None,
         auto_crop_game_area: bool = False,
         low_resource_browser_mode: bool = True,
+        canonical_stage_width: int = 960,
+        normalize_stage_scale: bool = True,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -383,13 +385,20 @@ class CdpBrowserSession:
         self.browser_exe = browser_exe
         self.auto_crop_game_area = bool(auto_crop_game_area)
         self.low_resource_browser_mode = bool(low_resource_browser_mode)
+        self.canonical_stage_width = max(320, int(canonical_stage_width))
+        self.normalize_stage_scale = bool(normalize_stage_scale)
 
         self._lock = threading.Lock()
         self._ws: CdpWebSocket | None = None
         self._msg_id = 0
         self._scale_x = 1.0
         self._scale_y = 1.0
+        self._norm_x = 1.0
+        self._norm_y = 1.0
         self._last_shot_shape: tuple[int, int] | None = None
+        self._raw_shot_shape: tuple[int, int] | None = None
+        self._stage_css_width: float = 0.0
+        self._stage_probe_at: float = 0.0
         self._cached_crop_css: tuple[int, int, int, int] | None = None
         self._cached_crop_viewport: tuple[int, int] | None = None
         self._crop_probe_at: float = 0.0
@@ -497,6 +506,8 @@ class CdpBrowserSession:
             f"--window-size={win_w},{win_h}",
             "--no-first-run",
             "--no-default-browser-check",
+            "--force-device-scale-factor=1",
+            "--high-dpi-support=1",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
             "--disable-backgrounding-occluded-windows",
@@ -590,6 +601,11 @@ class CdpBrowserSession:
             logger.debug("Browser.setWindowBounds dilewati: %s", exc)
             return
         self._last_shot_shape = None
+        self._raw_shot_shape = None
+        self._stage_css_width = 0.0
+        self._stage_probe_at = 0.0
+        self._norm_x = 1.0
+        self._norm_y = 1.0
         self._cached_crop_css = None
         self._cached_crop_viewport = None
         logger.info(
@@ -767,32 +783,94 @@ class CdpBrowserSession:
             raise last_exc
 
     def _refresh_css_scale(self, img_w: int, img_h: int) -> None:
-        if self._last_shot_shape == (img_w, img_h):
+        now_t = time.monotonic()
+        need_reprobe = (
+            self._raw_shot_shape != (img_w, img_h)
+            or (self.normalize_stage_scale and (now_t - self._stage_probe_at) >= 3.0)
+        )
+        if not need_reprobe:
             return
+        self._stage_probe_at = now_t
+        js = (
+            "(() => {"
+            " const vw = window.innerWidth || 0, vh = window.innerHeight || 0;"
+            " const dpr = window.devicePixelRatio || 1;"
+            " let sw = 0;"
+            " for (const el of document.querySelectorAll('canvas, ruffle-player, embed, object')) {"
+            "  const r = el.getBoundingClientRect();"
+            "  if (r.width >= 300 && r.height >= 200 && r.width > sw) sw = r.width;"
+            " }"
+            " return [vw, vh, dpr, sw];"
+            "})()"
+        )
         try:
             res = self.call(
                 "Runtime.evaluate",
                 {
-                    "expression": "[window.innerWidth || 0, window.innerHeight || 0]",
+                    "expression": js,
                     "returnByValue": True,
                 },
             )
             vals = res.get("result", {}).get("value")
-            if isinstance(vals, list) and len(vals) == 2 and vals[0] > 0 and vals[1] > 0:
-                self._scale_x = float(img_w) / float(vals[0])
-                self._scale_y = float(img_h) / float(vals[1])
-                self._last_shot_shape = (img_w, img_h)
+            if isinstance(vals, list) and len(vals) >= 2 and float(vals[0]) > 0 and float(vals[1]) > 0:
+                css_w = float(vals[0])
+                css_h = float(vals[1])
+                raw_sx = float(img_w) / css_w
+                raw_sy = float(img_h) / css_h
+                stage_w = float(vals[3]) if len(vals) >= 4 else 0.0
+                norm_x = 1.0
+                norm_y = 1.0
+                if self.normalize_stage_scale and len(vals) >= 3:
+                    dpr_val = float(vals[2]) if len(vals) >= 3 else 1.0
+                    eff_sx = raw_sx if abs(raw_sx - 1.0) > 0.015 else dpr_val
+                    if stage_w >= 300.0:
+                        stage_px = stage_w * max(0.5, eff_sx)
+                        uni = float(self.canonical_stage_width) / max(1.0, stage_px)
+                        uni = max(0.45, min(2.0, uni))
+                        norm_x = uni
+                        norm_y = uni
+                    elif raw_sx > 1.015 or raw_sy > 1.015:
+                        norm_x = max(0.45, min(2.0, 1.0 / raw_sx))
+                        norm_y = max(0.45, min(2.0, 1.0 / raw_sy))
+                if abs(norm_x - 1.0) <= 0.015:
+                    norm_x = 1.0
+                if abs(norm_y - 1.0) <= 0.015:
+                    norm_y = 1.0
+                self._norm_x = norm_x
+                self._norm_y = norm_y
+                self._stage_css_width = stage_w
+                self._scale_x = raw_sx * norm_x
+                self._scale_y = raw_sy * norm_y
+                self._raw_shot_shape = (img_w, img_h)
+                self._last_shot_shape = (
+                    max(1, int(round(img_w * norm_x))),
+                    max(1, int(round(img_h * norm_y))),
+                )
                 logger.debug(
-                    "Kalibrasi koordinat CDP: screenshot=%dx%d, viewport=%dx%d, scale=(%.3f, %.3f)",
+                    "Kalibrasi CDP: raw=%dx%d, viewport=%.0fx%.0f, stage=%.0f, norm=(%.3f,%.3f), scale=(%.3f,%.3f)",
                     img_w,
                     img_h,
-                    vals[0],
-                    vals[1],
+                    css_w,
+                    css_h,
+                    stage_w,
+                    norm_x,
+                    norm_y,
                     self._scale_x,
                     self._scale_y,
                 )
         except Exception as exc:
             logger.debug("Gagal membaca viewport innerWidth/innerHeight: %s", exc)
+
+    def _normalize_frame_scale(self, frame: np.ndarray) -> np.ndarray:
+        if abs(self._norm_x - 1.0) <= 0.015 and abs(self._norm_y - 1.0) <= 0.015:
+            return frame
+        h, w = frame.shape[:2]
+        new_w = max(1, int(round(w * self._norm_x)))
+        new_h = max(1, int(round(h * self._norm_y)))
+        if new_w == w and new_h == h:
+            return frame
+        interp = cv2.INTER_AREA if (new_w < w or new_h < h) else cv2.INTER_CUBIC
+        return cv2.resize(frame, (new_w, new_h), interpolation=interp)
 
     def set_auto_crop(self, enabled: bool) -> None:
         self.auto_crop_game_area = bool(enabled)
@@ -800,6 +878,9 @@ class CdpBrowserSession:
         self._cached_crop_viewport = None
         self._crop_probe_at = 0.0
         self._last_shot_shape = None
+        self._raw_shot_shape = None
+        self._stage_css_width = 0.0
+        self._stage_probe_at = 0.0
 
     def reload(self, *, ignore_cache: bool = False) -> bool:
         """Reload the current browser tab cleanly via CDP Page.reload."""
@@ -808,6 +889,11 @@ class CdpBrowserSession:
         self._crop_probe_at = 0.0
         self._reloaded_at = time.monotonic()
         self._last_shot_shape = None
+        self._raw_shot_shape = None
+        self._stage_css_width = 0.0
+        self._stage_probe_at = 0.0
+        self._norm_x = 1.0
+        self._norm_y = 1.0
         try:
             self.call("Page.reload", {"ignoreCache": ignore_cache})
             logger.info("Tab browser CDP berhasil di-refresh (ignore_cache=%s).", ignore_cache)
@@ -978,9 +1064,18 @@ class CdpBrowserSession:
             if frame is None:
                 raise ValueError("Gagal mendekode screenshot crop dari browser CDP")
             h, w = frame.shape[:2]
-            self._scale_x = float(w) / float(cw)
-            self._scale_y = float(h) / float(ch)
-            self._last_shot_shape = (w, h)
+            raw_sx = float(w) / float(cw)
+            raw_sy = float(h) / float(ch)
+            norm = (1.0 / raw_sx) if (self.normalize_stage_scale and raw_sx > 1.015) else 1.0
+            if abs(norm - 1.0) <= 0.015:
+                norm = 1.0
+            self._norm_x = norm
+            self._norm_y = norm
+            self._scale_x = raw_sx * norm
+            self._scale_y = raw_sy * norm
+            frame = self._normalize_frame_scale(frame)
+            nh, nw = frame.shape[:2]
+            self._last_shot_shape = (nw, nh)
             return (
                 np.ascontiguousarray(frame),
                 int(round(cx * self._scale_x)),
@@ -995,6 +1090,7 @@ class CdpBrowserSession:
             raise ValueError("Gagal mendekode screenshot PNG dari browser CDP")
         h, w = frame.shape[:2]
         self._refresh_css_scale(w, h)
+        frame = self._normalize_frame_scale(frame)
         return np.ascontiguousarray(frame), 0, 0
 
     def capture_frame_bgr(self) -> np.ndarray:

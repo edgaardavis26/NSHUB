@@ -28,13 +28,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY requirements-cloud.txt ./
+COPY deploy/requirements-cloud.txt ./
 RUN pip install --no-cache-dir -r requirements-cloud.txt
 
 COPY bot ./bot
 COPY templates ./templates
-COPY config.json run_bot.py ./
-COPY docker/entrypoint.sh /entrypoint.sh
+COPY combat_scripts ./combat_scripts
+COPY config.example.json ./config.json
+COPY run_bot.py ./
+COPY deploy/entrypoint.sh /entrypoint.sh
 RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh
 
 EXPOSE 8080
