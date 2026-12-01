@@ -21,6 +21,7 @@ class AmfFriendInfo:
     uid: str = ""
     character_id: str = ""
     recruit_last_time: int | None = None
+    alias_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -447,10 +448,26 @@ def _to_int_or_none(val: Any) -> int | None:
     return None
 
 
+def _to_id_str(val: Any) -> str:
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float) and val.is_integer():
+        return str(int(round(val)))
+    return str(val).strip()
+
+
 def extract_amf_friends(decoded: Any) -> list[AmfFriendInfo]:
     """Recursively discover Ninja Saga friend records from decoded AMF/JSON objects."""
     found: list[AmfFriendInfo] = []
     seen_keys: set[str] = set()
+
+    def _build_aliases(node: dict[str, Any], name_s: str) -> tuple[str, ...]:
+        raw_alias = str(node.get("name") or "").strip()
+        if raw_alias and raw_alias.lower() != name_s.lower():
+            return (raw_alias,)
+        return ()
 
     def _walk(node: Any) -> None:
         if isinstance(node, dict):
@@ -467,9 +484,10 @@ def extract_amf_friends(decoded: Any) -> list[AmfFriendInfo]:
                         AmfFriendInfo(
                             name=name_s,
                             level=lv_i,
-                            uid=str(node.get("uid") or "").strip(),
-                            character_id=str(node.get("character_id") or "").strip(),
+                            uid=_to_id_str(node.get("uid")),
+                            character_id=_to_id_str(node.get("character_id")),
                             recruit_last_time=_to_int_or_none(node.get("recruit_last_time")),
+                            alias_names=_build_aliases(node, name_s),
                         )
                     )
             elif cname and clv is not None and "uid" in node and "character_gold" not in node:
@@ -482,9 +500,10 @@ def extract_amf_friends(decoded: Any) -> list[AmfFriendInfo]:
                         AmfFriendInfo(
                             name=name_s,
                             level=lv_i,
-                            uid=str(node.get("uid") or "").strip(),
-                            character_id=str(node.get("character_id") or "").strip(),
+                            uid=_to_id_str(node.get("uid")),
+                            character_id=_to_id_str(node.get("character_id")),
                             recruit_last_time=_to_int_or_none(node.get("recruit_last_time")),
+                            alias_names=_build_aliases(node, name_s),
                         )
                     )
             for v in node.values():
@@ -496,6 +515,30 @@ def extract_amf_friends(decoded: Any) -> list[AmfFriendInfo]:
     _walk(decoded)
     found.sort(key=lambda item: (item.level if item.level is not None else -1), reverse=True)
     return found
+
+
+def extract_amf_friend_aliases(decoded: Any) -> dict[str, str]:
+    """Extract UID -> top-bar display name map from AMF friend_list packets."""
+    aliases: dict[str, str] = {}
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            fl = node.get("friend_list")
+            if isinstance(fl, list):
+                for item in fl:
+                    if isinstance(item, dict):
+                        fid = _to_id_str(item.get("id"))
+                        fname = str(item.get("name") or "").strip()
+                        if fid and fname:
+                            aliases[fid] = fname
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                _walk(item)
+
+    _walk(decoded)
+    return aliases
 
 
 def extract_amf_player_stats(decoded: Any) -> AmfPlayerStats | None:
@@ -518,7 +561,7 @@ def extract_amf_player_stats(decoded: Any) -> AmfPlayerStats | None:
                     level=_to_int_or_none(node.get("character_level")),
                     xp=_to_int_or_none(node.get("character_xp")),
                     gold=_to_int_or_none(node.get("character_gold")),
-                    character_id=str(node.get("character_id") or "").strip(),
+                    character_id=_to_id_str(node.get("character_id")),
                 )
                 return
             for v in node.values():
@@ -762,6 +805,7 @@ def parse_amf_full_payload(raw_bytes: bytes) -> dict[str, Any]:
     """Decode raw AMF/JSON response and extract all live Ninja Saga state buckets."""
     empty: dict[str, Any] = {
         "friends": [],
+        "friend_aliases": {},
         "player_stats": None,
         "hunting_bosses": [],
         "daily_status": None,
@@ -782,6 +826,7 @@ def parse_amf_full_payload(raw_bytes: bytes) -> dict[str, Any]:
         return empty
     return {
         "friends": extract_amf_friends(decoded),
+        "friend_aliases": extract_amf_friend_aliases(decoded),
         "player_stats": extract_amf_player_stats(decoded),
         "hunting_bosses": extract_amf_hunting_bosses(decoded),
         "daily_status": extract_amf_daily_status(decoded),
@@ -856,7 +901,13 @@ def format_daily_and_amf_report(snap: AmfLiveSnapshot) -> str:
     sl = snap.skill_loadout
     sk_lines: list[str] = []
     if sl.equipped_skill_ids:
-        sk_lines.append(f"Equipped: `{','.join(sl.equipped_skill_ids)}`")
+        try:
+            from bot.game_catalog import format_skill_ids_with_names
+
+            named_skills = format_skill_ids_with_names(sl.equipped_skill_ids)
+            sk_lines.append("Equipped:\n  " + "\n  ".join(named_skills))
+        except Exception:
+            sk_lines.append(f"Equipped: `{','.join(sl.equipped_skill_ids)}`")
     if sl.profiles:
         prof_s = " | ".join(f"{k}=`{','.join(v[:4])}...`" for k, v in list(sl.profiles.items())[:3])
         sk_lines.append(f"Preset: {prof_s}")
@@ -882,16 +933,24 @@ def resolve_friend_cards_with_amf(
     if not cards or not amf_friends:
         return list(cards)
 
+    def _amf_key(af: AmfFriendInfo) -> str:
+        norm = _normalize_ocr_fuzzy(af.name) or af.name.strip().lower()
+        return af.uid or af.character_id or f"{norm}:{af.level}"
+
     by_norm: dict[str, list[AmfFriendInfo]] = {}
     for af in amf_friends:
-        nk = _normalize_ocr_fuzzy(af.name) or af.name.strip().lower()
-        if nk:
-            by_norm.setdefault(nk, []).append(af)
+        all_names = (af.name,) + tuple(af.alias_names)
+        for nm in all_names:
+            nk = _normalize_ocr_fuzzy(nm) or nm.strip().lower()
+            if nk:
+                bucket = by_norm.setdefault(nk, [])
+                if af not in bucket:
+                    bucket.append(af)
 
     used_keys: set[str] = set()
     resolved: list[FriendCard | None] = [None] * len(cards)
 
-    # Pass 1: exact / fuzzy name matches keep priority and claim their AMF entry.
+    # Pass 1: exact / fuzzy name & alias matches keep priority and claim their AMF entry.
     for idx, card in enumerate(cards):
         if card.name.startswith("Teman #"):
             continue
@@ -902,8 +961,10 @@ def resolve_friend_cards_with_amf(
                 if card.level is None or cand.level is None or cand.level == card.level:
                     match_af = cand
                     break
+            if match_af is None:
+                match_af = by_norm[cnorm][0]
         if match_af is not None:
-            used_keys.add(f"{cnorm}:{match_af.character_id or match_af.level}")
+            used_keys.add(_amf_key(match_af))
             resolved[idx] = FriendCard(
                 name=match_af.name,
                 level=match_af.level if match_af.level is not None else card.level,
@@ -915,9 +976,7 @@ def resolve_friend_cards_with_amf(
     # Pass 2: unresolved / 'Teman #X' cards match remaining AMF friends with the same level.
     remaining_by_lv: dict[int, list[AmfFriendInfo]] = {}
     for af in amf_friends:
-        nk = _normalize_ocr_fuzzy(af.name) or af.name.strip().lower()
-        uk = f"{nk}:{af.character_id or af.level}"
-        if uk in used_keys:
+        if _amf_key(af) in used_keys:
             continue
         if af.level is not None:
             remaining_by_lv.setdefault(af.level, []).append(af)
@@ -927,9 +986,51 @@ def resolve_friend_cards_with_amf(
             continue
         if card.level is not None and remaining_by_lv.get(card.level):
             picked = remaining_by_lv[card.level].pop(0)
+            used_keys.add(_amf_key(picked))
             resolved[idx] = FriendCard(
                 name=picked.name,
                 level=picked.level,
+                recruit_box=card.recruit_box,
+            )
+
+    # Pass 3: positional neighbor-bounded / closest-level fallback for any remaining unresolved card.
+    for idx, card in enumerate(cards):
+        if resolved[idx] is not None:
+            continue
+        unused = sorted(
+            (af for af in amf_friends if _amf_key(af) not in used_keys),
+            key=lambda af: (af.level if af.level is not None else 999, af.name.lower()),
+        )
+        picked: AmfFriendInfo | None = None
+        if unused:
+            lo_lv = max(
+                (c.level for i, c in enumerate(resolved) if i < idx and c is not None and c.level is not None),
+                default=0,
+            )
+            hi_lv = min(
+                (c.level for i, c in enumerate(resolved) if i > idx and c is not None and c.level is not None),
+                default=999,
+            )
+            in_bounds = [af for af in unused if af.level is not None and lo_lv <= af.level <= hi_lv]
+            if in_bounds:
+                if card.level is not None:
+                    picked = min(in_bounds, key=lambda af: abs((af.level or 0) - card.level))
+                else:
+                    picked = in_bounds[0]
+            elif card.level is not None:
+                with_lv = [af for af in unused if af.level is not None]
+                if with_lv:
+                    cand = min(with_lv, key=lambda af: abs((af.level or 0) - card.level))
+                    if cand.level is not None and abs(cand.level - card.level) <= 10:
+                        picked = cand
+            elif len(unused) == 1:
+                picked = unused[0]
+
+        if picked is not None:
+            used_keys.add(_amf_key(picked))
+            resolved[idx] = FriendCard(
+                name=picked.name,
+                level=picked.level if picked.level is not None else card.level,
                 recruit_box=card.recruit_box,
             )
         else:

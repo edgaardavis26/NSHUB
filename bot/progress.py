@@ -507,7 +507,7 @@ def _preprocess_name_crop_for_ocr(
         v_chan = np.where(s_chan < 95, v_chan, v_chan * 0.25)
 
     if mode == "sharp":
-        thr_val = 190 if top_white else 160
+        thr_val = 190 if top_white else 145
         mask = (v_chan >= thr_val).astype(np.uint8) * 255
         if top_white:
             mask = ((v_chan >= 185) & (s_chan < 75)).astype(np.uint8) * 255
@@ -584,11 +584,15 @@ def _batch_ocr_windows_winrt(images: list[np.ndarray]) -> list[str]:
                 "$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]; "
                 "$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]; "
                 "$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]; "
+                "$null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]; "
                 "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { "
                 "$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and "
                 "$_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation*' })[0]; "
                 "function Await($op, $t) { $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(); $task.Result }; "
-                "$eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); "
+                "$eng = $null; "
+                "try { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('en-US')) } catch {}; "
+                "if ($null -eq $eng) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }; "
+                "if ($null -eq $eng) { $langs = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages; if ($langs.Count -gt 0) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langs[0]) } }; "
                 "if ($null -eq $eng) { exit 0 }; "
                 f"$files = Get-ChildItem -LiteralPath '{ps_dir}' -Filter 'ocr_*.png' | Sort-Object {{ [int]($_.BaseName -replace 'ocr_','') }}; "
                 "foreach ($f in $files) { "
@@ -679,11 +683,11 @@ def scan_friendlist_cards(
         if matched_name is None:
             bot_crop = frame[
                 max(0, ly - 23) : max(1, ly - 2),
-                max(0, lx - 10) : min(frame.shape[1], lx + bw + 10),
+                max(0, lx - 14) : min(frame.shape[1], lx + bw + 14),
             ]
             top_crop = frame[
                 max(0, ly - 126) : max(1, ly - 108),
-                max(0, lx - 10) : min(frame.shape[1], lx + bw + 10),
+                max(0, lx - 14) : min(frame.shape[1], lx + bw + 14),
             ]
             if bot_crop.shape[0] >= 8 and bot_crop.shape[1] >= 16:
                 ocr_meta.append((idx, 0))

@@ -5061,11 +5061,14 @@ class CombatScriptEngineTests(unittest.TestCase):
             clk = FakeClock()
             forest_frame = np.full((360, 640, 3), 24, dtype=np.uint8)
             runner = BossMissionRunner(cfg, {}, FakeScreenBackend([forest_frame]), FakeInputBackend(clk), clock=clk, base_dir=app_dir)
+            runner.left_main_menu = True
+            runner.last_nav_click_name = "btn_mission_confirm_ok"
             out_walk = runner.step()
             self.assertEqual(out_walk.action, "generic_forest_walk")
             self.assertIsNotNone(out_walk.click_point)
             assert out_walk.click_point is not None
             self.assertGreater(out_walk.click_point[0], 400)
+            self.assertLess(out_walk.click_point[1], int(360 * 0.60))
 
             delete_custom_mission(app_dir, spec.key)
             self.assertEqual(load_custom_missions(app_dir), [])
@@ -5092,6 +5095,7 @@ class CombatScriptEngineTests(unittest.TestCase):
 
     def test_hud_initializes_with_fit_and_custom_mission_dialog_without_name_errors(self) -> None:
         import tkinter as tk
+        from bot.config import MISSION_MODES
         from bot.hotkeys import MacroController
         from bot.overlay import MacroToggleHUD
 
@@ -5115,11 +5119,1270 @@ class CombatScriptEngineTests(unittest.TestCase):
         try:
             hud.root.withdraw()
             hud.root.update_idletasks()
-            hud._open_create_mission_dialog()
-            hud.root.update_idletasks()
-            self.assertEqual(hud.mission_mode, cfg.mission_mode)
+            cat_vals = list(hud.mission_category_combo.cget("values"))
+            for expected_cat in ("Semua Misi", "Grade A", "Grade B", "Grade C", "Special", "Daily", "TP Training", "Event"):
+                self.assertIn(expected_cat, cat_vals)
+
+            def _collect_btn_texts(w: tk.Misc) -> list[str]:
+                out: list[str] = []
+                for child in w.winfo_children():
+                    try:
+                        if isinstance(child, tk.Button):
+                            out.append(str(child.cget("text")))
+                    except tk.TclError:
+                        pass
+                    out.extend(_collect_btn_texts(child))
+                return out
+
+            self.assertNotIn("+ Misi", _collect_btn_texts(hud.root))
+
+            hud.mission_category_var.set("TP Training")
+            hud._on_mission_category_selected()
+            tp_vals = list(hud.mission_combo.cget("values"))
+            self.assertEqual(len(tp_vals), 6)
+            self.assertTrue(any("Daily TP Routine" in v for v in tp_vals))
+            self.assertTrue(any("Secret TP Scroll" in v for v in tp_vals))
+
+            hud.mission_category_var.set("Special")
+            hud._on_mission_category_selected()
+            sp_vals = list(hud.mission_combo.cget("values"))
+            self.assertGreaterEqual(len(sp_vals), 50)
+
+            hud.mission_category_var.set("Daily")
+            hud._on_mission_category_selected()
+            daily_vals = list(hud.mission_combo.cget("values"))
+            self.assertTrue(any("Hunting House" in v for v in daily_vals))
+            self.assertTrue(any("Eudemon" in v for v in daily_vals))
         finally:
             hud.root.destroy()
+
+    def test_swf_cws_data_inspector_extracts_mission_and_skill_strings(self) -> None:
+        import zlib
+        from bot.browser_cdp import inspect_swf_or_data_bytes
+
+        payload = b"\x00Fierce Cats Gone Wild\x00Blacksmith's Trouble\x00Hell Fire III\x00mission_143\x00skill_179\x00"
+        cws_bytes = b"CWS\x0a\x00\x00\x00\x00" + zlib.compress(payload)
+        info_swf = inspect_swf_or_data_bytes(cws_bytes)
+        self.assertEqual(info_swf["format"], "swf_cws")
+        self.assertTrue(info_swf["decompressed_ok"])
+        kw_swf = info_swf["keyword_hits"]
+        self.assertGreaterEqual(kw_swf["mission"], 1)
+        self.assertGreaterEqual(kw_swf["fierce"], 1)
+        self.assertGreaterEqual(kw_swf["hell fire"], 1)
+        self.assertIn("Fierce Cats Gone Wild", info_swf["sample_strings"])
+        self.assertIn("Hell Fire III", info_swf["sample_strings"])
+
+        json_bytes = b'{"missions":[{"id":143,"grade":"A","name":"Fierce Cats Gone Wild"}]}'
+        info_json = inspect_swf_or_data_bytes(json_bytes)
+        self.assertEqual(info_json["format"], "json")
+        self.assertTrue(info_json["decompressed_ok"])
+        self.assertGreaterEqual(info_json["keyword_hits"]["mission"], 1)
+
+    def test_amf_friend_alias_and_positional_resolver_eliminates_teman_placeholder(self) -> None:
+        from bot.amf_reader import parse_amf_full_payload, resolve_friend_cards_with_amf
+        from bot.browser_cdp import CdpBrowserSession
+        from bot.progress import FriendCard
+
+        pkt_aliases = json.dumps(
+            {
+                "friend_list": [
+                    {"id": "103522", "name": "siim"},
+                    {"id": "61025", "name": "Mr.DNG"},
+                    {"id": "103414", "name": "Wyz"},
+                    {"id": "103409", "name": "emdiphi"},
+                    {"id": "95083", "name": "hfsif"},
+                ]
+            }
+        ).encode("utf-8")
+        pkt_friends = json.dumps(
+            {
+                "status": 1,
+                "result": [
+                    {"uid": 103522.0, "name": "opang67", "character_id": 95651.0, "character_name": "opang67", "character_level": 34.0},
+                    {"uid": 61025.0, "name": "bangdanz", "character_id": 54629.0, "character_name": "bangdanz", "character_level": 48.0},
+                    {"uid": 103414.0, "name": "wyz43", "character_id": 95552.0, "character_name": "Wyz", "character_level": 54.0},
+                    {"uid": 103409.0, "name": "emdiphi", "character_id": 95732.0, "character_name": "emdiphi", "character_level": 57.0},
+                    {"uid": 95083.0, "name": "hfsif", "character_id": 88368.0, "character_name": "hfsif", "character_level": 58.0},
+                ],
+            }
+        ).encode("utf-8")
+
+        parsed_aliases = parse_amf_full_payload(pkt_aliases)
+        self.assertEqual(parsed_aliases["friend_aliases"].get("61025"), "Mr.DNG")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp)
+            sess = CdpBrowserSession(profile_dir=prof, enable_amf_listener=True)
+            sess.ingest_amf_payload(pkt_aliases)
+            sess.ingest_amf_payload(pkt_friends)
+            cache_file = prof / "amf_live_cache.json"
+            self.assertTrue(cache_file.is_file())
+
+            # Reload into a brand-new session to verify persistent AMF cache works across restarts.
+            reloaded = CdpBrowserSession(profile_dir=prof, enable_amf_listener=True)
+            amf_friends = reloaded.get_amf_friends()
+            self.assertEqual(len(amf_friends), 5)
+            bang = next(f for f in amf_friends if f.name == "bangdanz")
+            self.assertIn("Mr.DNG", bang.alias_names)
+
+            cards_none = [
+                FriendCard(name="opang67", level=34, recruit_box=(10, 10, 20, 10)),
+                FriendCard(name="Mr.DNG", level=48, recruit_box=(40, 10, 20, 10)),
+                FriendCard(name="Wyz", level=54, recruit_box=(70, 10, 20, 10)),
+                FriendCard(name="Teman #4", level=None, recruit_box=(100, 10, 20, 10)),
+                FriendCard(name="hfsif", level=58, recruit_box=(130, 10, 20, 10)),
+            ]
+            res_none = resolve_friend_cards_with_amf(cards_none, amf_friends)
+            self.assertEqual(res_none[1].name, "bangdanz")
+            self.assertEqual(res_none[3].name, "emdiphi")
+            self.assertEqual(res_none[3].level, 57)
+            self.assertFalse(any(c.name.startswith("Teman #") for c in res_none))
+
+            cards_misread_lv = [
+                FriendCard(name="opang67", level=34, recruit_box=(10, 10, 20, 10)),
+                FriendCard(name="Mr.DNG", level=48, recruit_box=(40, 10, 20, 10)),
+                FriendCard(name="Wyz", level=54, recruit_box=(70, 10, 20, 10)),
+                FriendCard(name="Teman #4", level=51, recruit_box=(100, 10, 20, 10)),
+                FriendCard(name="hfsif", level=58, recruit_box=(130, 10, 20, 10)),
+            ]
+            res_misread = resolve_friend_cards_with_amf(cards_misread_lv, amf_friends)
+            self.assertEqual(res_misread[1].name, "bangdanz")
+            self.assertEqual(res_misread[3].name, "emdiphi")
+            self.assertEqual(res_misread[3].level, 57)
+            self.assertFalse(any(c.name.startswith("Teman #") for c in res_misread))
+
+    def test_game_catalog_loads_72_missions_skills_and_runner_clicks_grade_b_row2(self) -> None:
+        from bot.game_catalog import (
+            get_catalog_mission_by_key,
+            get_skill_name,
+            list_catalog_missions,
+            resolve_skill_name_to_slot,
+        )
+
+        all_m = list_catalog_missions(PROJECT_DIR, include_builtins=True)
+        self.assertEqual(len(all_m), 154)
+        self.assertEqual(sum(1 for m in all_m if m.grade == "A"), 19)
+        self.assertEqual(sum(1 for m in all_m if m.grade == "B"), 20)
+        self.assertEqual(sum(1 for m in all_m if m.grade == "C"), 33)
+        self.assertGreaterEqual(sum(1 for m in all_m if m.grade == "Special"), 50)
+        self.assertEqual(sum(1 for m in all_m if m.grade == "TP"), 5)
+
+        extra_m = list_catalog_missions(PROJECT_DIR, include_builtins=False)
+        self.assertEqual(len(extra_m), len(all_m) - 4)
+
+        m143 = get_catalog_mission_by_key(PROJECT_DIR, "msn143")
+        m214 = get_catalog_mission_by_key(PROJECT_DIR, "msn214")
+        m215 = get_catalog_mission_by_key(PROJECT_DIR, "cat_msn215")
+        m60 = get_catalog_mission_by_key(PROJECT_DIR, "cat_msn60")
+        m2 = get_catalog_mission_by_key(PROJECT_DIR, "cat_msn2")
+        assert m143 and m214 and m215 and m60 and m2
+        self.assertEqual((m143.name, m143.grade, m143.page, m143.row), ("Blacksmith's Trouble", "A", 2, 3))
+        self.assertEqual((m214.name, m214.grade, m214.page, m214.row), ("Fierce Cats Gone Wild", "A", 4, 1))
+        self.assertEqual((m215.name, m215.grade, m215.page, m215.row), ("Hunt the Rebel", "A", 4, 2))
+        self.assertEqual((m60.name, m60.grade, m60.page, m60.row), ("Where are the Hooligans?", "B", 1, 1))
+        self.assertEqual((m2.name, m2.grade, m2.page, m2.row), ("Hardworking Student", "C", 1, 1))
+
+        self.assertEqual(get_skill_name("228", PROJECT_DIR), "Kinjutsu: Hell Fire V")
+        self.assertEqual(get_skill_name("179", PROJECT_DIR), "Fiery Magatama Explosion")
+        self.assertEqual(resolve_skill_name_to_slot("hell fire", ["179", "228", "167"], PROJECT_DIR), 2)
+
+        # Verify BossMissionRunner handles Grade B catalog mission (cat_msn61 = Grade B Hal 1 Baris 2)
+        grade_a_patch = make_distinct_patch(34, 120, (220, 110, 20), (140, 60, 10), "bars")
+        next_patch = make_distinct_patch(28, 28, (30, 170, 230), (15, 80, 150), "triangle")
+        loaded = {
+            "btn_grade_a_mission": load_template_from_array(
+                TemplateSpec(name="btn_grade_a_mission", filename="btn_grade_a_mission.png", threshold=0.80, check_color=True),
+                grade_a_patch,
+            ),
+            "btn_mission_next_page": load_template_from_array(
+                TemplateSpec(name="btn_mission_next_page", filename="btn_mission_next_page.png", threshold=0.80, check_color=True),
+                next_patch,
+            ),
+        }
+
+        f_grade = np.full((780, 960, 3), 24, dtype=np.uint8)
+        f_grade[260:294, 500:620] = grade_a_patch  # Grade A center = (560, 277)
+
+        f_list = np.full((780, 960, 3), 24, dtype=np.uint8)
+        f_list[420:448, 860:888] = next_patch  # Next page center = (874, 434)
+
+        cfg = BotConfig(
+            mission_mode="cat_msn61",
+            mission_name="[Grade B] Lv 21 · Night Rebellion (Hal 1·B2)",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            post_action_wait_seconds=0.01,
+            click_delay_range=(0.005, 0.01),
+        )
+        clk = FakeClock()
+        scr = FakeScreenBackend([f_grade, f_list])
+        inp = FakeInputBackend(clk)
+        runner = BossMissionRunner(cfg, loaded, scr, inp, clock=clk, base_dir=PROJECT_DIR)
+        runner.last_nav_click_name = "btn_mission_room"
+
+        out1 = runner.step()
+        self.assertEqual(out1.action, "click_grade_a_mission")
+        assert out1.click_point is not None
+        # Grade B is +89px vertically below Grade A center (277 + 89 = 366), jittered inside 120x34 button box
+        self.assertGreaterEqual(out1.click_point[0], 500)
+        self.assertLessEqual(out1.click_point[0], 620)
+        self.assertAlmostEqual(out1.click_point[1], 366, delta=14)
+
+        out2 = runner.step()
+        self.assertEqual(out2.action, "select_cat_msn61")
+        assert out2.click_point is not None
+        # Anchored to next_res.center (874, 434) -> Row 2 at (874 - 195 = 679, 434 - 162 = 272) ± box jitter
+        self.assertAlmostEqual(out2.click_point[0], 679, delta=16)
+        self.assertAlmostEqual(out2.click_point[1], 272, delta=10)
+
+        # Verify HUD loads all 68 extra catalog missions into mission_combo dropdown
+        import tkinter as tk
+        from bot.config import MISSION_MODES
+        from bot.hotkeys import MacroController
+        from bot.overlay import MacroToggleHUD
+
+        try:
+            hud = MacroToggleHUD(
+                MacroController(start_active=False),
+                mission_name=cfg.mission_name,
+                mission_mode="cat_msn61",
+                max_runs=1,
+                max_refills=0,
+                allow_token_refill=False,
+            )
+        except tk.TclError as exc:
+            self.skipTest(f"Tkinter display tidak tersedia: {exc}")
+            return
+        try:
+            values = list(hud.mission_combo.cget("values"))
+            self.assertGreaterEqual(len(values), len(MISSION_MODES) + 68)
+            self.assertTrue(any("Hunt the Rebel" in v for v in values))
+            self.assertTrue(any("Night Rebellion" in v for v in values))
+        finally:
+            hud.root.destroy()
+
+    def test_enriched_catalog_mission_blueprints_tactical_ml_and_skill_name_script(self) -> None:
+        from bot.combat_script import evaluate_combat_script, parse_combat_script
+        from bot.combat_slots import BattleHudSnapshot, SlotState
+        from bot.game_catalog import load_game_catalog
+        from bot.mission_blueprint import load_mission_blueprints
+        from bot.self_learning import SelfLearningBrain
+
+        cat = load_game_catalog(PROJECT_DIR)
+        self.assertEqual(cat["skills"]["228"]["effect_type"], "burn")
+        self.assertEqual(len(cat["bloodline_skills"]), 56)
+        self.assertEqual(len(cat["senjutsu_skills"]), 33)
+        self.assertEqual(len(cat["enemies"]), 347)
+        self.assertEqual(len(cat["tp_missions"]), 5)
+
+        bps = load_mission_blueprints(PROJECT_DIR)
+        self.assertEqual(bps["msn3"].kind, "walk_battle")
+        self.assertTrue(bps["msn3"].has_walk_area)
+        self.assertEqual(bps["msn60"].kind, "walk_battle")
+        self.assertTrue(bps["msn60"].has_walk_area)
+        self.assertEqual(bps["msn171"].kind, "interactive_click")
+        self.assertEqual(bps["msn170"].kind, "minigame_quiz")
+        self.assertTrue(bps["msn170"].auto_playable)
+        self.assertEqual(bps["msn174"].kind, "minigame_quiz")
+        self.assertTrue(bps["msn174"].auto_playable)
+
+        brain = SelfLearningBrain(None, persist=False)
+        # Slot 1=179 (732 dmg, no effect), Slot 2=228 (732 dmg + burn), Slot 3=24 (Refresh heal)
+        ranked_high = brain.rank_skills_by_tactical_score(
+            ["B1", "B2"],
+            equipped_skill_ids=["179", "228"],
+            hp_ratio=0.90,
+            cp_ratio=0.90,
+            enemy_hp_ratio=0.80,
+            base_dir=PROJECT_DIR,
+        )
+        self.assertEqual(ranked_high[0], "B2")
+
+        ranked_low_hp = brain.rank_skills_by_tactical_score(
+            ["B1", "B2", "B3"],
+            equipped_skill_ids=["179", "228", "24"],
+            hp_ratio=0.25,
+            cp_ratio=0.90,
+            enemy_hp_ratio=0.80,
+            base_dir=PROJECT_DIR,
+        )
+        self.assertEqual(ranked_low_hp[0], "B3")
+
+        def _mk_slot(sid: str, kind: str = "basic") -> SlotState:
+            return SlotState(
+                slot_id=sid,
+                kind=kind,
+                box=(10, 10, 47, 47),
+                center=(33, 33),
+                status="ready",
+                gx_mean=18.0,
+                color_frac=0.5,
+                sat_p80=80.0,
+                v_p90=210.0,
+            )
+
+        hud = BattleHudSnapshot(
+            anchor_box=(436, 358, 52, 53),
+            anchor_source="test",
+            basic_slots={"B1": _mk_slot("B1"), "B2": _mk_slot("B2")},
+            talent_slots={},
+            ring_slots={},
+            attack_slot=_mk_slot("attack", "attack"),
+            charge_slot=_mk_slot("charge", "charge"),
+            hp_ratio=0.90,
+            cp_ratio=0.90,
+        )
+        script = parse_combat_script(
+            'Jika HP musuh di bawah 20%, pakai attack. Sisanya pakai "Hell Fire".',
+            name="test_skill_name.md",
+        )
+        dec_low = evaluate_combat_script(
+            script,
+            hud,
+            turn_number=2,
+            equipped_skill_ids=["179", "228"],
+            enemy_hp_ratio=0.15,
+            base_dir=PROJECT_DIR,
+        )
+        self.assertIsNotNone(dec_low)
+        assert dec_low is not None
+        self.assertEqual(dec_low.action_key, "attack")
+
+        dec_high = evaluate_combat_script(
+            script,
+            hud,
+            turn_number=1,
+            equipped_skill_ids=["179", "228"],
+            enemy_hp_ratio=0.80,
+            base_dir=PROJECT_DIR,
+        )
+        self.assertIsNotNone(dec_high)
+        assert dec_high is not None
+        self.assertEqual(dec_high.action_key, "B2")
+
+    def test_generic_forest_walk_never_clicks_visit_friend_during_loading_refresh_or_recruit_bar(self) -> None:
+        loading_frame = np.full((780, 960, 3), 18, dtype=np.uint8)
+        rec_patch = make_distinct_patch(18, 60, (240, 180, 40), (160, 90, 20), "bars")
+        suc_patch = make_distinct_patch(36, 36, (40, 220, 60), (20, 120, 30), "circle")
+        suc_banner_patch = make_distinct_patch(30, 140, (30, 170, 240), (20, 70, 160), "cross")
+
+        loaded = {
+            "btn_recruit": load_template_from_array(
+                TemplateSpec(name="btn_recruit", filename="btn_recruit.png", threshold=0.80, check_color=True),
+                rec_patch,
+            ),
+            "mission_success_banner": load_template_from_array(
+                TemplateSpec(name="mission_success_banner", filename="mission_success_banner.png", threshold=0.80, check_color=True),
+                suc_banner_patch,
+            ),
+            "btn_mission_success_ok": load_template_from_array(
+                TemplateSpec(name="btn_mission_success_ok", filename="btn_mission_success_ok.png", threshold=0.80, check_color=True),
+                suc_patch,
+            ),
+        }
+
+        cfg = BotConfig(
+            mission_mode="cat_msn215",
+            mission_name="[Grade A] Lv 62 · Hunt the Rebel (Hal 4·B2)",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+
+        # 1) Right after startup or notify_external_reload() on empty loading frame -> MUST NOT walk!
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        runner = BossMissionRunner(cfg, loaded, FakeScreenBackend([loading_frame, loading_frame]), inp, clock=clk, base_dir=PROJECT_DIR)
+        out_start = runner.step()
+        self.assertNotEqual(out_start.action, "generic_forest_walk")
+        self.assertEqual(inp.clicks, [])
+
+        runner.left_main_menu = True
+        runner.last_nav_click_name = "btn_mission_confirm_ok"
+        runner.notify_external_reload()
+        out_reload = runner.step()
+        self.assertNotEqual(out_reload.action, "generic_forest_walk")
+        self.assertEqual(inp.clicks, [])
+
+        # 2) Right after clicking Mission Success green checkmark OK -> loading screen MUST NOT walk!
+        suc_frame = np.full((780, 960, 3), 24, dtype=np.uint8)
+        suc_frame[180:210, 380:520] = suc_banner_patch
+        suc_frame[420:456, 460:496] = suc_patch
+        inp2 = FakeInputBackend(clk)
+        r_suc = BossMissionRunner(cfg, loaded, FakeScreenBackend([suc_frame, loading_frame]), inp2, clock=clk, base_dir=PROJECT_DIR)
+        r_suc.left_main_menu = True
+        r_suc.last_nav_click_name = "generic_forest_walk"
+        out_ok = r_suc.step()
+        self.assertEqual(out_ok.action, "click_mission_success_ok")
+        out_after_ok = r_suc.step()
+        self.assertNotEqual(out_after_ok.action, "generic_forest_walk")
+        self.assertEqual(len(inp2.clicks), 1)
+
+        # 3) If bottom Recruit / Visit Friend bar is visible on screen -> MUST NEVER walk!
+        friend_bar_frame = np.full((780, 960, 3), 24, dtype=np.uint8)
+        friend_bar_frame[690:708, 120:180] = rec_patch
+        inp3 = FakeInputBackend(clk)
+        r_bar = BossMissionRunner(cfg, loaded, FakeScreenBackend([friend_bar_frame]), inp3, clock=clk, base_dir=PROJECT_DIR)
+        r_bar.left_main_menu = True
+        r_bar.last_nav_click_name = "btn_mission_confirm_ok"
+        out_bar = r_bar.step()
+        self.assertNotEqual(out_bar.action, "generic_forest_walk")
+        self.assertEqual(inp3.clicks, [])
+
+        # 4) Inside confirmed active mission (no village/recruit UI): all 6 walk offsets stay strictly above y=0.58*fh
+        inp4 = FakeInputBackend(clk)
+        r_ok = BossMissionRunner(cfg, loaded, FakeScreenBackend([loading_frame, loading_frame, loading_frame]), inp4, clock=clk, base_dir=PROJECT_DIR)
+        r_ok.left_main_menu = True
+        r_ok.last_nav_click_name = "btn_mission_confirm_ok"
+        for _ in range(3):
+            ow = r_ok.step()
+            self.assertEqual(ow.action, "generic_forest_walk")
+            assert ow.click_point is not None
+            self.assertLess(ow.click_point[1], int(780 * 0.58))
+            clk.advance(0.5)
+
+    def test_mission_room_other_tab_tp_special_daily_offsets_and_post_wave_walk(self) -> None:
+        from bot.game_catalog import list_catalog_missions
+
+        all_m = list_catalog_missions(PROJECT_DIR, include_builtins=True)
+        self.assertEqual(sum(1 for m in all_m if m.category == "special"), 60)
+        self.assertEqual(sum(1 for m in all_m if m.category == "daily"), 17)
+        self.assertEqual(sum(1 for m in all_m if m.category == "tp"), 5)
+
+        grade_a_patch = make_distinct_patch(34, 120, (220, 110, 20), (140, 60, 10), "bars")
+        next_patch = make_distinct_patch(28, 28, (30, 170, 230), (15, 80, 150), "triangle")
+        loaded = {
+            "btn_grade_a_mission": load_template_from_array(
+                TemplateSpec(name="btn_grade_a_mission", filename="btn_grade_a_mission.png", threshold=0.80, check_color=True),
+                grade_a_patch,
+            ),
+            "btn_mission_next_page": load_template_from_array(
+                TemplateSpec(name="btn_mission_next_page", filename="btn_mission_next_page.png", threshold=0.80, check_color=True),
+                next_patch,
+            ),
+        }
+
+        f_grade = np.full((780, 960, 3), 24, dtype=np.uint8)
+        f_grade[268:302, 617:737] = grade_a_patch  # Grade A center ~ (677, 285)
+        f_other = np.full((780, 960, 3), 26, dtype=np.uint8)
+
+        # Verify TP Training clicks Other tab (dx=+87, dy=-192 -> ~(764, 93)) then btnGrade_1 (dy=+89 -> ~374), NOT Special (-90)!
+        for mode, label, expected_dy in (
+            ("cat_msn171", "[TP] Lv 40 · The Kekkai in the Forest (Hal 1·B2)", 89),
+            ("cat_msn105", "[Special] Lv 3 · The Battle Dog (Hal 1·B2)", -90),
+            ("cat_msn125", "[Daily] Lv 7 · Offer from Mai (Hal 1·B1)", -2),
+        ):
+            cfg = BotConfig(
+                mission_mode=mode,
+                mission_name=label,
+                auto_recruit_friends=False,
+                auto_login_enabled=False,
+                poll_interval_seconds=0.01,
+                post_action_wait_seconds=0.01,
+                click_delay_range=(0.0, 0.0),
+            )
+            clk = FakeClock()
+            inp = FakeInputBackend(clk)
+            runner = BossMissionRunner(cfg, loaded, FakeScreenBackend([f_grade, f_other]), inp, clock=clk, base_dir=PROJECT_DIR)
+            runner.last_nav_click_name = "btn_mission_room"
+
+            out_tab = runner.step()
+            self.assertEqual(out_tab.action, "click_mission_other_tab")
+            assert out_tab.click_point is not None
+            self.assertAlmostEqual(out_tab.click_point[0], 677 + 87, delta=55)
+            self.assertAlmostEqual(out_tab.click_point[1], 285 - 192, delta=25)
+
+            clk.advance(0.4)
+            out_cat = runner.step()
+            self.assertEqual(out_cat.action, "click_grade_a_mission")
+            assert out_cat.click_point is not None
+            self.assertAlmostEqual(out_cat.click_point[0], 677, delta=55)
+            self.assertAlmostEqual(out_cat.click_point[1], 285 + expected_dy, delta=20)
+
+        # Post-Wave-1 btn_mission_victory_ok & manual start inside textured Special mission MUST walk (not stand still!)
+        textured_map = np.full((780, 960, 3), 145, dtype=np.uint8)
+        textured_map[:360, :] = (165, 140, 95)
+        cv2.rectangle(textured_map, (0, 360), (960, 780), (42, 105, 48), -1)
+        cv2.rectangle(textured_map, (80, 120), (880, 420), (35, 110, 45), 6)
+        cv2.circle(textured_map, (720, 380), 40, (190, 90, 40), -1)
+        cfg_sp = BotConfig(
+            mission_mode="cat_msn105",
+            mission_name="[Special] Lv 3 · The Battle Dog (Hal 1·B2)",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        clk_w = FakeClock()
+        inp_w = FakeInputBackend(clk_w)
+        r_wave2 = BossMissionRunner(cfg_sp, loaded, FakeScreenBackend([textured_map] * 8), inp_w, clock=clk_w, base_dir=PROJECT_DIR)
+        r_wave2.left_main_menu = True
+        r_wave2.last_nav_click_name = "btn_mission_victory_ok"
+        out_w2 = r_wave2.step()
+        self.assertEqual(out_w2.action, "generic_forest_walk")
+
+        # Verify 6-step sweep hits right, center, and left while staying above Friend bar
+        seen_xs: list[int] = []
+        for _ in range(5):
+            clk_w.advance(0.5)
+            ow = r_wave2.step()
+            self.assertEqual(ow.action, "generic_forest_walk")
+            assert ow.click_point is not None
+            seen_xs.append(ow.click_point[0])
+            self.assertLess(ow.click_point[1], int(780 * 0.58))
+        self.assertTrue(any(x > 700 for x in seen_xs))
+        self.assertTrue(any(x < 380 for x in seen_xs))
+
+        # Manual entry (user already inside Special mission map, left_main_menu=False) triggers after unknown >= 1.2s
+        clk_m = FakeClock()
+        inp_m = FakeInputBackend(clk_m)
+        r_man = BossMissionRunner(cfg_sp, loaded, FakeScreenBackend([textured_map, textured_map]), inp_m, clock=clk_m, base_dir=PROJECT_DIR)
+        out_wait = r_man.step()
+        self.assertEqual(out_wait.action, "wait_animation_or_load")
+        clk_m.advance(1.5)
+        out_man_walk = r_man.step()
+        self.assertEqual(out_man_walk.action, "generic_forest_walk")
+
+    def test_smart_ai_combat_engine_and_multi_enemy_target_selection(self) -> None:
+        from bot.amf_reader import AmfLiveSnapshot, AmfSkillLoadout
+        from bot.combat_slots import BattleHudSnapshot, SlotState
+        from bot.hotkeys import MacroController
+        from bot.overlay import MacroToggleHUD
+        from bot.self_learning import (
+            DetectedEnemyTarget,
+            SelfLearningBrain,
+            choose_ai_enemy_target,
+            detect_battle_enemies_with_hp,
+        )
+
+        # 1) Multi-enemy HP bar detection on synthetic battle canvas (Enemy #1 = 80% HP, Enemy #2 = 30% HP)
+        battle_frame = np.full((780, 960, 3), 38, dtype=np.uint8)
+        # Enemy #1 bar at y=200 (100px wide track: 80px bright red + 20px dark)
+        battle_frame[200:207, 640:720] = (20, 30, 220)
+        battle_frame[200:207, 720:740] = (25, 25, 25)
+        # Enemy #2 bar at y=310 (100px wide track: 30px bright red + 70px dark)
+        battle_frame[310:317, 680:710] = (20, 30, 220)
+        battle_frame[310:317, 710:780] = (25, 25, 25)
+
+        enemies = detect_battle_enemies_with_hp(battle_frame)
+        self.assertEqual(len(enemies), 2)
+        self.assertAlmostEqual(enemies[0].hp_ratio, 0.80, delta=0.06)
+        self.assertAlmostEqual(enemies[1].hp_ratio, 0.30, delta=0.06)
+        self.assertLess(enemies[0].bar_box[1], enemies[1].bar_box[1])
+
+        # Target strategy: smart focus-fire lowest HP for finisher/normal attack, highest HP for stun/burn, and explicit modes
+        tgt_fin = choose_ai_enemy_target(enemies, strategy="smart", skill_effect="", prefer_finisher=True)
+        tgt_burn = choose_ai_enemy_target(enemies, strategy="smart", skill_effect="burn", prefer_finisher=False)
+        tgt_low = choose_ai_enemy_target(enemies, strategy="lowest_hp")
+        tgt_high = choose_ai_enemy_target(enemies, strategy="highest_hp")
+        assert tgt_fin and tgt_burn and tgt_low and tgt_high
+        self.assertEqual(tgt_fin.index, 2)
+        self.assertEqual(tgt_low.index, 2)
+        self.assertEqual(tgt_burn.index, 1)
+        self.assertEqual(tgt_high.index, 1)
+
+        # 2) SelfLearningBrain.choose_smart_ai_decision evaluates HP, CP, CD, Damage, Effect, & Enemies
+        def _mk_slot(sid: str, kind: str = "basic", status: str = "ready") -> SlotState:
+            return SlotState(sid, kind, (436, 358, 47, 47), (459, 381), status, gx_mean=20.0, color_frac=0.5, sat_p80=80.0, v_p90=210.0)
+
+        brain = SelfLearningBrain(None, persist=False)
+        hud_healthy = BattleHudSnapshot(
+            anchor_box=(436, 358, 52, 53),
+            anchor_source="test",
+            hp_ratio=0.92,
+            cp_ratio=0.88,
+            basic_slots={"B1": _mk_slot("B1"), "B2": _mk_slot("B2")},
+            talent_slots={},
+            ring_slots={},
+            attack_slot=_mk_slot("attack", "attack"),
+            charge_slot=_mk_slot("charge", "charge"),
+        )
+        # B1=179 (no effect), B2=228 (Hell Fire V, burn) -> chooses B2 on healthy enemy
+        d_atk, eff_atk, _why = brain.choose_smart_ai_decision(
+            hud_healthy,
+            equipped_skill_ids=["179", "228"],
+            enemies=enemies,
+            base_dir=PROJECT_DIR,
+        )
+        assert d_atk is not None
+        self.assertEqual(d_atk.action_key, "B2")
+        self.assertEqual(eff_atk, "burn")
+
+        # Low CP without ready talent -> Charges instead of failing cast
+        hud_low_cp = BattleHudSnapshot(
+            anchor_box=(436, 358, 52, 53),
+            anchor_source="test",
+            hp_ratio=0.85,
+            cp_ratio=0.08,
+            basic_slots={"B1": _mk_slot("B1"), "B2": _mk_slot("B2")},
+            talent_slots={},
+            ring_slots={},
+            attack_slot=_mk_slot("attack", "attack"),
+            charge_slot=_mk_slot("charge", "charge"),
+        )
+        d_cp, _e, _w = brain.choose_smart_ai_decision(hud_low_cp, equipped_skill_ids=["179", "228"], enemies=enemies, base_dir=PROJECT_DIR)
+        assert d_cp is not None
+        self.assertEqual(d_cp.action_key, "charge")
+
+        # Low CP WITH ready Talent -> uses 0-CP Talent instead of wasting turn charging
+        hud_low_cp_talent = BattleHudSnapshot(
+            anchor_box=(436, 358, 52, 53),
+            anchor_source="test",
+            hp_ratio=0.85,
+            cp_ratio=0.08,
+            basic_slots={"B1": _mk_slot("B1")},
+            talent_slots={"T1": _mk_slot("T1", "talent")},
+            ring_slots={},
+            attack_slot=_mk_slot("attack", "attack"),
+            charge_slot=_mk_slot("charge", "charge"),
+        )
+        d_tal, _e2, _w2 = brain.choose_smart_ai_decision(hud_low_cp_talent, equipped_skill_ids=["179"], enemies=enemies, base_dir=PROJECT_DIR)
+        assert d_tal is not None
+        self.assertEqual(d_tal.action_key, "T1")
+
+        # Low Player HP -> prioritizes Heal skill (ID 24 = Refresh)
+        hud_low_hp = BattleHudSnapshot(
+            anchor_box=(436, 358, 52, 53),
+            anchor_source="test",
+            hp_ratio=0.22,
+            cp_ratio=0.70,
+            basic_slots={"B1": _mk_slot("B1"), "B2": _mk_slot("B2"), "B3": _mk_slot("B3")},
+            talent_slots={},
+            ring_slots={},
+            attack_slot=_mk_slot("attack", "attack"),
+            charge_slot=_mk_slot("charge", "charge"),
+        )
+        d_heal, _eh, _wh = brain.choose_smart_ai_decision(
+            hud_low_hp,
+            equipped_skill_ids=["179", "228", "24"],
+            enemies=enemies,
+            base_dir=PROJECT_DIR,
+        )
+        assert d_heal is not None
+        self.assertEqual(d_heal.action_key, "B3")
+
+        # 3) Config roundtrip for combat_skill_mode="smart_ai" & ai_target_priority="lowest_hp"
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "cfg.json"
+            c_in = BotConfig(combat_skill_mode="smart_ai", ai_target_priority="lowest_hp")
+            save_config(c_in, cfg_p)
+            c_out = load_config(cfg_p)
+            self.assertEqual(c_out.combat_skill_mode, "smart_ai")
+            self.assertEqual(c_out.ai_target_priority, "lowest_hp")
+
+        # 4) End-to-end BossMissionRunner in combat_skill_mode="smart_ai" clicks AI target before skill click!
+        atk_patch = make_distinct_patch(53, 52, (40, 120, 230), (200, 220, 240), "cross")
+        chg_patch = make_distinct_patch(56, 52, (230, 150, 30), (240, 240, 240), "circle")
+        battle_frame[358:411, 436:488] = atk_patch
+        battle_frame[413:469, 436:488] = chg_patch
+        # Draw healthy red HP & full blue CP bars in canonical top-left HUD positions (sx=0, sy=0)
+        battle_frame[26:38, 73:249] = (20, 25, 220)
+        battle_frame[40:50, 73:249] = (230, 120, 30)
+        # Draw colorful ready basic slots B1 (dx=-215) & B2 (dx=-162) at dy=+39 size 47x47
+        slot1_patch = make_distinct_patch(47, 47, (20, 170, 240), (15, 30, 60), "bars")
+        slot2_patch = make_distinct_patch(47, 47, (30, 60, 240), (15, 25, 45), "triangle")
+        battle_frame[358 + 39 : 358 + 39 + 47, 436 - 215 : 436 - 215 + 47] = slot1_patch
+        battle_frame[358 + 39 : 358 + 39 + 47, 436 - 162 : 436 - 162 + 47] = slot2_patch
+
+        class _SmartAiScreen(FakeScreenBackend):
+            def get_amf_snapshot(self) -> AmfLiveSnapshot:
+                return AmfLiveSnapshot(skill_loadout=AmfSkillLoadout(equipped_skill_ids=("179", "228")))
+
+        loaded_battle = {
+            "btn_attack": load_template_from_array(
+                TemplateSpec(name="btn_attack", filename="btn_attack.png", threshold=0.80, check_color=True),
+                atk_patch,
+            ),
+            "btn_charge": load_template_from_array(
+                TemplateSpec(name="btn_charge", filename="btn_charge.png", threshold=0.80, check_color=True),
+                chg_patch,
+            ),
+        }
+        clk_ai = FakeClock()
+        inp_ai = FakeInputBackend(clk_ai)
+        cfg_ai = BotConfig(
+            combat_skill_mode="smart_ai",
+            ai_target_priority="lowest_hp",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        r_ai = BossMissionRunner(cfg_ai, loaded_battle, _SmartAiScreen([battle_frame]), inp_ai, clock=clk_ai, base_dir=PROJECT_DIR)
+        out_ai = r_ai.step()
+        self.assertTrue(out_ai.action.startswith("smart_ai_"))
+        self.assertEqual(len(inp_ai.clicks), 2)
+        # First click MUST target Enemy #2 (30% HP, around x~715, y~380) BEFORE clicking skill slot on bottom bar!
+        self.assertAlmostEqual(inp_ai.clicks[0][0], enemies[1].click_point[0], delta=5)
+        self.assertAlmostEqual(inp_ai.clicks[0][1], enemies[1].click_point[1], delta=5)
+        self.assertGreater(inp_ai.clicks[1][1], 390)
+
+        # 5) HUD attack mode cycle includes SMART AI
+        import tkinter as tk
+
+        try:
+            hud = MacroToggleHUD(
+                MacroController(start_active=False),
+                mission_name=cfg_ai.mission_name,
+                max_runs=1,
+                max_refills=0,
+                allow_token_refill=False,
+                combat_skill_mode="classic",
+                ai_target_priority="smart",
+            )
+        except tk.TclError as exc:
+            self.skipTest(f"Tkinter display tidak tersedia: {exc}")
+            return
+        try:
+            hud._on_cycle_attack_mode()
+            self.assertEqual(hud.combat_skill_mode, "smart_ai")
+            self.assertIn("SMART AI", hud.attack_mode_btn.cget("text"))
+            hud._on_cycle_attack_mode()
+            self.assertEqual(hud.combat_skill_mode, "universal")
+            hud._on_cycle_attack_mode()
+            self.assertTrue(hud.manual_attack_override)
+            hud._on_cycle_attack_mode()
+            self.assertFalse(hud.manual_attack_override)
+            self.assertEqual(hud.combat_skill_mode, "classic")
+        finally:
+            hud.root.destroy()
+
+    def test_pure_vision_card_minigame_solvers_and_runner_integration(self) -> None:
+        from bot.card_minigame import (
+            CARD_CROP_HALF_H_REF,
+            CARD_CROP_HALF_W_REF,
+            PAIR_GRID_XS_REL,
+            PAIR_GRID_YS_REL,
+            PAIR_START_BOX_REL,
+            SCROLL_DECK_XS_REL,
+            SCROLL_DECK_Y_REL,
+            SCROLL_H_REF,
+            SCROLL_ICON_XS_REL,
+            SCROLL_ICON_Y_REL,
+            SCROLL_START_BOX_REL,
+            SCROLL_W_REF,
+            SCROLL_X0_REL,
+            SCROLL_Y0_REL,
+            MemoryPairGridSolver,
+            detect_scroll_card_board,
+        )
+
+        # Build distinct face-down card back & 10 distinct colorful jutsu card faces
+        card_back = np.full((64, 52, 3), 24, dtype=np.uint8)
+        cv2.rectangle(card_back, (3, 3), (48, 60), (40, 110, 210), 4)
+        cv2.circle(card_back, (26, 32), 14, (30, 150, 235), -1)
+        cv2.line(card_back, (8, 8), (44, 56), (15, 15, 15), 3)
+
+        patterns = ["bars", "cross", "circle", "plus", "triangle"] * 2
+        colors = [
+            (220, 90, 30),
+            (40, 200, 70),
+            (40, 80, 225),
+            (210, 190, 40),
+            (200, 60, 200),
+            (40, 210, 220),
+            (180, 140, 60),
+            (90, 220, 150),
+            (80, 130, 240),
+            (230, 120, 170),
+        ]
+        sym_cards = [make_distinct_patch(64, 52, colors[i], (240, 240, 240), patterns[i]) for i in range(10)]
+
+        def _make_scroll_base() -> np.ndarray:
+            f = np.full((780, 960, 3), 55, dtype=np.uint8)
+            cv2.rectangle(
+                f,
+                (int(SCROLL_X0_REL), int(SCROLL_Y0_REL)),
+                (int(SCROLL_X0_REL + SCROLL_W_REF), int(SCROLL_Y0_REL + SCROLL_H_REF)),
+                (205, 250, 250),
+                -1,
+            )
+            return f
+
+        def _place_centered(canvas: np.ndarray, patch: np.ndarray, cx: float, cy: float) -> None:
+            ph, pw = patch.shape[:2]
+            x0 = int(round(cx - pw / 2.0))
+            y0 = int(round(cy - ph / 2.0))
+            canvas[y0 : y0 + ph, x0 : x0 + pw] = patch
+
+        # Frame 1: Start screen with 10 face-down deck cards + Start button
+        f_start = _make_scroll_base()
+        cv2.rectangle(
+            f_start,
+            (int(SCROLL_START_BOX_REL[0]), int(SCROLL_START_BOX_REL[1])),
+            (int(SCROLL_START_BOX_REL[2]), int(SCROLL_START_BOX_REL[3])),
+            (20, 22, 165),
+            -1,
+        )
+        for bx in SCROLL_DECK_XS_REL:
+            _place_centered(f_start, card_back, bx, SCROLL_DECK_Y_REL)
+
+        # Reject non-card frames cleanly
+        self.assertIsNone(detect_scroll_card_board(np.full((780, 960, 3), 40, dtype=np.uint8)))
+        board = detect_scroll_card_board(f_start)
+        self.assertIsNotNone(board)
+        assert board is not None
+        self.assertTrue(board.start_visible)
+
+        # Shuffled bottom deck mapping: deck slot idx -> symbol ID
+        deck_order = [6, 2, 9, 0, 5, 8, 1, 7, 4, 3]
+        target_slots = (4, 5, 6)  # 3 target sequence cards (symbols 2, 7, 0 -> deck positions 1, 7, 3)
+        target_syms = (2, 7, 0)
+        expected_deck_clicks = [deck_order.index(s) for s in target_syms]  # [1, 7, 3]
+
+        # Frame 2: Reveal phase (3 target cards open at icon_5..icon_7, all 10 deck cards face-up)
+        f_reveal = _make_scroll_base()
+        for slot_i, sym_id in zip(target_slots, target_syms):
+            _place_centered(f_reveal, sym_cards[sym_id], SCROLL_ICON_XS_REL[slot_i], SCROLL_ICON_Y_REL)
+        for deck_i, sym_id in enumerate(deck_order):
+            _place_centered(f_reveal, sym_cards[sym_id], SCROLL_DECK_XS_REL[deck_i], SCROLL_DECK_Y_REL)
+
+        # Frame 3: Answer phase (upper target cards flipped face-down, bottom deck open & clickable)
+        f_answer = _make_scroll_base()
+        for slot_i in target_slots:
+            _place_centered(f_answer, card_back, SCROLL_ICON_XS_REL[slot_i], SCROLL_ICON_Y_REL)
+        for deck_i, sym_id in enumerate(deck_order):
+            _place_centered(f_answer, sym_cards[sym_id], SCROLL_DECK_XS_REL[deck_i], SCROLL_DECK_Y_REL)
+
+        cfg = BotConfig(
+            mission_mode="cat_msn174",
+            mission_name="[TP] Lv 40 · Dangerous Potion (Hal 2·B2)",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        scr = FakeScreenBackend([f_start, f_reveal, f_answer, f_answer, f_answer, f_answer])
+        runner = BossMissionRunner(cfg, {}, scr, inp, clock=clk, base_dir=PROJECT_DIR)
+
+        out1 = runner.step()
+        self.assertEqual(out1.action, "card_click_start")
+        out2 = runner.step()
+        self.assertEqual(out2.action, "card_wait_reveal")
+        out3 = runner.step()
+        self.assertEqual(out3.action, "card_wait_reveal")
+
+        clicked_deck_indices: list[int] = []
+        for _ in range(3):
+            clk.advance(0.30)
+            oc = runner.step()
+            self.assertEqual(oc.action, "card_click_card")
+            assert oc.click_point is not None
+            nearest_idx = min(range(10), key=lambda i: abs(oc.click_point[0] - SCROLL_DECK_XS_REL[i]))
+            clicked_deck_indices.append(nearest_idx)
+        self.assertEqual(clicked_deck_indices, expected_deck_clicks)
+
+        # Also verify MemoryPairGridSolver memorizes & pairs a 5x4 grid (msn170/msn173)
+        pair_solver = MemoryPairGridSolver()
+        f_pair_start = np.full((780, 960, 3), 210, dtype=np.uint8)
+        cv2.rectangle(
+            f_pair_start,
+            (int(PAIR_START_BOX_REL[0]), int(PAIR_START_BOX_REL[1])),
+            (int(PAIR_START_BOX_REL[2]), int(PAIR_START_BOX_REL[3])),
+            (20, 22, 165),
+            -1,
+        )
+        act_ps = pair_solver.step(f_pair_start, 10.0)
+        self.assertIsNotNone(act_ps)
+        assert act_ps is not None
+        self.assertEqual(act_ps.kind, "click_start")
+
+        # Simulate all 20 face-down cards except known pair at index 1 & index 6 revealed
+        f_grid = np.full((780, 960, 3), 120, dtype=np.uint8)
+        coords_5x4 = [(rx, ry) for ry in PAIR_GRID_YS_REL for rx in PAIR_GRID_XS_REL]
+        for idx, (rx, ry) in enumerate(coords_5x4):
+            patch = sym_cards[0] if idx in (1, 6) else card_back
+            _place_centered(f_grid, patch, rx, ry)
+        # First step sees cards 1 & 6 -> clicks first known pair or probes; verify no crash & valid click
+        act_p1 = pair_solver.step(f_grid, 11.0)
+        self.assertIsNotNone(act_p1)
+        assert act_p1 is not None
+        self.assertEqual(act_p1.kind, "click_card")
+        assert act_p1.click_point is not None
+        # Once back-down and card 1 & 6 are in known_faces, solver pairs 1 -> 6 directly
+        f_grid_backs = np.full((780, 960, 3), 120, dtype=np.uint8)
+        for rx, ry in coords_5x4:
+            _place_centered(f_grid_backs, card_back, rx, ry)
+        act_p2 = pair_solver.step(f_grid_backs, 12.0)
+        self.assertIsNotNone(act_p2)
+        assert act_p2 is not None
+        self.assertEqual(act_p2.click_point, (int(round(coords_5x4[1][0])), int(round(coords_5x4[1][1]))))
+        act_p3 = pair_solver.step(f_grid_backs, 12.5)
+        self.assertIsNotNone(act_p3)
+        assert act_p3 is not None
+        self.assertEqual(act_p3.click_point, (int(round(coords_5x4[6][0])), int(round(coords_5x4[6][1]))))
+        _ = (CARD_CROP_HALF_W_REF, CARD_CROP_HALF_H_REF)
+
+    def test_seal_mastermind_solves_all_level3_and_level5_codes(self) -> None:
+        from bot.seal_minigame import (
+            choose_optimal_seal_guess,
+            filter_seal_candidates,
+            generate_seal_universe,
+            score_seal_guess,
+        )
+
+        # Exhaustively prove ALL 120 level=3 codes AND ALL 720 level=5 codes solve within <= 7 attempts (< 10 max)
+        for level, max_allowed in ((3, 5), (5, 7)):
+            universe = generate_seal_universe(level, 6)
+            expected_size = 120 if level == 3 else 720
+            self.assertEqual(len(universe), expected_size)
+
+            g1 = choose_optimal_seal_guess(universe, universe, is_first_guess=True)
+            second_cache: dict[tuple[int, int], tuple[int, ...]] = {}
+            worst_attempts = 0
+            for secret in universe:
+                cands = list(universe)
+                guess = g1
+                attempts = 0
+                solved = False
+                while attempts < 10:
+                    attempts += 1
+                    g, y = score_seal_guess(guess, secret)
+                    if g == level:
+                        solved = True
+                        break
+                    cands = filter_seal_candidates(cands, guess, g, y)
+                    self.assertTrue(cands, f"Empty candidates for level={level} secret={secret}")
+                    if attempts == 1:
+                        guess = second_cache.get((g, y)) or choose_optimal_seal_guess(cands, universe, is_first_guess=False)
+                        second_cache[(g, y)] = guess
+                    else:
+                        guess = choose_optimal_seal_guess(cands, universe, is_first_guess=False)
+                self.assertTrue(solved, f"Failed to solve level={level} secret={secret}")
+                if attempts > worst_attempts:
+                    worst_attempts = attempts
+            self.assertLessEqual(worst_attempts, max_allowed)
+
+    def test_seal_board_detection_digit_ocr_and_runner_end_to_end(self) -> None:
+        from bot.seal_minigame import (
+            HISTORY_GREEN_BOX0_REL,
+            HISTORY_ROW_DY_REL,
+            HISTORY_YELLOW_BOX0_REL,
+            LEFT_SCROLL_H_REF,
+            LEFT_SCROLL_W_REF,
+            LEFT_SCROLL_X0_REL,
+            LEFT_SCROLL_Y0_REL,
+            RUNE_BTN_CENTERS_REL,
+            SEAL_SOCKET_CENTERS_BY_LEVEL,
+            detect_kekkai_seal_board,
+            is_seal_history_row_active,
+            read_seal_notice_digit,
+            score_seal_guess,
+        )
+
+        def _render_seal_frame(
+            level: int,
+            history_rows: list[tuple[int, int]],
+            scale: float = 1.0,
+        ) -> np.ndarray:
+            fw = int(round(960 * scale))
+            fh = int(round(550 * scale))
+            frame = np.full((fh, fw, 3), 28, dtype=np.uint8)
+
+            def _s(v: float) -> int:
+                return int(round(v * scale))
+
+            # Right wooden history panel (warm brown wood)
+            cv2.rectangle(frame, (_s(535), _s(2)), (_s(940), _s(549)), (42, 85, 145), -1)
+            # Left cream parchment scroll
+            cv2.rectangle(
+                frame,
+                (_s(LEFT_SCROLL_X0_REL), _s(LEFT_SCROLL_Y0_REL)),
+                (_s(LEFT_SCROLL_X0_REL + LEFT_SCROLL_W_REF), _s(LEFT_SCROLL_Y0_REL + LEFT_SCROLL_H_REF)),
+                (202, 230, 249),
+                -1,
+            )
+            # Draw seal rune sockets matching level (dark slate circles)
+            for sx, sy in SEAL_SOCKET_CENTERS_BY_LEVEL[level]:
+                cv2.circle(frame, (_s(sx), _s(sy)), max(8, _s(22)), (65, 58, 72), -1)
+            # Bottom 6 rune buttons (distinct colored circles)
+            rune_colors = [
+                (45, 70, 220),
+                (210, 140, 40),
+                (50, 185, 75),
+                (40, 200, 225),
+                (190, 65, 175),
+                (225, 225, 225),
+            ]
+            for idx, (rx, ry) in enumerate(RUNE_BTN_CENTERS_REL):
+                cv2.circle(frame, (_s(rx), _s(ry)), max(12, _s(28)), rune_colors[idx], -1)
+                cv2.circle(frame, (_s(rx), _s(ry)), max(12, _s(28)), (15, 15, 15), 2)
+
+            # History rows (greenNotice & yellowNotice circles + Verdana/Hershey digits)
+            for row_i, (g_val, y_val) in enumerate(history_rows):
+                dy = row_i * HISTORY_ROW_DY_REL
+                for box_rel, bg_col, txt_col, val in (
+                    (HISTORY_GREEN_BOX0_REL, (60, 210, 65), (0, 26, 0), g_val),
+                    (HISTORY_YELLOW_BOX0_REL, (70, 215, 245), (0, 20, 51), y_val),
+                ):
+                    cx = _s((box_rel[0] + box_rel[2]) * 0.5)
+                    cy = _s((box_rel[1] + box_rel[3]) * 0.5 + dy)
+                    rad = max(8, _s(12))
+                    cv2.circle(frame, (cx, cy), rad, bg_col, -1)
+                    cv2.circle(frame, (cx, cy), rad, (0, 0, 0), max(1, _s(1)))
+                    font_scale = 0.52 * scale
+                    thick = max(1, int(round(1.4 * scale)))
+                    (tw, th), _ = cv2.getTextSize(str(val), cv2.FONT_HERSHEY_SIMPLEX, font_scale, thick)
+                    cv2.putText(
+                        frame,
+                        str(val),
+                        (cx - tw // 2, cy + th // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        font_scale,
+                        txt_col,
+                        thick,
+                        cv2.LINE_AA,
+                    )
+            return frame
+
+        # Reject non-seal frames cleanly
+        self.assertIsNone(detect_kekkai_seal_board(np.full((550, 960, 3), 50, dtype=np.uint8)))
+        card_like = np.full((780, 960, 3), 55, dtype=np.uint8)
+        cv2.rectangle(card_like, (100, 44), (873, 404), (205, 250, 250), -1)
+        self.assertIsNone(detect_kekkai_seal_board(card_like))
+
+        # Test detection & level classification on native 960x550 & scaled 1440x825 + digit OCR 0..5
+        for scale in (1.0, 1.5):
+            f3 = _render_seal_frame(3, [(0, 1), (2, 1)], scale=scale)
+            b3 = detect_kekkai_seal_board(f3)
+            self.assertIsNotNone(b3)
+            assert b3 is not None
+            self.assertEqual(b3.detected_level, 3)
+
+            f5 = _render_seal_frame(5, [(3, 2), (4, 0), (5, 0)], scale=scale)
+            b5 = detect_kekkai_seal_board(f5)
+            self.assertIsNotNone(b5)
+            assert b5 is not None
+            self.assertEqual(b5.detected_level, 5)
+            self.assertTrue(is_seal_history_row_active(f5, b5.history_rows[0]))
+            self.assertFalse(is_seal_history_row_active(f5, b5.history_rows[3]))
+
+            for r_idx, (exp_g, exp_y) in enumerate(((3, 2), (4, 0), (5, 0))):
+                rb = b5.history_rows[r_idx]
+                g_crop = f5[rb.green_box[1] : rb.green_box[3], rb.green_box[0] : rb.green_box[2]]
+                y_crop = f5[rb.yellow_box[1] : rb.yellow_box[3], rb.yellow_box[0] : rb.yellow_box[2]]
+                dg, _ = read_seal_notice_digit(g_crop, max_digit=5)
+                dy, _ = read_seal_notice_digit(y_crop, max_digit=5)
+                self.assertEqual((dg, dy), (exp_g, exp_y))
+
+        # End-to-end BossMissionRunner solving hidden 3-rune then 5-rune Seal via live-rendered frames
+        class SimulatedSealScreen:
+            def __init__(self) -> None:
+                self.level = 3
+                self.secret: tuple[int, ...] = (4, 1, 6)
+                self.buffer: list[int] = []
+                self.history: list[tuple[int, int]] = []
+                self.unlocked = False
+
+            def handle_click(self, x: int, y: int) -> None:
+                for idx, (rx, ry) in enumerate(RUNE_BTN_CENTERS_REL, start=1):
+                    if abs(x - rx) <= 32 and abs(y - ry) <= 32:
+                        if len(self.buffer) < self.level and idx not in self.buffer:
+                            self.buffer.append(idx)
+                        return
+                if abs(x - 452) <= 40 and abs(y - 360) <= 40:
+                    self.buffer.clear()
+                    return
+                if abs(x - 248) <= 55 and abs(y - 180) <= 55:
+                    if len(self.buffer) == self.level:
+                        g, yy = score_seal_guess(self.buffer, self.secret)
+                        self.history.append((g, yy))
+                        self.buffer.clear()
+                        if g == self.level:
+                            self.unlocked = True
+
+            def grab(self, _region: object) -> tuple[np.ndarray, int, int]:
+                return (_render_seal_frame(self.level, self.history, scale=1.0), 0, 0)
+
+        sim = SimulatedSealScreen()
+
+        class SimInputBackend:
+            def __init__(self, clock_obj: FakeClock, screen_obj: SimulatedSealScreen) -> None:
+                self.clock = clock_obj
+                self.screen = screen_obj
+
+            def click(self, x: int, y: int) -> None:
+                self.screen.handle_click(x, y)
+
+            def move(self, _x: int, _y: int, duration: float = 0.0) -> None:
+                _ = duration
+
+            def sleep(self, seconds: float) -> None:
+                self.clock.advance(max(0.05, seconds))
+
+        clk = FakeClock()
+        cfg = BotConfig(
+            mission_mode="cat_msn171",
+            mission_name="[TP] Lv 40 · The Kekkai in the Forest (Hal 1·B2)",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.05,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.05,
+        )
+        runner = BossMissionRunner(cfg, {}, sim, SimInputBackend(clk, sim), clock=clk, base_dir=PROJECT_DIR)
+
+        for _ in range(45):
+            clk.advance(0.10)
+            out = runner.step()
+            if sim.unlocked and out.action == "seal_wait_unlock":
+                break
+        self.assertTrue(sim.unlocked, f"Seal 1 (3-rune) did not unlock, history={sim.history}")
+        self.assertLessEqual(len(sim.history), 6)
+
+        # Now transition to Seal 2 (5-rune) and verify auto-reset & solve!
+        sim.level = 5
+        sim.secret = (5, 2, 6, 1, 3)
+        sim.buffer.clear()
+        sim.history.clear()
+        sim.unlocked = False
+        for _ in range(70):
+            clk.advance(0.10)
+            out = runner.step()
+            if sim.unlocked and out.action == "seal_wait_unlock":
+                break
+        self.assertTrue(sim.unlocked, f"Seal 2 (5-rune) did not unlock, history={sim.history}")
+        self.assertLessEqual(len(sim.history), 7)
+
+    def test_post_mission_share_close_x_and_daily_tp_routine(self) -> None:
+        from bot.config import DAILY_TP_ROUTINE_KEYS, MISSION_MODES, MISSION_MODE_LABELS
+        from bot.hotkeys import MacroController
+        from bot.overlay import MacroToggleHUD
+
+        self.assertIn("daily_tp_routine", MISSION_MODES)
+        self.assertIn("daily_tp_routine", MISSION_MODE_LABELS)
+
+        # Verify HUD categorizes daily_tp_routine under TP Training
+        ctrl_tp = MacroController(start_active=False)
+        hud = MacroToggleHUD(
+            ctrl_tp,
+            mission_name=MISSION_MODE_LABELS["daily_tp_routine"],
+            max_runs=None,
+            max_refills=None,
+            allow_token_refill=False,
+            mission_mode="daily_tp_routine",
+            custom_missions=[],
+        )
+        try:
+            self.assertEqual(hud._mission_entry_category("daily_tp_routine"), "tp")
+            tp_vals = hud._build_mission_dropdown_values("tp")
+            self.assertIn(MISSION_MODE_LABELS["daily_tp_routine"], tp_vals)
+        finally:
+            hud.root.destroy()
+
+        share_x_patch = make_distinct_patch(28, 28, (30, 30, 220), (80, 80, 255), "cross")
+        grade_a_patch = make_distinct_patch(34, 120, (220, 110, 20), (140, 60, 10), "bars")
+        next_patch = make_distinct_patch(28, 28, (30, 170, 230), (15, 80, 150), "triangle")
+        mission_room_patch = make_distinct_patch(40, 80, (120, 80, 40), (200, 140, 70), "box")
+        ok_patch = make_distinct_patch(32, 32, (40, 190, 50), (10, 110, 20), "box")
+        loaded = {
+            "btn_win_close": load_template_from_array(
+                TemplateSpec(name="btn_win_close", filename="btn_win_close.png", threshold=0.80, check_color=True),
+                share_x_patch,
+            ),
+            "btn_grade_a_mission": load_template_from_array(
+                TemplateSpec(name="btn_grade_a_mission", filename="btn_grade_a_mission.png", threshold=0.80, check_color=True),
+                grade_a_patch,
+            ),
+            "btn_mission_next_page": load_template_from_array(
+                TemplateSpec(name="btn_mission_next_page", filename="btn_mission_next_page.png", threshold=0.80, check_color=True),
+                next_patch,
+            ),
+            "btn_mission_room": load_template_from_array(
+                TemplateSpec(name="btn_mission_room", filename="btn_mission_room.png", threshold=0.80, check_color=True),
+                mission_room_patch,
+            ),
+            "btn_mission_confirm_ok": load_template_from_array(
+                TemplateSpec(name="btn_mission_confirm_ok", filename="btn_mission_confirm_ok.png", threshold=0.80, check_color=True),
+                ok_patch,
+            ),
+        }
+
+        # Frame with Share with teammates X AFTER mission end vs Mission Room X (must NOT click!)
+        f_share = np.full((780, 960, 3), 30, dtype=np.uint8)
+        f_share[140:168, 660:688] = share_x_patch
+
+        f_menu_with_x = np.full((780, 960, 3), 30, dtype=np.uint8)
+        f_menu_with_x[140:168, 660:688] = share_x_patch
+        f_menu_with_x[300:328, 700:728] = next_patch
+
+        f_tp_list = np.full((780, 960, 3), 30, dtype=np.uint8)
+        f_tp_list[300:328, 700:728] = next_patch
+
+        cfg = BotConfig(
+            mission_mode="daily_tp_routine",
+            mission_name=MISSION_MODE_LABELS["daily_tp_routine"],
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+
+        # 1. Mission Room with red X must NOT trigger Share-X close
+        r_guard = BossMissionRunner(cfg, loaded, FakeScreenBackend([f_menu_with_x]), inp, clock=clk, base_dir=PROJECT_DIR)
+        r_guard.left_main_menu = True
+        out_guard = r_guard.step()
+        self.assertNotEqual(out_guard.action, "click_share_close_x")
+
+        # 2. Walk through ALL 5 Daily TP Routine missions:
+        #    - Mission 1 (cat_msn170): finish via Share with teammates X -> advances to index 1
+        #    - Mission 2 (cat_msn171): simulate already completed today (3 unconfirmed clicks -> auto-skip to index 2)
+        #    - Missions 3..5 (cat_msn172..174): finish via Share X -> stops cleanly with MAX_RUNS_REACHED
+        frames_tp = [
+            f_share,      # complete msn170 via Share X -> idx=1 (cat_msn171)
+            f_tp_list,    # select_cat_msn171 attempt 1
+            f_tp_list,    # attempt 2
+            f_tp_list,    # attempt 3
+            f_tp_list,    # attempt 4 (>3) -> skip msn171 -> idx=2 (cat_msn172)
+        ]
+        clk2 = FakeClock()
+        inp2 = FakeInputBackend(clk2)
+        r_tp = BossMissionRunner(cfg, loaded, FakeScreenBackend(frames_tp + [f_share] * 6), inp2, clock=clk2, base_dir=PROJECT_DIR)
+        self.assertEqual(r_tp._current_tp_routine_key(), DAILY_TP_ROUTINE_KEYS[0])
+        r_tp.left_main_menu = True
+        out_s1 = r_tp.step()
+        self.assertEqual(out_s1.action, "click_share_close_x")
+        self.assertEqual(r_tp.runs_completed, 1)
+        self.assertEqual(r_tp._current_tp_routine_key(), DAILY_TP_ROUTINE_KEYS[1])
+
+        # Skip cat_msn171 after 3 unconfirmed clicks in TP list
+        for _ in range(3):
+            clk2.advance(0.4)
+            osel = r_tp.step()
+            self.assertEqual(osel.action, "select_cat_msn171")
+        clk2.advance(0.4)
+        oskip = r_tp.step()
+        self.assertEqual(oskip.action, "tp_routine_skip_done")
+        self.assertEqual(r_tp._current_tp_routine_key(), DAILY_TP_ROUTINE_KEYS[2])
+
+        # Finish remaining 3 TP missions (msn172, msn173, msn174) -> MAX_RUNS_REACHED
+        for expected_idx in (3, 4):
+            r_tp.left_main_menu = True
+            r_tp.run_counted_this_cycle = False
+            clk2.advance(0.5)
+            ox_step = r_tp.step()
+            self.assertEqual(ox_step.action, "click_share_close_x")
+            self.assertEqual(r_tp._current_tp_routine_key(), DAILY_TP_ROUTINE_KEYS[expected_idx])
+            self.assertIsNone(ox_step.stop_reason)
+
+        r_tp.left_main_menu = True
+        r_tp.run_counted_this_cycle = False
+        clk2.advance(0.5)
+        ox_last = r_tp.step()
+        self.assertEqual(ox_last.action, "click_share_close_x")
+        self.assertEqual(ox_last.stop_reason, StopReason.MAX_RUNS_REACHED)
+        self.assertIsNone(r_tp._current_tp_routine_key())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,450 @@
+{
+  "version": 1,
+  "blueprints": {
+    "msn147": {
+      "msn_id": "msn147",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [
+        "right_lower_leg",
+        "right_arm",
+        "right_upper_arm",
+        "right_lower_arm",
+        "right_upper_leg",
+        "right_shoe",
+        "left_upper_leg",
+        "left_lower_leg",
+        "left_shoe",
+        "lower_body",
+        "upper_body",
+        "head",
+        "weapon",
+        "left_hand"
+      ],
+      "notes": "Map jalan + battle"
+    },
+    "msn170": {
+      "msn_id": "msn170",
+      "kind": "minigame_quiz",
+      "has_walk_area": false,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "btn_next",
+          "x": 372.6,
+          "y": 292.5
+        }
+      ],
+      "named_objects": [
+        "closeBtn",
+        "lbl_instruction",
+        "txt",
+        "clickMask",
+        "disappear",
+        "lbl_success_title",
+        "instruction_mc",
+        "txt_round",
+        "btnRequestMemberhelp",
+        "backBtn",
+        "btn_next",
+        "txt_timmer",
+        "txt_remaining",
+        "icon_1",
+        "icon_2",
+        "icon_3",
+        "icon_4",
+        "icon_5",
+        "icon_6",
+        "icon_7",
+        "icon_8",
+        "icon_9",
+        "icon_10",
+        "icon_11",
+        "icon_12",
+        "icon_13",
+        "icon_14",
+        "icon_15",
+        "icon_16",
+        "icon_17",
+        "icon_18",
+        "icon_19"
+      ],
+      "notes": "Mini-game Kartu (Auto-Solver Pure Vision)"
+    },
+    "msn171": {
+      "msn_id": "msn171",
+      "kind": "interactive_click",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "walkAreaMc",
+          "x": 46.0,
+          "y": 42.0
+        },
+        {
+          "name": "seal_2",
+          "x": 367.5,
+          "y": 256.3
+        },
+        {
+          "name": "link_1",
+          "x": 926.1,
+          "y": 259.1
+        },
+        {
+          "name": "seal_4",
+          "x": 638.3,
+          "y": 269.5
+        }
+      ],
+      "named_objects": [
+        "txt",
+        "greenNotice",
+        "yellowNotice",
+        "rune_1",
+        "rune_2",
+        "rune_3",
+        "rune_4",
+        "rune_5",
+        "btnMc",
+        "sealBtnMc",
+        "clickMask",
+        "history_1",
+        "history_2",
+        "history_3",
+        "history_4",
+        "history_5",
+        "history_6",
+        "history_7",
+        "history_8",
+        "history_9",
+        "history_10",
+        "runeBtn_1",
+        "runeBtn_2",
+        "runeBtn_3",
+        "runeBtn_4",
+        "runeBtn_5",
+        "runeBtn_6",
+        "clearBtn",
+        "sealMc",
+        "selectedPatternHolder",
+        "helpBtn2",
+        "helpBtn1"
+      ],
+      "notes": "Kekkai Seal / NinjaMind Auto-Solver (Pure Vision + Mastermind)"
+    },
+    "msn172": {
+      "msn_id": "msn172",
+      "kind": "minigame_quiz",
+      "has_walk_area": false,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "btn_next",
+          "x": -167.8,
+          "y": 95.3
+        },
+        {
+          "name": "btn_1",
+          "x": 114.0,
+          "y": 433.5
+        },
+        {
+          "name": "btn_2",
+          "x": 189.2,
+          "y": 433.5
+        },
+        {
+          "name": "btn_3",
+          "x": 264.6,
+          "y": 433.5
+        },
+        {
+          "name": "btn_4",
+          "x": 339.9,
+          "y": 433.5
+        },
+        {
+          "name": "btn_5",
+          "x": 415.1,
+          "y": 433.5
+        },
+        {
+          "name": "btn_6",
+          "x": 490.4,
+          "y": 433.5
+        },
+        {
+          "name": "btn_7",
+          "x": 565.8,
+          "y": 433.5
+        },
+        {
+          "name": "btn_8",
+          "x": 641.0,
+          "y": 433.5
+        },
+        {
+          "name": "btn_9",
+          "x": 716.4,
+          "y": 433.5
+        },
+        {
+          "name": "btn_10",
+          "x": 791.8,
+          "y": 433.5
+        }
+      ],
+      "named_objects": [
+        "txt",
+        "clickMask",
+        "btnNextPage",
+        "btnPrevPage",
+        "pageTxt",
+        "closeBtn",
+        "playBtn",
+        "fakebtn",
+        "weaponMc",
+        "txt_timmer",
+        "mc_normal",
+        "mc_correct",
+        "mc_wrong",
+        "btn_next",
+        "holder",
+        "trainTxt",
+        "helpmc",
+        "btn_1",
+        "btn_2",
+        "btn_3",
+        "btn_4",
+        "btn_5",
+        "btn_6",
+        "btn_7",
+        "btn_8",
+        "btn_9",
+        "btn_10",
+        "icon_1",
+        "icon_2",
+        "icon_3",
+        "icon_4",
+        "icon_5"
+      ],
+      "notes": "Mini-game Kartu (Auto-Solver Pure Vision)"
+    },
+    "msn173": {
+      "msn_id": "msn173",
+      "kind": "minigame_quiz",
+      "has_walk_area": false,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "btn_next",
+          "x": 372.6,
+          "y": 292.5
+        }
+      ],
+      "named_objects": [
+        "closeBtn",
+        "lbl_instruction",
+        "txt",
+        "clickMask",
+        "disappear",
+        "lbl_success_title",
+        "instruction_mc",
+        "txt_round",
+        "btnRequestMemberhelp",
+        "backBtn",
+        "btn_next",
+        "txt_timmer",
+        "txt_remaining",
+        "icon_1",
+        "icon_2",
+        "icon_3",
+        "icon_4",
+        "icon_5",
+        "icon_6",
+        "icon_7",
+        "icon_8",
+        "icon_9",
+        "icon_10",
+        "successMc"
+      ],
+      "notes": "Mini-game Kartu (Auto-Solver Pure Vision)"
+    },
+    "msn174": {
+      "msn_id": "msn174",
+      "kind": "minigame_quiz",
+      "has_walk_area": false,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "btn_next",
+          "x": -167.8,
+          "y": 95.3
+        },
+        {
+          "name": "btn_1",
+          "x": 114.0,
+          "y": 433.5
+        },
+        {
+          "name": "btn_2",
+          "x": 189.2,
+          "y": 433.5
+        },
+        {
+          "name": "btn_3",
+          "x": 264.6,
+          "y": 433.5
+        },
+        {
+          "name": "btn_4",
+          "x": 339.9,
+          "y": 433.5
+        },
+        {
+          "name": "btn_5",
+          "x": 415.1,
+          "y": 433.5
+        },
+        {
+          "name": "btn_6",
+          "x": 490.4,
+          "y": 433.5
+        },
+        {
+          "name": "btn_7",
+          "x": 565.8,
+          "y": 433.5
+        },
+        {
+          "name": "btn_8",
+          "x": 641.0,
+          "y": 433.5
+        },
+        {
+          "name": "btn_9",
+          "x": 716.4,
+          "y": 433.5
+        },
+        {
+          "name": "btn_10",
+          "x": 791.8,
+          "y": 433.5
+        }
+      ],
+      "named_objects": [
+        "txt",
+        "clickMask",
+        "btnNextPage",
+        "btnPrevPage",
+        "pageTxt",
+        "closeBtn",
+        "playBtn",
+        "fakebtn",
+        "weaponMc",
+        "txt_timmer",
+        "mc_normal",
+        "mc_correct",
+        "mc_wrong",
+        "btn_next",
+        "holder",
+        "trainTxt",
+        "helpmc",
+        "btn_1",
+        "btn_2",
+        "btn_3",
+        "btn_4",
+        "btn_5",
+        "btn_6",
+        "btn_7",
+        "btn_8",
+        "btn_9",
+        "btn_10",
+        "icon_1",
+        "icon_2",
+        "icon_3",
+        "icon_4",
+        "icon_5"
+      ],
+      "notes": "Mini-game Kartu (Auto-Solver Pure Vision)"
+    },
+    "msn24": {
+      "msn_id": "msn24",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [],
+      "notes": "Map jalan + battle"
+    },
+    "msn3": {
+      "msn_id": "msn3",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [],
+      "notes": "Map jalan + battle"
+    },
+    "msn5": {
+      "msn_id": "msn5",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [],
+      "notes": "Map jalan + battle"
+    },
+    "msn60": {
+      "msn_id": "msn60",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "exitMc",
+          "x": 8.3,
+          "y": 293.4
+        },
+        {
+          "name": "walkAreaMc",
+          "x": 1.2,
+          "y": -12.2
+        }
+      ],
+      "named_objects": [
+        "link_1",
+        "exitMc",
+        "blockAreaMc",
+        "linkAreaMc",
+        "goMc",
+        "walkAreaMc"
+      ],
+      "notes": "Map jalan + battle"
+    },
+    "msn65": {
+      "msn_id": "msn65",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [],
+      "notes": "Map jalan + battle"
+    }
+  }
+}

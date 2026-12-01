@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import time
@@ -10,7 +11,7 @@ from typing import Any, Mapping, Sequence
 import cv2
 import numpy as np
 
-from bot.combat_slots import BattleHudSnapshot
+from bot.combat_slots import BattleHudSnapshot, CombatDecision
 from bot.progress import FriendCard
 
 BRAIN_FILENAME = "nshub_brain.json"
@@ -18,60 +19,176 @@ TEMPLATES_LOCAL_DIRNAME = "templates_local"
 SELF_HEAL_EXCLUDED_PREFIXES: tuple[str, ...] = ("npc_", "enemy_", "slot_", "char_slot_")
 
 
-def estimate_enemy_hp_ratio(frame_bgr: np.ndarray) -> float | None:
-    """Estimate active enemy HP bar fill ratio [0.0, 1.0] in the right battle zone."""
+@dataclass(frozen=True)
+class DetectedEnemyTarget:
+    """One detected battle enemy with its HP ratio and safe click point."""
+
+    index: int
+    hp_ratio: float
+    bar_box: tuple[int, int, int, int]
+    click_point: tuple[int, int]
+    bar_width: int
+
+
+def detect_battle_enemies_with_hp(
+    frame_bgr: np.ndarray,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    *,
+    max_enemies: int = 3,
+) -> list[DetectedEnemyTarget]:
+    """Detect up to `max_enemies` active enemy HP bars & safe torso click targets on the right battle zone."""
     if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 120 or frame_bgr.shape[1] < 200:
-        return None
+        return []
     fh, fw = frame_bgr.shape[:2]
-    x0 = int(fw * 0.52)
+    x0 = int(fw * 0.50)
     x1 = int(fw * 0.96)
-    y0 = int(fh * 0.14)
+    y0 = int(fh * 0.12)
     y1 = int(fh * 0.72)
     roi = frame_bgr[y0:y1, x0:x1]
     if roi.size == 0:
-        return None
+        return []
 
     b = roi[:, :, 0].astype(np.int16)
     g = roi[:, :, 1].astype(np.int16)
     r = roi[:, :, 2].astype(np.int16)
-    # Ninja Saga enemy HP bars have bright red/orange fill rows against dark border/empty tracks.
     red_mask = (r >= 135) & (r - g >= 55) & (r - b >= 70)
     dark_track = (r <= 58) & (g <= 58) & (b <= 58)
-    row_red_counts = red_mask.sum(axis=1)
-    best_band_y: int | None = None
-    best_red = 0
-    for ry in range(0, max(1, roi.shape[0] - 4)):
-        cnt = int(row_red_counts[ry : ry + 4].sum())
-        if cnt > best_red:
-            best_red = cnt
-            best_band_y = ry
-    if best_band_y is None or best_red < 16:
-        return None
 
-    band_red = red_mask[best_band_y : best_band_y + 4, :].any(axis=0)
-    red_xs = np.where(band_red)[0]
-    if not len(red_xs):
-        return None
-    left_x = int(red_xs.min())
-    right_red_x = int(red_xs.max())
-    filled_span = right_red_x - left_x + 1
-    if filled_span < 8:
-        return None
+    work_red = red_mask.copy()
+    suppress_pad = max(26, int(fh * 0.055))
+    max_bar_h = max(14, int(fh * 0.03))
+    raw_hits: list[tuple[float, tuple[int, int, int, int], tuple[int, int], int]] = []
 
-    # Measure total bar track width extending right of left_x (red fill + dark empty remainder).
-    band_bar = (band_red | dark_track[best_band_y : best_band_y + 4, :].any(axis=0))[left_x : min(roi.shape[1], left_x + 180)]
-    max_span = filled_span
-    gap = 0
-    for idx, lit in enumerate(band_bar):
-        if lit:
-            max_span = idx + 1
-            gap = 0
+    for _ in range(max(1, max_enemies) * 3):
+        if len(raw_hits) >= max_enemies:
+            break
+        row_red_counts = work_red.sum(axis=1)
+        best_band_y: int | None = None
+        best_red = 0
+        for ry in range(0, max(1, roi.shape[0] - 4)):
+            cnt = int(row_red_counts[ry : ry + 4].sum())
+            if cnt > best_red:
+                best_red = cnt
+                best_band_y = ry
+        if best_band_y is None or best_red < 16:
+            break
+
+        band_red = work_red[best_band_y : best_band_y + 4, :].any(axis=0)
+        red_xs = np.where(band_red)[0]
+        if not len(red_xs):
+            break
+        left_x = int(red_xs.min())
+        right_red_x = int(red_xs.max())
+        filled_span = right_red_x - left_x + 1
+
+        row_slice = work_red[:, left_x : right_red_x + 1].sum(axis=1)
+        row_thresh = max(4, filled_span // 3)
+        bar_top = best_band_y
+        while bar_top > 0 and row_slice[bar_top - 1] >= row_thresh:
+            bar_top -= 1
+        bar_bot = min(roi.shape[0] - 1, best_band_y + 3)
+        while bar_bot + 1 < roi.shape[0] and row_slice[bar_bot + 1] >= row_thresh:
+            bar_bot += 1
+        bar_h = bar_bot - bar_top + 1
+
+        bar_mid = (
+            r[bar_top : bar_bot + 1].astype(np.float32)
+            + g[bar_top : bar_bot + 1].astype(np.float32)
+            + b[bar_top : bar_bot + 1].astype(np.float32)
+        ).mean(axis=0) / 3.0
+        out_slices = []
+        if bar_top >= 2:
+            t0 = max(0, bar_top - 3)
+            out_slices.append(
+                (r[t0:bar_top].astype(np.float32) + g[t0:bar_top].astype(np.float32) + b[t0:bar_top].astype(np.float32))
+                / 3.0
+            )
+        if bar_bot + 2 < roi.shape[0]:
+            b1 = min(roi.shape[0], bar_bot + 4)
+            out_slices.append(
+                (r[bar_bot + 1 : b1].astype(np.float32) + g[bar_bot + 1 : b1].astype(np.float32) + b[bar_bot + 1 : b1].astype(np.float32))
+                / 3.0
+            )
+        if out_slices:
+            out_ref = np.concatenate(out_slices, axis=0).mean(axis=0)
+            track_col = dark_track[bar_top : bar_bot + 1, :].all(axis=0) & (np.abs(bar_mid - out_ref) >= 5.0)
         else:
-            gap += 1
-            if gap > 4:
-                break
-    total_w = max(filled_span, max_span, 70)
-    return max(0.0, min(1.0, float(filled_span) / float(total_w)))
+            track_col = dark_track[best_band_y : best_band_y + 4, :].any(axis=0)
+
+        band_bar = (band_red | track_col)[
+            left_x : min(roi.shape[1], left_x + 150)
+        ]
+        max_span = filled_span
+        gap = 0
+        for idx, lit in enumerate(band_bar):
+            if lit:
+                max_span = idx + 1
+                gap = 0
+            else:
+                gap += 1
+                if gap > 4:
+                    break
+        total_w = max(filled_span, max_span, 70)
+
+        work_red[max(0, bar_top - suppress_pad) : min(roi.shape[0], bar_bot + suppress_pad + 1), :] = False
+        if filled_span < 8 or bar_h > max_bar_h or (total_w / float(max(1, bar_h))) < 3.0:
+            continue
+
+        hp_ratio = max(0.0, min(1.0, float(filled_span) / float(total_w)))
+        abs_x = offset_x + x0 + left_x
+        abs_y = offset_y + y0 + bar_top
+        cx = abs_x + total_w // 2
+        cy = min(offset_y + int(fh * 0.68), abs_y + max(28, int(fh * 0.09)))
+        raw_hits.append((hp_ratio, (abs_x, abs_y, int(total_w), int(bar_h)), (int(cx), int(cy)), int(total_w)))
+
+    raw_hits.sort(key=lambda item: (item[1][1], item[1][0]))
+    return [
+        DetectedEnemyTarget(
+            index=idx,
+            hp_ratio=hp_ratio,
+            bar_box=bar_box,
+            click_point=click_point,
+            bar_width=bar_width,
+        )
+        for idx, (hp_ratio, bar_box, click_point, bar_width) in enumerate(raw_hits, start=1)
+    ]
+
+
+def estimate_enemy_hp_ratio(frame_bgr: np.ndarray) -> float | None:
+    """Estimate active enemy HP bar fill ratio [0.0, 1.0] in the right battle zone."""
+    enemies = detect_battle_enemies_with_hp(frame_bgr, max_enemies=1)
+    return enemies[0].hp_ratio if enemies else None
+
+
+def choose_ai_enemy_target(
+    enemies: Sequence[DetectedEnemyTarget],
+    *,
+    strategy: str = "smart",
+    skill_effect: str = "",
+    prefer_finisher: bool = False,
+) -> DetectedEnemyTarget | None:
+    """Select the optimal enemy target based on HP ratios, strategy, and skill effect."""
+    if not enemies:
+        return None
+    if len(enemies) == 1:
+        return enemies[0]
+    mode = str(strategy or "smart").strip().lower()
+    if mode == "lowest_hp":
+        return min(enemies, key=lambda e: (e.hp_ratio, e.index))
+    if mode == "highest_hp":
+        return max(enemies, key=lambda e: (e.hp_ratio, e.bar_width, -e.index))
+
+    eff = str(skill_effect or "").strip().lower()
+    is_debuff_or_dot = any(
+        k in eff for k in ("stun", "blind", "restrict", "burn", "bleed", "poison", "weak", "internal_injur")
+    )
+    lowest = min(enemies, key=lambda e: (e.hp_ratio, e.index))
+    if prefer_finisher or (lowest.hp_ratio <= 0.35 and not is_debuff_or_dot):
+        return lowest
+    if is_debuff_or_dot:
+        return max(enemies, key=lambda e: (e.hp_ratio, e.bar_width, -e.index))
+    return lowest
 
 
 def _ema(old: float | None, new: float, alpha: float = 0.25) -> float:
@@ -306,6 +423,287 @@ class SelfLearningBrain:
                 key=lambda item: (-float(self.skill_stats.get(item[1], {}).get("avg_hp_drop", 0.0)), item[0]),
             )
         ]
+
+    def rank_skills_by_tactical_score(
+        self,
+        slot_ids: Sequence[str],
+        *,
+        equipped_skill_ids: Sequence[str] = (),
+        hp_ratio: float | None = None,
+        cp_ratio: float | None = None,
+        enemy_hp_ratio: float | None = None,
+        base_dir: Path | None = None,
+    ) -> list[str]:
+        """Rank ready basic skill slots using catalog stats + battle HP/CP/Enemy HP + learned ML impact."""
+        if not slot_ids:
+            return []
+        from bot.game_catalog import get_skill_info
+
+        cat_root = base_dir if base_dir is not None else self.base_dir
+        low_hp = hp_ratio is not None and float(hp_ratio) <= 0.38
+        low_cp = cp_ratio is not None and float(cp_ratio) <= 0.25
+        enemy_healthy = enemy_hp_ratio is None or float(enemy_hp_ratio) >= 0.40
+
+        def _score(pair: tuple[int, str]) -> tuple[float, int]:
+            idx, slot_id = pair
+            score = 0.0
+            slot_num = int(slot_id[1:]) if len(slot_id) >= 2 and slot_id[0] == "B" and slot_id[1:].isdigit() else 0
+            if 1 <= slot_num <= len(equipped_skill_ids):
+                info = get_skill_info(equipped_skill_ids[slot_num - 1], cat_root)
+                if info:
+                    dmg = float(info.get("damage") or 0.0)
+                    cp_cost = float(info.get("cp") or 0.0)
+                    eff = str(info.get("effect_type") or "").lower()
+                    score += min(120.0, dmg / 10.0)
+                    if low_hp:
+                        if any(k in eff for k in ("heal", "purify", "add_all_hp", "add_hp")):
+                            score += 250.0
+                        elif any(k in eff for k in ("stun", "blind", "dodge", "guard")):
+                            score += 140.0
+                    if enemy_healthy:
+                        if "stun" in eff:
+                            score += 85.0
+                        elif any(k in eff for k in ("burn", "bleed")):
+                            score += 70.0
+                        elif any(k in eff for k in ("blind", "poison", "weak", "internal_injur", "buff", "berserker")):
+                            score += 45.0
+                    if low_cp and cp_cost >= 450.0:
+                        score -= 45.0
+
+            st = self.skill_stats.get(slot_id) or {}
+            avg_drop = float(st.get("avg_hp_drop", 0.0))
+            if avg_drop != 0.0:
+                score += max(-40.0, min(120.0, avg_drop * 150.0))
+            return (-score, idx)
+
+        return [sid for _idx, sid in sorted(enumerate(slot_ids), key=_score)]
+
+    def choose_smart_ai_decision(
+        self,
+        hud: BattleHudSnapshot,
+        *,
+        equipped_skill_ids: Sequence[str] = (),
+        enemies: Sequence[DetectedEnemyTarget] = (),
+        turn_number: int = 1,
+        restriction_active: bool = False,
+        blocked_actions: set[str] | frozenset[str] = frozenset(),
+        use_talent: bool = True,
+        smart_hp_cp_awareness: bool = True,
+        low_cp_threshold: float = 0.18,
+        low_hp_threshold: float = 0.38,
+        base_dir: Path | None = None,
+    ) -> tuple[CombatDecision | None, str, str]:
+        """Choose best battle action dynamically using HP, CP, Cooldown, Damage, Effect, Enemies, & ML stats."""
+        if restriction_active:
+            if hud.attack_slot.status == "ready" and "attack" not in blocked_actions:
+                return (
+                    CombatDecision(
+                        action_key="attack",
+                        slot=hud.attack_slot,
+                        reason="restriction_attack",
+                        skill_kind="attack",
+                    ),
+                    "",
+                    "Restriction -> Attack biasa",
+                )
+            if hud.charge_slot.status == "ready" and "charge" not in blocked_actions:
+                return (
+                    CombatDecision(
+                        action_key="charge",
+                        slot=hud.charge_slot,
+                        reason="restriction_charge",
+                        skill_kind="charge",
+                    ),
+                    "",
+                    "Restriction -> Charge",
+                )
+            return None, "", "tidak ada aksi siap"
+
+        primary_enemy_hp = min((e.hp_ratio for e in enemies), default=None)
+        max_enemy_hp = max((e.hp_ratio for e in enemies), default=None)
+        enemy_count = len(enemies)
+
+        # Conserve CP & cooldowns on weak lone survivor.
+        if (
+            enemy_count <= 1
+            and self.should_use_low_hp_finisher(primary_enemy_hp)
+            and hud.attack_slot.status == "ready"
+            and "attack" not in blocked_actions
+        ):
+            hp_pct = int(round(float(primary_enemy_hp or 0.0) * 100))
+            return (
+                CombatDecision(
+                    action_key="attack",
+                    slot=hud.attack_slot,
+                    reason=f"smart_ai_finisher({hp_pct}%)",
+                    skill_kind="attack",
+                ),
+                "",
+                f"Finisher Attack (HP musuh {hp_pct}%)",
+            )
+
+        ready_talents = (
+            [
+                slot
+                for tid, slot in hud.talent_slots.items()
+                if slot.status == "ready" and tid not in blocked_actions
+            ]
+            if use_talent
+            else []
+        )
+        eff_low_cp = self.get_effective_low_cp_threshold(low_cp_threshold)
+        low_cp_now = bool(
+            smart_hp_cp_awareness
+            and hud.cp_ratio is not None
+            and float(hud.cp_ratio) <= eff_low_cp
+        )
+        if low_cp_now:
+            if ready_talents:
+                t_best = max(
+                    ready_talents,
+                    key=lambda s: float((self.skill_stats.get(s.slot_id) or {}).get("avg_hp_drop", 0.0)),
+                )
+                return (
+                    CombatDecision(
+                        action_key=t_best.slot_id,
+                        slot=t_best,
+                        reason="smart_ai_low_cp_talent",
+                        skill_kind="talent",
+                    ),
+                    "talent",
+                    f"CP rendah -> Talent {t_best.slot_id} (0 CP)",
+                )
+            if hud.charge_slot.status == "ready" and "charge" not in blocked_actions:
+                return (
+                    CombatDecision(
+                        action_key="charge",
+                        slot=hud.charge_slot,
+                        reason="smart_ai_low_cp_charge",
+                        skill_kind="charge",
+                    ),
+                    "",
+                    f"CP rendah ({int(round(float(hud.cp_ratio or 0.0) * 100))}%) -> Charge",
+                )
+
+        from bot.game_catalog import get_skill_info
+
+        cat_root = base_dir if base_dir is not None else self.base_dir
+        low_hp_now = hud.hp_ratio is not None and float(hud.hp_ratio) <= float(low_hp_threshold)
+        cp_conserve_mode = hud.cp_ratio is not None and float(hud.cp_ratio) <= 0.40
+        enemy_healthy = max_enemy_hp is None or float(max_enemy_hp) >= 0.40
+        single_weak_enemy = enemy_count == 1 and primary_enemy_hp is not None and float(primary_enemy_hp) < 0.25
+
+        candidates: list[tuple[float, str, object, str, str]] = []
+        for idx, (bid, slot) in enumerate(hud.basic_slots.items()):
+            if slot.status != "ready" or bid in blocked_actions:
+                continue
+            score = 10.0
+            eff = ""
+            skill_name = bid
+            slot_num = int(bid[1:]) if len(bid) >= 2 and bid[1:].isdigit() else 0
+            if 1 <= slot_num <= len(equipped_skill_ids):
+                info = get_skill_info(equipped_skill_ids[slot_num - 1], cat_root)
+                if info:
+                    skill_name = str(info.get("name") or bid)
+                    dmg = float(info.get("damage") or 0.0)
+                    cp_cost = float(info.get("cp") or 0.0)
+                    cd = float(info.get("cooldown") or 0.0)
+                    eff = str(info.get("effect_type") or "").lower()
+                    eff_dur = float(info.get("effect_duration") or 0.0)
+                    eff_amt = float(info.get("effect_amount") or 0.0)
+                    stype = str(info.get("type") or "").lower()
+                    target_str = str(info.get("target") or "").lower()
+
+                    score += min(130.0, dmg / 8.0)
+                    if cp_conserve_mode and cp_cost > 0.0:
+                        score -= min(60.0, cp_cost / 18.0)
+                    if low_cp_now and cp_cost >= 450.0:
+                        score -= 55.0
+
+                    if turn_number <= 2 or enemy_healthy:
+                        score += min(30.0, cd * 4.0)
+                    elif single_weak_enemy and cd >= 4.0:
+                        score -= 45.0
+
+                    if low_hp_now:
+                        if any(k in eff for k in ("heal", "purify", "add_hp", "add_all_hp")):
+                            score += 260.0 + min(40.0, eff_amt / 50.0)
+                        elif any(k in eff for k in ("stun", "blind", "dodge", "guard", "protection")):
+                            score += 150.0
+                    if enemy_healthy:
+                        if "stun" in eff:
+                            score += 90.0 + min(20.0, eff_dur * 5.0)
+                        elif any(k in eff for k in ("burn", "bleed", "poison")):
+                            score += 75.0 + min(20.0, eff_dur * 4.0)
+                        elif any(k in eff for k in ("blind", "weak", "internal_injur", "berserker", "buff", "strengthen")):
+                            score += 55.0
+                    if enemy_count >= 2:
+                        is_aoe = (
+                            "all" in stype
+                            or "all" in eff
+                            or "all" in target_str
+                            or "aoe" in target_str
+                            or "multi" in eff
+                            or "add_all" in eff
+                        )
+                        if is_aoe:
+                            score += 95.0
+
+            st = self.skill_stats.get(bid) or {}
+            avg_drop = float(st.get("avg_hp_drop", 0.0))
+            cd_obs = float(st.get("cd_turns", 0.0))
+            if avg_drop > 0.0:
+                score += max(-40.0, min(140.0, avg_drop * 160.0))
+                if cd_obs > 0.0:
+                    score += min(25.0, (avg_drop / max(1.0, cd_obs)) * 80.0)
+            candidates.append((score, "basic", slot, eff, f"{skill_name} [{bid}] (skor {score:.0f})"))
+
+        for tid, slot in hud.talent_slots.items():
+            if not use_talent or slot.status != "ready" or tid in blocked_actions:
+                continue
+            score = 65.0 + (30.0 if cp_conserve_mode else 0.0)
+            st = self.skill_stats.get(tid) or {}
+            avg_drop = float(st.get("avg_hp_drop", 0.0))
+            if avg_drop > 0.0:
+                score += max(-30.0, min(140.0, avg_drop * 160.0))
+            candidates.append((score, "talent", slot, "talent", f"Talent {tid} (0 CP, skor {score:.0f})"))
+
+        if candidates:
+            _sc, kind, slot, eff, label = max(candidates, key=lambda c: c[0])
+            return (
+                CombatDecision(
+                    action_key=slot.slot_id,
+                    slot=slot,
+                    reason=f"smart_ai_{kind}({slot.slot_id})",
+                    skill_kind=kind,
+                ),
+                eff,
+                label,
+            )
+
+        if hud.attack_slot.status == "ready" and "attack" not in blocked_actions:
+            return (
+                CombatDecision(
+                    action_key="attack",
+                    slot=hud.attack_slot,
+                    reason="smart_ai_fallback_attack",
+                    skill_kind="attack",
+                ),
+                "",
+                "Semua skill cooldown -> Attack biasa",
+            )
+        if hud.charge_slot.status == "ready" and "charge" not in blocked_actions:
+            return (
+                CombatDecision(
+                    action_key="charge",
+                    slot=hud.charge_slot,
+                    reason="smart_ai_fallback_charge",
+                    skill_kind="charge",
+                ),
+                "",
+                "Fallback -> Charge",
+            )
+        return None, "", "tidak ada slot siap"
 
     # ------------------------------------------------------------------
     # 2. Smart Friend Combo Ranker

@@ -19,6 +19,7 @@ from bot.combat_script import (
 )
 
 from bot.config import (
+    AI_TARGET_PRIORITY_CHOICES,
     DEFAULT_MANUAL_ATTACK_ORDER,
     DEFAULT_PRIORITY_SKILLS,
     DEFAULT_UNIVERSAL_JUTSU_PRIORITY,
@@ -32,11 +33,13 @@ from bot.config import (
     THANKSGIVING_ENEMIES,
     UNIVERSAL_JUTSU_CHOICES,
     UNIVERSAL_TALENT_CHOICES,
+    VALID_AI_TARGET_PRIORITIES,
     normalize_eudemon_monster,
     normalize_priority_skill,
     normalize_thanksgiving_enemy,
 )
 from bot.custom_missions import CustomMissionSpec, make_custom_mission_key
+from bot.game_catalog import CatalogMission, list_catalog_missions
 from bot.git_sync import GitSyncResult, UpdateCheckResult
 from bot.progress import (
     FriendCard,
@@ -82,6 +85,7 @@ class MacroToggleHUD:
         on_scan_friends: Callable[[], tuple[int | None, list[FriendCard]]] | None = None,
         mission_mode: str = "turkey_pumpkin",
         on_toggle_mission: Callable[[str], None] | None = None,
+        catalog_missions: list[CatalogMission] | None = None,
         custom_missions: list[CustomMissionSpec] | None = None,
         on_create_custom_mission: Callable[[CustomMissionSpec], None] | None = None,
         thanksgiving_enemy: str = "pumpkin",
@@ -121,6 +125,7 @@ class MacroToggleHUD:
         combat_scripts_dir: Path | None = None,
         on_change_combat_script: Callable[[str], None] | None = None,
         combat_skill_mode: str = "classic",
+        ai_target_priority: str = "smart",
         priority_skills: tuple[str, str, str] = DEFAULT_PRIORITY_SKILLS,
         universal_use_jutsu: bool = True,
         universal_use_talent: bool = True,
@@ -161,6 +166,16 @@ class MacroToggleHUD:
         self.on_scan_friends = on_scan_friends
         self.mission_mode = mission_mode
         self.on_toggle_mission = on_toggle_mission
+        if catalog_missions is None:
+            try:
+                catalog_missions = list_catalog_missions(include_builtins=False)
+            except Exception:
+                catalog_missions = []
+        self._catalog_missions: list[CatalogMission] = list(catalog_missions)
+        try:
+            self._all_catalog_missions: list[CatalogMission] = list_catalog_missions(include_builtins=True)
+        except Exception:
+            self._all_catalog_missions = []
         self._custom_missions: list[CustomMissionSpec] = list(custom_missions or ())
         self.on_create_custom_mission = on_create_custom_mission
         self.thanksgiving_enemy = normalize_thanksgiving_enemy(thanksgiving_enemy)
@@ -210,7 +225,9 @@ class MacroToggleHUD:
         self.on_change_combat_script = on_change_combat_script
         self._script_editor_win: tk.Toplevel | None = None
         self._script_preview_after_id: str | None = None
-        self.combat_skill_mode = combat_skill_mode if combat_skill_mode in ("classic", "universal") else "classic"
+        self.combat_skill_mode = combat_skill_mode if combat_skill_mode in ("classic", "universal", "smart_ai") else "classic"
+        norm_ai_tgt = str(ai_target_priority or "smart").strip().lower()
+        self.ai_target_priority = norm_ai_tgt if norm_ai_tgt in VALID_AI_TARGET_PRIORITIES else "smart"
         norm_prios = [normalize_priority_skill(c) for c in tuple(priority_skills)[:3]]
         while len(norm_prios) < 3:
             norm_prios.append(DEFAULT_PRIORITY_SKILLS[len(norm_prios)])
@@ -503,7 +520,36 @@ class MacroToggleHUD:
         self.notebook.add(tab_discord, text="  Discord  ")
 
         # ==================== TAB 1: UTAMA & BATTLE ====================
-        # 1. Mission dropdown
+        # 1. Unified Mission Category + Mission dropdown (Grade C, B, A, Special, Daily, TP, Event)
+        self._mission_category_choices: tuple[tuple[str, str], ...] = (
+            ("all", "Semua Misi"),
+            ("grade_a", "Grade A"),
+            ("grade_b", "Grade B"),
+            ("grade_c", "Grade C"),
+            ("special", "Special"),
+            ("daily", "Daily"),
+            ("tp", "TP Training"),
+            ("event", "Event"),
+        )
+        self._cat_label_to_key: dict[str, str] = {lbl: key for key, lbl in self._mission_category_choices}
+        self._cat_key_to_label: dict[str, str] = {key: lbl for key, lbl in self._mission_category_choices}
+
+        row_cat = tk.Frame(tab_main, bg=_BG_CARD)
+        row_cat.pack(fill=tk.X, pady=(0, 3))
+        tk.Label(
+            row_cat, text="Kategori:", bg=_BG_CARD, fg=_FG_GOLD, font=("Segoe UI", 8, "bold"), width=8, anchor=tk.W
+        ).pack(side=tk.LEFT)
+        self.mission_category_var = tk.StringVar(value=self._cat_key_to_label["all"])
+        self.mission_category_combo = ttk.Combobox(
+            row_cat,
+            textvariable=self.mission_category_var,
+            values=[lbl for _k, lbl in self._mission_category_choices],
+            state="readonly",
+            width=25,
+        )
+        self.mission_category_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.mission_category_combo.bind("<<ComboboxSelected>>", self._on_mission_category_selected)
+
         row_mission = tk.Frame(tab_main, bg=_BG_CARD)
         row_mission.pack(fill=tk.X, pady=(0, 4))
         tk.Label(
@@ -511,10 +557,13 @@ class MacroToggleHUD:
         ).pack(side=tk.LEFT)
         self._mode_label_to_key: dict[str, str] = {MISSION_MODE_LABELS[k]: k for k in MISSION_MODES}
         self._mode_key_to_label: dict[str, str] = {k: MISSION_MODE_LABELS[k] for k in MISSION_MODES}
+        for cm in self._catalog_missions:
+            self._mode_label_to_key[cm.dropdown_label] = cm.key
+            self._mode_key_to_label[cm.key] = cm.dropdown_label
         for spec in self._custom_missions:
             self._mode_label_to_key[spec.label] = spec.key
             self._mode_key_to_label[spec.key] = spec.label
-        mission_values = [MISSION_MODE_LABELS[k] for k in MISSION_MODES] + [s.label for s in self._custom_missions]
+        mission_values = self._build_mission_dropdown_values("all")
         self.mission_var = tk.StringVar(
             value=self._mode_key_to_label.get(mission_mode, MISSION_MODE_LABELS["turkey_pumpkin"])
         )
@@ -524,24 +573,10 @@ class MacroToggleHUD:
             values=mission_values,
             state="readonly",
             width=25,
+            height=18,
         )
         self.mission_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.mission_combo.bind("<<ComboboxSelected>>", self._on_mission_selected)
-        if self.on_create_custom_mission is not None:
-            tk.Button(
-                row_mission,
-                text="+ Misi",
-                command=self._open_create_mission_dialog,
-                bg="#16A34A",
-                activebackground="#15803D",
-                fg="#FFFFFF",
-                activeforeground="#FFFFFF",
-                relief=tk.FLAT,
-                font=("Segoe UI", 7, "bold"),
-                padx=5,
-                pady=1,
-                cursor="hand2",
-            ).pack(side=tk.LEFT, padx=(4, 0))
 
         # 1b. Contextual Sub-Target (Thanksgiving 5 bosses OR Eudemon 10 monsters)
         self.row_subtarget = tk.Frame(tab_main, bg=_BG_CARD)
@@ -841,6 +876,52 @@ class MacroToggleHUD:
                 font=("Segoe UI", 7, "bold"),
                 cursor="hand2",
             ).pack(side=tk.LEFT, padx=(0, 6))
+
+        # Smart AI (ML: HP, CP, Cooldown, Damage, Effect + Multi-Enemy Target Selection)
+        self.row_atk_smart_ai = tk.Frame(self.atk_detail_holder, bg=_BG_CARD)
+        self._ai_tgt_label_to_code = {lbl: code for code, lbl in AI_TARGET_PRIORITY_CHOICES}
+        self._ai_tgt_code_to_label = {code: lbl for code, lbl in AI_TARGET_PRIORITY_CHOICES}
+
+        row_ai_tgt = tk.Frame(self.row_atk_smart_ai, bg=_BG_CARD)
+        row_ai_tgt.pack(fill=tk.X, pady=(0, 3))
+        tk.Label(
+            row_ai_tgt, text="Target AI:", bg=_BG_CARD, fg="#c084fc", font=("Segoe UI", 8, "bold"), width=8, anchor=tk.W
+        ).pack(side=tk.LEFT)
+        self.ai_target_var = tk.StringVar(
+            value=self._ai_tgt_code_to_label.get(self.ai_target_priority, "Smart AI (Otomatis)")
+        )
+        self.ai_target_combo = ttk.Combobox(
+            row_ai_tgt,
+            textvariable=self.ai_target_var,
+            values=[lbl for _c, lbl in AI_TARGET_PRIORITY_CHOICES],
+            state="readonly",
+            width=22,
+        )
+        self.ai_target_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.ai_target_combo.bind("<<ComboboxSelected>>", self._on_universal_combat_changed)
+
+        row_ai_opts = tk.Frame(self.row_atk_smart_ai, bg=_BG_CARD)
+        row_ai_opts.pack(fill=tk.X)
+        for text_lbl, bvar in (
+            ("Talent", self.univ_use_talent_var),
+            ("Auto Charge CP", self.univ_hpcp_var),
+        ):
+            tk.Checkbutton(
+                row_ai_opts,
+                text=text_lbl,
+                variable=bvar,
+                command=self._on_universal_combat_changed,
+                bg=_BG_CARD,
+                fg=_FG_PRIMARY,
+                selectcolor=_BG_SUB,
+                activebackground=_BG_CARD,
+                activeforeground=_FG_PRIMARY,
+                font=("Segoe UI", 7, "bold"),
+                cursor="hand2",
+            ).pack(side=tk.LEFT, padx=(0, 4))
+        tk.Label(
+            row_ai_opts, text="(ML: HP/CP/CD/DMG/Efek)", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 7)
+        ).pack(side=tk.RIGHT)
 
         # 5. Monitor Browser & Maximized
         row_mon = tk.Frame(tab_main, bg=_BG_CARD)
@@ -1224,6 +1305,31 @@ class MacroToggleHUD:
                 return
         self.controller.toggle(source="HUD")
 
+    def _mission_entry_category(self, key: str) -> str:
+        if key == "turkey_pumpkin":
+            return "event"
+        if key == "daily_tp_routine":
+            return "tp"
+        if key in ("hunting_house", "eudemon_garden"):
+            return "daily"
+        if key in ("rock_village", "blacksmith_trouble", "assassins_plot", "fierce_cats"):
+            return "grade_a"
+        for cm in self._catalog_missions:
+            if cm.key == key:
+                return cm.category
+        for spec in self._custom_missions:
+            if spec.key == key:
+                return "daily" if spec.category == "hunting_house" else spec.category
+        return "grade_a"
+
+    def _on_mission_category_selected(self, _event: tk.Event | None = None) -> None:
+        cat_key = self._cat_label_to_key.get(self.mission_category_var.get(), "all")
+        vals = self._build_mission_dropdown_values(cat_key)
+        self.mission_combo.configure(values=vals)
+        if vals and self.mission_var.get() not in vals:
+            self.mission_var.set(vals[0])
+            self._on_mission_selected()
+
     def _on_mission_selected(self, _event: tk.Event | None = None) -> None:
         label = self.mission_var.get()
         mode = self._mode_label_to_key.get(label, "turkey_pumpkin")
@@ -1344,7 +1450,13 @@ class MacroToggleHUD:
         if eligible:
             lv_txt = f"Lv <= {my_level}" if my_level is not None else "terdeteksi"
             self._error_msg = ""
-            self._last_action = f"Ditemukan {len(eligible)} teman ({lv_txt})"
+            if any(c.name.startswith("Teman #") for c in eligible):
+                self._last_action = (
+                    f"Ditemukan {len(eligible)} teman ({lv_txt}) — Refresh game (F5) sekali lalu Scan lagi "
+                    "agar nama 100% dari AMF!"
+                )
+            else:
+                self._last_action = f"Ditemukan {len(eligible)} teman ({lv_txt})"
         else:
             self._error_msg = "Tidak ada teman Lv <= levelmu terlihat di bar bawah."
         self._refresh_ui()
@@ -1433,13 +1545,16 @@ class MacroToggleHUD:
         self._refresh_ui()
 
     def _on_cycle_attack_mode(self) -> None:
-        """Cycle between SCRIPT -> MANUAL (Slot 1-8) -> UNIVERSAL (8 Basic + 3 Talent)."""
-        if not self.manual_attack_override and self.combat_skill_mode != "universal":
-            self.manual_attack_override = True
-            self.combat_skill_mode = "classic"
-        elif self.manual_attack_override:
+        """Cycle between SCRIPT -> SMART AI -> UNIVERSAL -> MANUAL (Slot 1-8)."""
+        if not self.manual_attack_override and self.combat_skill_mode == "classic":
+            self.manual_attack_override = False
+            self.combat_skill_mode = "smart_ai"
+        elif not self.manual_attack_override and self.combat_skill_mode == "smart_ai":
             self.manual_attack_override = False
             self.combat_skill_mode = "universal"
+        elif not self.manual_attack_override and self.combat_skill_mode == "universal":
+            self.manual_attack_override = True
+            self.combat_skill_mode = "classic"
         else:
             self.manual_attack_override = False
             self.combat_skill_mode = "classic"
@@ -1466,6 +1581,7 @@ class MacroToggleHUD:
             for i, v in enumerate(self.univ_j_vars)
         )
         self.universal_jutsu_priority = (picked_j[0], picked_j[1], picked_j[2])
+        self.ai_target_priority = self._ai_tgt_label_to_code.get(self.ai_target_var.get(), self.ai_target_priority)
         self.remaining_skills_random = bool(self.univ_random_var.get())
         self.interleave_talent_basic = False
         self.smart_hp_cp_awareness = bool(self.univ_hpcp_var.get())
@@ -1473,6 +1589,7 @@ class MacroToggleHUD:
             self.on_change_universal_combat(
                 {
                     "combat_skill_mode": self.combat_skill_mode,
+                    "ai_target_priority": self.ai_target_priority,
                     "priority_skills": self.priority_skills,
                     "universal_use_jutsu": self.universal_use_jutsu,
                     "universal_use_talent": self.universal_use_talent,
@@ -1694,6 +1811,19 @@ class MacroToggleHUD:
         except tk.TclError:
             pass
 
+    def _build_mission_dropdown_values(self, category: str = "all") -> list[str]:
+        entries: list[tuple[str, str]] = (
+            [(self._mission_entry_category(k), MISSION_MODE_LABELS[k]) for k in MISSION_MODES]
+            + [(cm.category, cm.dropdown_label) for cm in self._catalog_missions]
+            + [(("daily" if s.category == "hunting_house" else s.category), s.label) for s in self._custom_missions]
+        )
+        cat = str(category or "all").strip().lower()
+        if cat != "all":
+            return [lbl for entry_cat, lbl in entries if entry_cat == cat]
+        order = {"event": 0, "daily": 1, "grade_a": 2, "grade_b": 3, "grade_c": 4, "special": 5, "tp": 6}
+        ranked = sorted(enumerate(entries), key=lambda item: (order.get(item[1][0], 7), item[0]))
+        return [item[1][1] for item in ranked]
+
     def _open_create_mission_dialog(self) -> None:
         """Open compact modal builder to add a new custom mission (+ Misi) cleanly."""
         if self.on_create_custom_mission is None:
@@ -1710,7 +1840,7 @@ class MacroToggleHUD:
 
         tk.Label(
             frm,
-            text="Tambah Misi Baru (Tanpa Coding / Tanpa Screenshot NPC)",
+            text="Tambah Misi Baru (Pilih dari Katalog Game atau Custom)",
             bg=_BG_CARD,
             fg=_FG_GOLD,
             font=("Segoe UI", 9, "bold"),
@@ -1719,27 +1849,62 @@ class MacroToggleHUD:
         def _row_lbl(parent: tk.Frame, txt: str) -> None:
             tk.Label(parent, text=txt, bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8, "bold"), width=14, anchor=tk.W).pack(side=tk.LEFT)
 
+        name_var = tk.StringVar(value="Grade A Baru")
+        cat_var = tk.StringVar(value="Grade A Mission")
+        page_var = tk.IntVar(value=1)
+        row_var = tk.IntVar(value=1)
+
+        if self._all_catalog_missions:
+            r0 = tk.Frame(frm, bg=_BG_CARD)
+            r0.pack(fill=tk.X, pady=3)
+            _row_lbl(r0, "Katalog Game:")
+            cat_by_lbl = {cm.dropdown_label: cm for cm in self._all_catalog_missions}
+            picker_var = tk.StringVar(value="(Pilih cepat 72 misi resmi...)")
+            picker = ttk.Combobox(
+                r0,
+                textvariable=picker_var,
+                values=[cm.dropdown_label for cm in self._all_catalog_missions],
+                state="readonly",
+                width=34,
+                height=16,
+            )
+            picker.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            def _on_pick_catalog(_evt: tk.Event | None = None) -> None:
+                cm = cat_by_lbl.get(picker_var.get())
+                if cm is None:
+                    return
+                name_var.set(f"{cm.name} (Lv {cm.level})")
+                cat_lbl_map = {"grade_a": "Grade A Mission", "grade_b": "Grade B Mission", "grade_c": "Grade C Mission"}
+                cat_var.set(cat_lbl_map.get(cm.category, "Grade A Mission"))
+                page_var.set(cm.page)
+                row_var.set(cm.row)
+
+            picker.bind("<<ComboboxSelected>>", _on_pick_catalog)
+
         r1 = tk.Frame(frm, bg=_BG_CARD)
         r1.pack(fill=tk.X, pady=3)
         _row_lbl(r1, "Nama Misi:")
-        name_var = tk.StringVar(value="Grade A Baru")
         tk.Entry(r1, textvariable=name_var, bg=_BG_SUB, fg=_FG_PRIMARY, insertbackground="#fff", relief=tk.FLAT, width=28).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         r2 = tk.Frame(frm, bg=_BG_CARD)
         r2.pack(fill=tk.X, pady=3)
         _row_lbl(r2, "Kategori:")
-        cat_var = tk.StringVar(value="Grade A Mission")
-        ttk.Combobox(r2, textvariable=cat_var, values=["Grade A Mission", "Hunting House"], state="readonly", width=25).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Combobox(
+            r2,
+            textvariable=cat_var,
+            values=["Grade A Mission", "Grade B Mission", "Grade C Mission", "Hunting House"],
+            state="readonly",
+            width=25,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         r3 = tk.Frame(frm, bg=_BG_CARD)
         r3.pack(fill=tk.X, pady=3)
         _row_lbl(r3, "Halaman / Baris:")
-        page_var = tk.IntVar(value=1)
-        row_var = tk.IntVar(value=1)
         tk.Label(r3, text="Hal:", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 8)).pack(side=tk.LEFT)
         tk.Spinbox(r3, from_=1, to=15, textvariable=page_var, width=4, bg=_BG_SUB, fg=_FG_PRIMARY, relief=tk.FLAT).pack(side=tk.LEFT, padx=(2, 10))
-        tk.Label(r3, text="Baris (1-6):", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 8)).pack(side=tk.LEFT)
-        tk.Spinbox(r3, from_=1, to=6, textvariable=row_var, width=4, bg=_BG_SUB, fg=_FG_PRIMARY, relief=tk.FLAT).pack(side=tk.LEFT, padx=(2, 0))
+        tk.Label(r3, text="Baris (1-3):", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 8)).pack(side=tk.LEFT)
+        tk.Spinbox(r3, from_=1, to=3, textvariable=row_var, width=4, bg=_BG_SUB, fg=_FG_PRIMARY, relief=tk.FLAT).pack(side=tk.LEFT, padx=(2, 0))
 
         r4 = tk.Frame(frm, bg=_BG_CARD)
         r4.pack(fill=tk.X, pady=3)
@@ -1771,21 +1936,29 @@ class MacroToggleHUD:
             if not raw_lbl:
                 messagebox.showwarning("Nama Kosong", "Isi Nama Misi terlebih dahulu.", parent=dlg)
                 return
-            cat = "hunting_house" if "hunting" in cat_var.get().lower() else "grade_a"
+            cat_txt = cat_var.get().lower()
+            if "hunting" in cat_txt:
+                cat = "hunting_house"
+            elif "grade b" in cat_txt:
+                cat = "grade_b"
+            elif "grade c" in cat_txt:
+                cat = "grade_c"
+            else:
+                cat = "grade_a"
             chosen_scr = "" if scr_var.get().startswith("(") else scr_var.get().strip()
             spec = CustomMissionSpec(
                 key=make_custom_mission_key(raw_lbl),
                 label=raw_lbl,
                 category=cat,
                 page=max(1, min(15, int(page_var.get() or 1))),
-                row=max(1, min(6, int(row_var.get() or 1))),
+                row=max(1, min(3, int(row_var.get() or 1))),
                 has_forest_walk=bool(walk_var.get()),
                 combat_script_file=chosen_scr,
             )
             self._custom_missions = [s for s in self._custom_missions if s.key != spec.key] + [spec]
             self._mode_label_to_key[spec.label] = spec.key
             self._mode_key_to_label[spec.key] = spec.label
-            self.mission_combo.configure(values=[MISSION_MODE_LABELS[k] for k in MISSION_MODES] + [s.label for s in self._custom_missions])
+            self.mission_combo.configure(values=self._build_mission_dropdown_values())
             self.mission_mode = spec.key
             self.mission_var.set(spec.label)
             assert self.on_create_custom_mission is not None
@@ -1841,7 +2014,7 @@ class MacroToggleHUD:
             for i, var in enumerate(self.atk_vars):
                 var.set(MANUAL_ATTACK_LABELS.get(manual_attack_order[i], "Attack Biasa"))
             self.auto_shutdown_on_complete = bool(auto_shutdown_on_complete)
-            if combat_skill_mode in ("classic", "universal"):
+            if combat_skill_mode in ("classic", "universal", "smart_ai"):
                 self.combat_skill_mode = combat_skill_mode
             if remaining_skills_random is not None:
                 self.remaining_skills_random = bool(remaining_skills_random)
@@ -2192,16 +2365,27 @@ class MacroToggleHUD:
             )
             self.row_atk_script.pack_forget()
             self.row_atk_universal.pack_forget()
+            self.row_atk_smart_ai.pack_forget()
             if not self.row_atk_manual.winfo_ismapped():
                 self.row_atk_manual.pack(fill=tk.X, pady=(0, 2))
             for combo in self.atk_combos:
                 combo.configure(state="readonly")
+        elif self.combat_skill_mode == "smart_ai":
+            self.attack_mode_btn.configure(
+                text="Attack: SMART AI (ML + Auto Target)", bg="#7c3aed", activebackground="#6d28d9"
+            )
+            self.row_atk_script.pack_forget()
+            self.row_atk_manual.pack_forget()
+            self.row_atk_universal.pack_forget()
+            if not self.row_atk_smart_ai.winfo_ismapped():
+                self.row_atk_smart_ai.pack(fill=tk.X, pady=(0, 2))
         elif self.combat_skill_mode == "universal":
             self.attack_mode_btn.configure(
                 text="Attack: UNIVERSAL (8 Jutsu + 8 Talent)", bg="#0d9488", activebackground="#0f766e"
             )
             self.row_atk_script.pack_forget()
             self.row_atk_manual.pack_forget()
+            self.row_atk_smart_ai.pack_forget()
             if not self.row_atk_universal.winfo_ismapped():
                 self.row_atk_universal.pack(fill=tk.X, pady=(0, 2))
             j_state = "readonly" if self.universal_use_jutsu else tk.DISABLED
@@ -2213,6 +2397,7 @@ class MacroToggleHUD:
             )
             self.row_atk_manual.pack_forget()
             self.row_atk_universal.pack_forget()
+            self.row_atk_smart_ai.pack_forget()
             if not self.row_atk_script.winfo_ismapped():
                 self.row_atk_script.pack(fill=tk.X, pady=(0, 2))
 

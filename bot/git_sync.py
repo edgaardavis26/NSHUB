@@ -24,6 +24,8 @@ HTTP_PROTECTED_PREFIXES: tuple[str, ...] = (
     "templates_local",
     "amf_schema_report.json",
     "custom_missions.json",
+    "game_assets_report.json",
+    "game_data_cache",
     "debug",
     "browser_profile",
     ".venv",

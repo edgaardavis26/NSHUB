@@ -897,6 +897,7 @@ MISSION_MODES: tuple[str, ...] = (
     "turkey_pumpkin",
     "eudemon_garden",
     "hunting_house",
+    "daily_tp_routine",
     "assassins_plot",
     "blacksmith_trouble",
     "rock_village",
@@ -907,11 +908,20 @@ MISSION_MODE_LABELS: dict[str, str] = {
     "turkey_pumpkin": "Event Turkey Boss",
     "eudemon_garden": "Hunting House - Eudemon Garden",
     "hunting_house": "Hunting House (Auto-Sweep)",
+    "daily_tp_routine": "Daily TP Routine (Semua 5 Misi TP)",
     "assassins_plot": "Grade A (Lv 54) - The Assassins' Plot",
     "blacksmith_trouble": "Grade A (Lv 52) - Blacksmith's Trouble",
     "rock_village": "Grade A (Lv 44) - Request from the Rock Village",
     "fierce_cats": "Grade A (Lv 60) - Fierce Cats Gone Wild",
 }
+
+DAILY_TP_ROUTINE_KEYS: tuple[str, ...] = (
+    "cat_msn170",
+    "cat_msn171",
+    "cat_msn172",
+    "cat_msn173",
+    "cat_msn174",
+)
 
 THANKSGIVING_ENEMIES: tuple[tuple[str, str, str, int], ...] = (
     ("turkey", "1. Turkey", "enemy_turkey", 0),
@@ -945,7 +955,13 @@ EUDEMON_MONSTER_BY_KEY: dict[str, tuple[str, str, str, int, int]] = {
 }
 VALID_EUDEMON_MONSTERS: tuple[str, ...] = tuple(item[0] for item in EUDEMON_MONSTERS)
 
-VALID_COMBAT_SKILL_MODES: tuple[str, ...] = ("classic", "universal")
+VALID_COMBAT_SKILL_MODES: tuple[str, ...] = ("classic", "universal", "smart_ai")
+VALID_AI_TARGET_PRIORITIES: tuple[str, ...] = ("smart", "lowest_hp", "highest_hp")
+AI_TARGET_PRIORITY_CHOICES: tuple[tuple[str, str], ...] = (
+    ("smart", "Smart AI (Otomatis)"),
+    ("lowest_hp", "HP Terendah (Focus)"),
+    ("highest_hp", "HP Tertinggi (Boss)"),
+)
 BASIC_SLOT_IDS: tuple[str, ...] = ("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8")
 TALENT_SLOT_IDS: tuple[str, ...] = ("T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8")
 TALENT_RING_LABELS: dict[str, str] = {
@@ -1172,6 +1188,7 @@ class BotConfig:
     thanksgiving_enemy: str = "pumpkin"
     eudemon_monster: str = "kamaitachi"
     combat_skill_mode: str = "classic"
+    ai_target_priority: str = "smart"
     priority_skills: tuple[str, str, str] = DEFAULT_PRIORITY_SKILLS
     universal_use_jutsu: bool = True
     universal_use_talent: bool = True
@@ -1392,7 +1409,7 @@ def load_config(config_path: Path) -> BotConfig:
         delay_range = (delay_range[1], delay_range[0])
 
     target_mode = str(raw.get("target_select_mode", "auto"))
-    if target_mode not in {"auto", "click_enemy"}:
+    if target_mode not in {"auto", "click_enemy", "ai"}:
         raise ValueError(f"target_select_mode tidak valid: {target_mode}")
 
     raw_runs = raw.get("max_runs", None)
@@ -1417,7 +1434,7 @@ def load_config(config_path: Path) -> BotConfig:
         raise ValueError(f"browser_prefer_monitor tidak valid: {prefer_monitor}")
 
     mission_mode = str(raw.get("mission_mode", "turkey_pumpkin"))
-    if mission_mode not in MISSION_MODES and not mission_mode.startswith("custom_"):
+    if mission_mode not in MISSION_MODES and not mission_mode.startswith(("custom_", "cat_")):
         raise ValueError(f"mission_mode tidak valid: {mission_mode}")
 
     recruit_mode = str(raw.get("recruit_mode", "smart"))
@@ -1438,12 +1455,16 @@ def load_config(config_path: Path) -> BotConfig:
         None if raw_sess_min is None or float(raw_sess_min) <= 0 else float(raw_sess_min)
     )
     auto_switch_target = str(raw.get("auto_switch_to_mission", "assassins_plot"))
-    if auto_switch_target not in MISSION_MODES:
+    if auto_switch_target not in MISSION_MODES and not auto_switch_target.startswith(("custom_", "cat_")):
         auto_switch_target = "assassins_plot"
 
     combat_skill_mode = str(raw.get("combat_skill_mode", "classic")).strip().lower()
     if combat_skill_mode not in VALID_COMBAT_SKILL_MODES:
         combat_skill_mode = "classic"
+
+    ai_target_priority = str(raw.get("ai_target_priority", "smart")).strip().lower()
+    if ai_target_priority not in VALID_AI_TARGET_PRIORITIES:
+        ai_target_priority = "smart"
 
     raw_mon_idx = raw.get("browser_monitor_index", None)
     parsed_mon_idx = int(raw_mon_idx) if raw_mon_idx is not None else None
@@ -1508,6 +1529,7 @@ def load_config(config_path: Path) -> BotConfig:
         thanksgiving_enemy=normalize_thanksgiving_enemy(raw.get("thanksgiving_enemy")),
         eudemon_monster=normalize_eudemon_monster(raw.get("eudemon_monster")),
         combat_skill_mode=combat_skill_mode,
+        ai_target_priority=ai_target_priority,
         priority_skills=_parse_priority_skills(raw.get("priority_skills")),
         universal_use_jutsu=bool(raw.get("universal_use_jutsu", True)),
         universal_use_talent=bool(raw.get("universal_use_talent", True)),
@@ -1589,6 +1611,7 @@ def save_config(config: BotConfig, config_path: Path) -> None:
         "thanksgiving_enemy": normalize_thanksgiving_enemy(config.thanksgiving_enemy),
         "eudemon_monster": normalize_eudemon_monster(config.eudemon_monster),
         "combat_skill_mode": config.combat_skill_mode,
+        "ai_target_priority": config.ai_target_priority,
         "priority_skills": list(config.priority_skills),
         "universal_use_jutsu": config.universal_use_jutsu,
         "universal_use_talent": config.universal_use_talent,

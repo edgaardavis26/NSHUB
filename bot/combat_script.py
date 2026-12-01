@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import random
 import re
-from typing import Iterable
+from typing import Iterable, Sequence
 
 from bot.combat_slots import BattleHudSnapshot, CombatDecision, SlotState
 from bot.config import BASIC_SLOT_IDS, TALENT_SLOT_IDS
@@ -25,6 +25,8 @@ class CombatCondition:
     cp_above: float | None = None
     hp_below: float | None = None
     hp_above: float | None = None
+    enemy_hp_below: float | None = None
+    enemy_hp_above: float | None = None
     when_restriction: bool = False
     enemy: str | None = None
     fallback_rank: int = 1  # 0=conditional, 1=general/sisanya, 2=cooldown/last-resort
@@ -42,6 +44,8 @@ class CombatCondition:
                 self.cp_above is not None,
                 self.hp_below is not None,
                 self.hp_above is not None,
+                self.enemy_hp_below is not None,
+                self.enemy_hp_above is not None,
                 self.when_restriction,
                 self.enemy is not None,
             )
@@ -222,7 +226,18 @@ def _normalize_single_match_token(m: re.Match[str], random_hint: bool) -> str:
 
 def _extract_tokens(text: str, *, random_hint: bool = False) -> tuple[str, ...]:
     tokens: list[str] = []
-    for m in _ACTION_TOKEN_RE.finditer(text):
+    work = text
+
+    def _collect_quoted(m: re.Match[str]) -> str:
+        q = m.group(1).strip()
+        if q:
+            tok = f"SKILL_NAME:{q}"
+            if tok not in tokens:
+                tokens.append(tok)
+        return " "
+
+    work = re.sub(r'"([^"]{2,60})"', _collect_quoted, work)
+    for m in _ACTION_TOKEN_RE.finditer(work):
         tok = _normalize_single_match_token(m, random_hint)
         if tok not in tokens:
             tokens.append(tok)
@@ -253,6 +268,8 @@ def _parse_condition_and_strip(
     cp_above: float | None = None
     hp_below: float | None = None
     hp_above: float | None = None
+    enemy_hp_below: float | None = None
+    enemy_hp_above: float | None = None
     when_restriction = False
     is_cooldown_fallback = False
     is_general_fallback = False
@@ -349,6 +366,39 @@ def _parse_condition_and_strip(
 
     _sub_pattern(r"\b(?:cp|mana|chakra)\s*(rendah|habis|low|kritis|kosong|sedikit|penuh|full|tinggi)\b", _on_cp_word)
 
+    # Enemy HP threshold (parsed BEFORE player HP so "hp musuh < 20%" does not trigger player hp_below)
+    def _on_enemy_hp_cmp(m: re.Match[str]) -> str:
+        nonlocal enemy_hp_below, enemy_hp_above
+        op = m.group(1).lower()
+        ratio = _clamp_ratio_pct(m.group(2))
+        if any(k in op for k in ("bawah", "kurang", "below", "under", "<")):
+            enemy_hp_below = ratio
+        else:
+            enemy_hp_above = ratio
+        return " "
+
+    _sub_pattern(
+        r"\b(?:(?:hp|darah|nyawa)\s+(?:musuh|enemy|boss|target)|(?:enemy|musuh|boss)\s+hp)\s*"
+        r"(di\s*bawah|dibawah|kurang\s*dari|below|under|<=?|di\s*atas|diatas|lebih\s*dari|above|over|>=?)\s*"
+        r"(\d+(?:[.,]\d+)?)\s*%?",
+        _on_enemy_hp_cmp,
+    )
+
+    def _on_enemy_hp_word(m: re.Match[str]) -> str:
+        nonlocal enemy_hp_below, enemy_hp_above
+        w = m.group(1).lower()
+        if any(k in w for k in ("rendah", "sekarat", "kritis", "low", "tipis")):
+            enemy_hp_below = 0.25
+        else:
+            enemy_hp_above = 0.70
+        return " "
+
+    _sub_pattern(
+        r"\b(?:(?:hp|darah|nyawa)\s+(?:musuh|enemy|boss|target)|(?:enemy|musuh|boss)\s+hp)\s*"
+        r"(rendah|sekarat|kritis|low|tipis|penuh|full|tinggi|tebal)\b",
+        _on_enemy_hp_word,
+    )
+
     # HP / Darah threshold
     def _on_hp_cmp(m: re.Match[str]) -> str:
         nonlocal hp_below, hp_above
@@ -403,6 +453,8 @@ def _parse_condition_and_strip(
             cp_above is not None,
             hp_below is not None,
             hp_above is not None,
+            enemy_hp_below is not None,
+            enemy_hp_above is not None,
             when_restriction,
             enemy_key is not None,
         )
@@ -424,6 +476,8 @@ def _parse_condition_and_strip(
         cp_above=cp_above,
         hp_below=hp_below,
         hp_above=hp_above,
+        enemy_hp_below=enemy_hp_below,
+        enemy_hp_above=enemy_hp_above,
         when_restriction=when_restriction,
         enemy=enemy_key,
         fallback_rank=fallback_rank,
@@ -559,6 +613,7 @@ def _condition_matches(
     cp_ratio: float | None,
     restriction_active: bool,
     active_enemies: frozenset[str] = frozenset(),
+    enemy_hp_ratio: float | None = None,
 ) -> bool:
     if cond.when_restriction and not restriction_active:
         return False
@@ -588,6 +643,12 @@ def _condition_matches(
     if cond.hp_above is not None:
         if hp_ratio is None or hp_ratio < cond.hp_above:
             return False
+    if cond.enemy_hp_below is not None:
+        if enemy_hp_ratio is None or enemy_hp_ratio >= cond.enemy_hp_below:
+            return False
+    if cond.enemy_hp_above is not None:
+        if enemy_hp_ratio is None or enemy_hp_ratio < cond.enemy_hp_above:
+            return False
     return True
 
 
@@ -600,6 +661,8 @@ def _expand_rule_slots(
     restriction_active: bool,
     allow_charge: bool,
     rng: random.Random,
+    equipped_skill_ids: Sequence[str] = (),
+    base_dir: Path | None = None,
 ) -> list[tuple[str, SlotState, str]]:
     out: list[tuple[str, SlotState, str]] = []
 
@@ -612,7 +675,18 @@ def _expand_rule_slots(
             and slot_id not in blocked
         )
 
-    if token in hud.basic_slots:
+    if token.startswith("SKILL_NAME:"):
+        query = token[len("SKILL_NAME:") :].strip()
+        if query and equipped_skill_ids:
+            from bot.game_catalog import resolve_skill_name_to_slot
+
+            slot_num = resolve_skill_name_to_slot(query, equipped_skill_ids, base_dir)
+            if slot_num is not None and 1 <= slot_num <= len(BASIC_SLOT_IDS):
+                sid = BASIC_SLOT_IDS[slot_num - 1]
+                s = hud.basic_slots.get(sid)
+                if _can_use_skill(sid, s) and s is not None:
+                    out.append((sid, s, "basic"))
+    elif token in hud.basic_slots:
         s = hud.basic_slots[token]
         if _can_use_skill(token, s):
             out.append((token, s, "basic"))
@@ -692,6 +766,9 @@ def evaluate_combat_script(
     restriction_active: bool = False,
     blocked_actions: Iterable[str] = (),
     active_enemies: Iterable[str] = (),
+    equipped_skill_ids: Sequence[str] = (),
+    enemy_hp_ratio: float | None = None,
+    base_dir: Path | None = None,
     rng: random.Random | None = None,
 ) -> CombatDecision | None:
     """Evaluate parsed script rules in priority rank order against the current battle HUD."""
@@ -710,6 +787,7 @@ def evaluate_combat_script(
             cp_ratio=hud.cp_ratio,
             restriction_active=restriction_active,
             active_enemies=enemy_set,
+            enemy_hp_ratio=enemy_hp_ratio,
         ):
             continue
 
@@ -727,6 +805,8 @@ def evaluate_combat_script(
                 restriction_active=restriction_active,
                 allow_charge=rule_allow_charge,
                 rng=rand,
+                equipped_skill_ids=equipped_skill_ids,
+                base_dir=base_dir,
             )
             if candidates:
                 act_key, slot, skill_kind = candidates[0]

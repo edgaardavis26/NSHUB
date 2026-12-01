@@ -8,7 +8,15 @@ from pathlib import Path
 import re
 
 CUSTOM_MISSIONS_FILENAME = "custom_missions.json"
-VALID_CUSTOM_CATEGORIES: tuple[str, ...] = ("grade_a", "hunting_house")
+VALID_CUSTOM_CATEGORIES: tuple[str, ...] = (
+    "grade_a",
+    "grade_b",
+    "grade_c",
+    "special",
+    "tp",
+    "daily",
+    "hunting_house",
+)
 
 
 @dataclass(frozen=True)
@@ -52,7 +60,7 @@ def _normalize_spec(raw: dict[str, object]) -> CustomMissionSpec | None:
         return None
     if not key:
         key = make_custom_mission_key(label)
-    if not key.startswith("custom_"):
+    if not key.startswith(("custom_", "cat_")):
         key = make_custom_mission_key(key)
     cat = str(raw.get("category") or "grade_a").strip().lower()
     if cat not in VALID_CUSTOM_CATEGORIES:

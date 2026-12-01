@@ -14,6 +14,7 @@ from pathlib import Path
 
 from bot.amf_reader import format_daily_and_amf_report, resolve_friend_cards_with_amf
 from bot.custom_missions import CustomMissionSpec, load_custom_missions, save_custom_mission
+from bot.game_catalog import get_catalog_mission_by_key, list_catalog_missions
 from bot.browser_cdp import (
     CdpBrowserSession,
     CdpInputBackend,
@@ -362,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
             auto_crop_game_area=config.auto_crop_game_area,
             low_resource_browser_mode=config.low_resource_browser_mode,
             enable_amf_listener=True,
+            base_dir=BASE_DIR,
         )
         try:
             cdp_session.ensure_connected(wait_seconds=18.0)
@@ -427,7 +429,11 @@ def main(argv: list[str] | None = None) -> int:
                 if active_runner_box.get("runner") is not None:
                     active_runner_box["runner"]._cached_combat_script = None
         else:
-            config.mission_name = MISSION_MODE_LABELS.get(mode, mode)
+            cat_m = get_catalog_mission_by_key(BASE_DIR, mode)
+            if cat_m is not None:
+                config.mission_name = cat_m.dropdown_label
+            else:
+                config.mission_name = MISSION_MODE_LABELS.get(mode, mode)
         logging.getLogger("ninjasaga_boss_macro").info(
             "Mode Misi diubah ke: %s (%s)",
             config.mission_name,
@@ -482,14 +488,19 @@ def main(argv: list[str] | None = None) -> int:
         my_lv = stats.level if stats is not None else None
         if my_lv is None and amf_stats is not None and amf_stats.level is not None:
             my_lv = amf_stats.level
-        cards = scan_friendlist_cards(frame, ox, oy, templates.get("btn_recruit"), templates)
         if amf_friends:
-            cards = resolve_friend_cards_with_amf(cards, amf_friends)
-            if not cards:
-                cards = [FriendCard(name=af.name, level=af.level, recruit_box=(0, 0, 0, 0)) for af in amf_friends]
+            cards = [
+                FriendCard(name=af.name, level=af.level, recruit_box=(0, 0, 0, 0))
+                for af in amf_friends
+            ]
+            scan_source = "AMF"
+        else:
+            cards = scan_friendlist_cards(frame, ox, oy, templates.get("btn_recruit"), templates)
+            scan_source = "OCR Visual"
         eligible = filter_eligible_friends(cards, my_lv)
         logging.getLogger("ninjasaga_boss_macro").info(
-            "Scan friendlist: Levelku=%s | Total=%d | AMF=%d | Memenuhi syarat (Lv <= aku)=%s",
+            "Scan friendlist (%s): Levelku=%s | Total=%d | AMF=%d | Memenuhi syarat (Lv <= aku)=%s",
+            scan_source,
             my_lv,
             len(cards),
             len(amf_friends),
@@ -772,8 +783,12 @@ def main(argv: list[str] | None = None) -> int:
 
     def _on_change_universal_combat(opts: dict[str, object]) -> None:
         mode = str(opts.get("combat_skill_mode", config.combat_skill_mode))
-        if mode in ("classic", "universal"):
+        if mode in ("classic", "universal", "smart_ai"):
             config.combat_skill_mode = mode
+        if "ai_target_priority" in opts:
+            ai_tgt = str(opts.get("ai_target_priority") or "smart").strip().lower()
+            if ai_tgt in ("smart", "lowest_hp", "highest_hp"):
+                config.ai_target_priority = ai_tgt
         prios = opts.get("priority_skills")
         if isinstance(prios, (list, tuple)) and len(prios) == 3:
             config.priority_skills = (str(prios[0]), str(prios[1]), str(prios[2]))
@@ -797,14 +812,22 @@ def main(argv: list[str] | None = None) -> int:
             save_config(config, args.config)
         except Exception:
             pass
-        logging.getLogger("ninjasaga_boss_macro").info(
-            "Mode Skill diperbarui: %s (Jutsu[%s]: %s | Talent[%s]: %s)",
-            config.combat_skill_mode.upper(),
-            "ON" if config.universal_use_jutsu else "OFF",
-            "->".join(config.universal_jutsu_priority),
-            "ON" if config.universal_use_talent else "OFF",
-            "->".join(config.universal_talent_priority),
-        )
+        if config.combat_skill_mode == "smart_ai":
+            logging.getLogger("ninjasaga_boss_macro").info(
+                "Mode Skill diperbarui: SMART AI (Target=%s | Talent=%s | Auto-Charge=%s)",
+                config.ai_target_priority.upper(),
+                "ON" if config.universal_use_talent else "OFF",
+                "ON" if config.smart_hp_cp_awareness else "OFF",
+            )
+        else:
+            logging.getLogger("ninjasaga_boss_macro").info(
+                "Mode Skill diperbarui: %s (Jutsu[%s]: %s | Talent[%s]: %s)",
+                config.combat_skill_mode.upper(),
+                "ON" if config.universal_use_jutsu else "OFF",
+                "->".join(config.universal_jutsu_priority),
+                "ON" if config.universal_use_talent else "OFF",
+                "->".join(config.universal_talent_priority),
+            )
 
     def _on_change_login(enabled: bool, username: str, password: str) -> None:
         config.auto_login_enabled = bool(enabled)
@@ -868,6 +891,7 @@ def main(argv: list[str] | None = None) -> int:
             on_scan_friends=_on_scan_friends,
             mission_mode=config.mission_mode,
             on_toggle_mission=_on_toggle_mission,
+            catalog_missions=list_catalog_missions(BASE_DIR, include_builtins=False),
             custom_missions=custom_missions_list,
             on_create_custom_mission=_on_create_custom_mission,
             thanksgiving_enemy=config.thanksgiving_enemy,
@@ -907,6 +931,7 @@ def main(argv: list[str] | None = None) -> int:
             combat_scripts_dir=combat_scripts_dir,
             on_change_combat_script=_on_change_combat_script,
             combat_skill_mode=config.combat_skill_mode,
+            ai_target_priority=config.ai_target_priority,
             priority_skills=config.priority_skills,
             universal_use_jutsu=config.universal_use_jutsu,
             universal_use_talent=config.universal_use_talent,
