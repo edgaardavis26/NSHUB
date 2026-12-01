@@ -741,6 +741,16 @@
       ],
       "notes": "Map jalan + battle"
     },
+    "msn217": {
+      "msn_id": "msn217",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [],
+      "notes": "Map jalan + battle"
+    },
     "msn224": {
       "msn_id": "msn224",
       "kind": "minigame_quiz",

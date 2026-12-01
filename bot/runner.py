@@ -131,6 +131,54 @@ def detect_mission_autorun_bar(frame_bgr: np.ndarray) -> bool:
     return gold_frac >= 0.05 and sky_blue_frac >= 0.28
 
 
+def detect_map_enemy_sprites(
+    frame: np.ndarray,
+    stage_bounds: tuple[int, int, int, int] | None = None,
+) -> list[tuple[float, float, int, int]]:
+    """Detect walkable humanoid/enemy sprites on Ninja Saga mission maps without per-mission templates."""
+    if frame is None or frame.ndim < 2 or frame.shape[0] < 200 or frame.shape[1] < 320:
+        return []
+    sx0, sy0, sw, sh = stage_bounds if stage_bounds is not None else estimate_kekkai_stage_bounds(frame)
+    if sw < 300 or sh < 200:
+        return []
+    stage = frame[sy0 : sy0 + sh, sx0 : sx0 + sw]
+    y0, y1 = int(sh * 0.34), int(sh * 0.90)
+    x0, x1 = int(sw * 0.05), int(sw * 0.96)
+    if y1 <= y0 + 20 or x1 <= x0 + 40:
+        return []
+    roi = stage[y0:y1, x0:x1]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blur, 60, 150)
+    # Reject high-frequency textured noise / static non-walk scenes cleanly.
+    if float(np.count_nonzero(edges)) / max(1, edges.size) > 0.14:
+        return []
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 19))
+    fg = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, k_close)
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, k_open)
+    n, _labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    sprites: list[tuple[float, float, int, int]] = []
+    min_bh, max_bh = int(sh * 0.11), int(sh * 0.42)
+    min_bw, max_bw = int(sw * 0.03), int(sw * 0.24)
+    for idx in range(1, n):
+        bx, by, bw, bh, area = stats[idx]
+        if bh < min_bh or bh > max_bh or bw < min_bw or bw > max_bw:
+            continue
+        if area < int(bw * bh * 0.25):
+            continue
+        pe = float(np.count_nonzero(edges[by : by + bh, bx : bx + bw])) / max(1, bw * bh)
+        if pe < 0.055:
+            continue
+        # Cartoon character/NPC sprites always have crisp dark outlines.
+        if float(np.percentile(gray[by : by + bh, bx : bx + bw], 10)) > 95.0:
+            continue
+        cx = (x0 + bx + bw / 2.0) / float(sw)
+        cy = (y0 + by + bh / 2.0) / float(sh)
+        sprites.append((float(cx), float(cy), int(bw), int(bh)))
+    return sprites
+
+
 ACTION_DEFINITIONS: dict[str, tuple[str, str, str]] = {
     "jutsu_purple": ("btn_jutsu_purple", "Jutsu 1: Advanced Toad Skill (Slot 8)", "cast_jutsu_purple"),
     "jutsu_2": ("btn_jutsu_2", "Jutsu 2: Kinjutsu: Hell Fire III (Slot 4)", "cast_jutsu_2"),
@@ -430,6 +478,9 @@ class BossMissionRunner:
         self._step_minigame_active: bool | None = None
         self._multiscale_tmpl_cache: dict[tuple[str, float], LoadedTemplate] = {}
         self._last_walk_coord: tuple[str, float, float, float] | None = None
+        self._sticky_forest_npc: tuple[str, int, int, float] | None = None
+        self._sticky_generic_walk: tuple[float, float, float, int] | None = None
+        self._exhausted_walk_spots: list[tuple[float, float]] = []
 
         self.stop_reason: StopReason | None = None
         if base_dir is not None:
@@ -770,6 +821,9 @@ class BossMissionRunner:
                     )
                 self._last_walk_coord = None
             self._forest_walk_attempts = 0
+            self._sticky_forest_npc = None
+            self._sticky_generic_walk = None
+            self._exhausted_walk_spots.clear()
             self._repeat_click_name = None
             self._repeat_click_count = 0
             self.last_real_progress_at = now
@@ -853,6 +907,9 @@ class BossMissionRunner:
         self._tp_routine_row_select_attempts = 0
         self._consecutive_idle_steps = 0
         self._forest_walk_attempts = 0
+        self._sticky_forest_npc = None
+        self._sticky_generic_walk = None
+        self._exhausted_walk_spots.clear()
         self._repeat_click_name = None
         self._repeat_click_count = 0
         self._repeat_click_since = now
@@ -886,6 +943,9 @@ class BossMissionRunner:
         self._battle_enemy_hints.clear()
         self._enemy_hints_wave_count = 0
         self._last_walk_coord = None
+        self._sticky_forest_npc = None
+        self._sticky_generic_walk = None
+        self._exhausted_walk_spots.clear()
         self._reset_turn_flags()
 
     def _detect_enriched_enemies(
@@ -1537,6 +1597,7 @@ class BossMissionRunner:
                     hud,
                     equipped_skill_ids=equipped_skill_ids,
                     enemies=enemies,
+                    enemy_hp_ratio=primary_enemy_hp,
                     turn_number=max(1, self.battle_turn_count),
                     restriction_active=self.restriction_seen_this_turn,
                     blocked_actions=self.blocked_actions_this_turn,
@@ -2356,18 +2417,22 @@ class BossMissionRunner:
         desc: str,
         action_label: str,
     ) -> StepOutcome | None:
-        """Click to the right on the forest canvas so the character walks up and starts the encounter."""
+        """Click directly onto the detected forest NPC smoothly without zig-zagging."""
         if self.in_battle:
             return None
         npc = self._inspect(tmpl_name, frame, ox, oy)
         if not (npc and npc.matched):
             return None
         self.unknown_since = None
-        if self.last_nav_click_name == tmpl_name and (now - self.last_nav_click_at) < 0.30:
+        if self.last_nav_click_name == tmpl_name and (now - self.last_nav_click_at) < 0.50:
             self.inputs.sleep(self.config.poll_interval_seconds)
             return StepOutcome(action="debounce_nav")
         assert npc.center is not None
         cx, cy = npc.center
+        if self._sticky_forest_npc is not None:
+            l_name, lx, _ly, l_at = self._sticky_forest_npc
+            if l_name == tmpl_name and (now - l_at) < 2.2 and abs(cx - lx) > 180 and npc.score < 0.84:
+                return None
         attempt = self._forest_walk_attempts % 3
         self._forest_walk_attempts += 1
         offset_idx = self.brain.get_preferred_forest_offset_order(tmpl_name)[attempt]
@@ -2382,6 +2447,7 @@ class BossMissionRunner:
             walk_x = max(ox + 60, cx - 65)
             walk_y = cy + 4
         self._last_forest_npc_and_offset = (tmpl_name, offset_idx)
+        self._sticky_forest_npc = (tmpl_name, cx, cy, now)
         walk_y = max(oy + 80, min(oy + frame.shape[0] - 90, walk_y))
         walk_target = MatchResult(
             name=npc.name,
@@ -2396,6 +2462,40 @@ class BossMissionRunner:
         self.last_nav_click_at = self.clock()
         self.inputs.sleep(self.config.post_action_wait_seconds)
         return StepOutcome(action=action_label, clicked_template=tmpl_name, click_point=pt)
+
+    def _handle_forest_npc_group(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+        candidates: Sequence[tuple[str, str, str]],
+    ) -> StepOutcome | None:
+        """Select and lock onto one forest NPC so animation flicker doesn't bounce between NPCs."""
+        if self._sticky_forest_npc is not None and (now - self._sticky_forest_npc[3]) < 2.5:
+            locked_name = self._sticky_forest_npc[0]
+            locked_entry = next((c for c in candidates if c[0] == locked_name), None)
+            if locked_entry is not None:
+                res = self._handle_forest_walk_right(
+                    now,
+                    frame,
+                    ox,
+                    oy,
+                    locked_entry[0],
+                    locked_entry[1],
+                    locked_entry[2],
+                )
+                if res is not None:
+                    return res
+                if (now - self._sticky_forest_npc[3]) < 1.6:
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="wait_sticky_npc_walk")
+                self._sticky_forest_npc = None
+        for tmpl_name, desc, action_label in candidates:
+            outcome = self._handle_forest_walk_right(now, frame, ox, oy, tmpl_name, desc, action_label)
+            if outcome is not None:
+                return outcome
+        return None
 
     def _handle_character_select_grid(
         self,
@@ -2659,6 +2759,9 @@ class BossMissionRunner:
         pt = self._perform_click(cont, "klik layar cerita ('click anywhere to continue')")
         self.last_nav_click_name = "banner_click_continue"
         self.last_nav_click_at = self.clock()
+        self._sticky_forest_npc = None
+        self._sticky_generic_walk = None
+        self._exhausted_walk_spots.clear()
         self.inputs.sleep(min(0.012, self.config.post_action_wait_seconds * 0.15))
         return StepOutcome(
             action="click_story_continue",
@@ -3146,27 +3249,96 @@ class BossMissionRunner:
         )
         if not (confirmed_in_mission or manual_in_mission):
             return None
-        if self.last_nav_click_name == "generic_forest_walk" and (now - self.last_nav_click_at) < 0.45:
-            self.inputs.sleep(self.config.poll_interval_seconds)
-            return StepOutcome(action="debounce_nav")
         mission_key = self._current_tp_routine_key() or str(self.config.mission_mode or "")
-        default_waypoints: tuple[tuple[float, float], ...] = (
-            (0.84, 0.56),
-            (0.84, 0.68),
-            (0.95, 0.30),
-            (0.58, 0.64),
-            (0.28, 0.54),
-            (0.10, 0.34),
-        )
-        learned_hotspots = self.brain.get_mission_walk_hotspots(mission_key)
-        waypoints: list[tuple[float, float]] = list(learned_hotspots)
-        for dx, dy in default_waypoints:
-            if not any(((lx - dx) ** 2 + (ly - dy) ** 2) ** 0.5 <= 0.06 for lx, ly in learned_hotspots):
-                waypoints.append((dx, dy))
+        sprites = detect_map_enemy_sprites(frame, (sx0, sy0, sw, sh))
+        has_left = any(c[0] < 0.42 for c in sprites)
+        has_right = any(c[0] >= 0.45 for c in sprites)
+        if has_left and has_right:
+            left_sorted = sorted((c for c in sprites if c[0] < 0.40), key=lambda c: c[0])
+            player_anchor = (left_sorted[0][0], left_sorted[0][1]) if left_sorted else (0.20, 0.50)
+            enemy_candidates = [c for c in sprites if c[0] >= 0.40]
+        else:
+            player_anchor = (0.20, 0.50)
+            enemy_candidates = list(sprites)
+        enemy_candidates = [
+            c
+            for c in enemy_candidates
+            if not any(((c[0] - ex) ** 2 + (c[1] - ey) ** 2) ** 0.5 <= 0.10 for ex, ey in self._exhausted_walk_spots)
+        ]
 
-        attempt = self._forest_walk_attempts % len(waypoints)
-        self._forest_walk_attempts += 1
-        xf, yf = waypoints[attempt]
+        using_sprite_target = False
+        if enemy_candidates:
+            using_sprite_target = True
+            matched_sticky: tuple[float, float, int, int] | None = None
+            if self._sticky_generic_walk is not None:
+                lxf, lyf, locked_at, clicks_on_target = self._sticky_generic_walk
+                if clicks_on_target >= 3 and (now - locked_at) >= 2.6:
+                    self._exhausted_walk_spots.append((lxf, lyf))
+                    self._sticky_generic_walk = None
+                    enemy_candidates = [
+                        c
+                        for c in enemy_candidates
+                        if ((c[0] - lxf) ** 2 + (c[1] - lyf) ** 2) ** 0.5 > 0.10
+                    ]
+                else:
+                    if self.last_nav_click_name == "generic_forest_walk" and (now - self.last_nav_click_at) < 0.85:
+                        self.inputs.sleep(self.config.poll_interval_seconds)
+                        return StepOutcome(action="debounce_nav")
+                    near = [
+                        c
+                        for c in enemy_candidates
+                        if ((c[0] - lxf) ** 2 + (c[1] - lyf) ** 2) ** 0.5 <= 0.12
+                    ]
+                    if near:
+                        matched_sticky = min(
+                            near,
+                            key=lambda c: (c[0] - lxf) ** 2 + (c[1] - lyf) ** 2,
+                        )
+                        xf, yf = matched_sticky[0], matched_sticky[1]
+                        self._sticky_generic_walk = (xf, yf, locked_at, clicks_on_target + 1)
+                    else:
+                        self._sticky_generic_walk = None
+
+            if matched_sticky is None:
+                if self.last_nav_click_name == "generic_forest_walk" and (now - self.last_nav_click_at) < 0.85:
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="debounce_nav")
+                if not enemy_candidates:
+                    using_sprite_target = False
+                else:
+                    px, py = player_anchor
+                    best = min(
+                        enemy_candidates,
+                        key=lambda c: (
+                            0 if c[0] >= 0.45 else 1,
+                            (c[0] - px) ** 2 + (c[1] - py) ** 2,
+                        ),
+                    )
+                    xf, yf = best[0], best[1]
+                    self._sticky_generic_walk = (xf, yf, now, 1)
+
+        if not using_sprite_target:
+            if self.last_nav_click_name == "generic_forest_walk" and (now - self.last_nav_click_at) < 0.45:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="debounce_nav")
+            default_waypoints: tuple[tuple[float, float], ...] = (
+                (0.84, 0.56),
+                (0.84, 0.68),
+                (0.95, 0.30),
+                (0.58, 0.64),
+                (0.28, 0.54),
+                (0.10, 0.34),
+            )
+            learned_hotspots = self.brain.get_mission_walk_hotspots(mission_key)
+            waypoints: list[tuple[float, float]] = list(learned_hotspots)
+            for dx, dy in default_waypoints:
+                if not any(((lx - dx) ** 2 + (ly - dy) ** 2) ** 0.5 <= 0.06 for lx, ly in learned_hotspots):
+                    waypoints.append((dx, dy))
+
+            attempt = self._forest_walk_attempts % len(waypoints)
+            self._forest_walk_attempts += 1
+            xf, yf = waypoints[attempt]
+
         wx = ox + sx0 + int(round(sw * xf))
         wy = oy + sy0 + int(round(sh * yf))
         self._last_walk_coord = (mission_key, float(xf), float(yf), now)
@@ -3179,10 +3351,15 @@ class BossMissionRunner:
             reason="generic_forest_walk",
         )
         direction = "kanan" if xf >= 0.65 else ("kiri" if xf <= 0.40 else "tengah")
+        walk_desc = (
+            f"deteksi musuh di map -> langsung mendekat ({direction})"
+            if using_sprite_target
+            else f"jalan ke {direction} mendekati musuh di map misi"
+        )
         self.unknown_since = None
         pt = self._perform_click(
             target,
-            f"jalan ke {direction} mendekati musuh di map misi",
+            walk_desc,
             unhover=True,
             allow_self_heal=False,
         )
@@ -3870,6 +4047,9 @@ class BossMissionRunner:
         self._tp_routine_row_select_attempts = 0
         self._consecutive_idle_steps = 0
         self._forest_walk_attempts = 0
+        self._sticky_forest_npc = None
+        self._sticky_generic_walk = None
+        self._exhausted_walk_spots.clear()
         self._repeat_click_name = None
         self._repeat_click_count = 0
         self._repeat_click_since = now
@@ -4511,25 +4691,31 @@ class BossMissionRunner:
                 if dog_outcome is not None:
                     return dog_outcome
             elif is_rock_village:
-                for rock_tmpl, rock_desc, rock_act in (
-                    ("npc_rock_red", "jalan mendekati musuh merah (Request from the Rock Village)", "click_npc_rock_red"),
-                    ("npc_rock_brown", "jalan mendekati musuh coklat (Request from the Rock Village)", "click_npc_rock_brown"),
-                ):
-                    rock_outcome = self._handle_forest_walk_right(
-                        now, frame, ox, oy, rock_tmpl, rock_desc, rock_act
-                    )
-                    if rock_outcome is not None:
-                        return rock_outcome
+                rock_outcome = self._handle_forest_npc_group(
+                    now,
+                    frame,
+                    ox,
+                    oy,
+                    (
+                        ("npc_rock_red", "jalan mendekati musuh merah (Request from the Rock Village)", "click_npc_rock_red"),
+                        ("npc_rock_brown", "jalan mendekati musuh coklat (Request from the Rock Village)", "click_npc_rock_brown"),
+                    ),
+                )
+                if rock_outcome is not None:
+                    return rock_outcome
             elif is_fierce_cats:
-                for cat_tmpl, cat_desc, cat_act in (
-                    ("npc_cat_blue", "jalan mendekati kucing biru (Fierce Cats Gone Wild)", "click_npc_cat_blue"),
-                    ("npc_cat_orange", "jalan mendekati kucing oranye (Fierce Cats Gone Wild)", "click_npc_cat_orange"),
-                ):
-                    cat_outcome = self._handle_forest_walk_right(
-                        now, frame, ox, oy, cat_tmpl, cat_desc, cat_act
-                    )
-                    if cat_outcome is not None:
-                        return cat_outcome
+                cat_outcome = self._handle_forest_npc_group(
+                    now,
+                    frame,
+                    ox,
+                    oy,
+                    (
+                        ("npc_cat_blue", "jalan mendekati kucing biru (Fierce Cats Gone Wild)", "click_npc_cat_blue"),
+                        ("npc_cat_orange", "jalan mendekati kucing oranye (Fierce Cats Gone Wild)", "click_npc_cat_orange"),
+                    ),
+                )
+                if cat_outcome is not None:
+                    return cat_outcome
             else:
                 npc_outcome = self._handle_forest_walk_right(
                     now,

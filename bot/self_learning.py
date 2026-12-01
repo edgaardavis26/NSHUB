@@ -635,6 +635,7 @@ class SelfLearningBrain:
         *,
         equipped_skill_ids: Sequence[str] = (),
         enemies: Sequence[DetectedEnemyTarget] = (),
+        enemy_hp_ratio: float | None = None,
         turn_number: int = 1,
         restriction_active: bool = False,
         blocked_actions: set[str] | frozenset[str] = frozenset(),
@@ -670,8 +671,8 @@ class SelfLearningBrain:
                 )
             return None, "", "tidak ada aksi siap"
 
-        primary_enemy_hp = min((e.hp_ratio for e in enemies), default=None)
-        max_enemy_hp = max((e.hp_ratio for e in enemies), default=None)
+        primary_enemy_hp = min((e.hp_ratio for e in enemies), default=enemy_hp_ratio)
+        max_enemy_hp = max((e.hp_ratio for e in enemies), default=enemy_hp_ratio)
         enemy_count = len(enemies)
         target_enemy = min(enemies, key=lambda e: (e.hp_ratio, e.index)) if enemies else None
         telemetry_suffix = f" | {format_enemy_status_line(enemies)}" if enemies else ""
@@ -745,6 +746,24 @@ class SelfLearningBrain:
                     ),
                     "talent",
                     f"CP rendah -> Talent {t_best.slot_id} (0 CP)",
+                )
+            if (
+                enemy_count <= 1
+                and primary_enemy_hp is not None
+                and float(primary_enemy_hp) <= 0.30
+                and hud.attack_slot.status == "ready"
+                and "attack" not in blocked_actions
+            ):
+                hp_pct = int(round(float(primary_enemy_hp) * 100))
+                return (
+                    CombatDecision(
+                        action_key="attack",
+                        slot=hud.attack_slot,
+                        reason=f"smart_ai_low_cp_finisher({hp_pct}%)",
+                        skill_kind="attack",
+                    ),
+                    "",
+                    f"CP rendah + musuh sekarat ({hp_pct}%) -> Finisher Attack tanpa Charge",
                 )
             if hud.charge_slot.status == "ready" and "charge" not in blocked_actions:
                 return (

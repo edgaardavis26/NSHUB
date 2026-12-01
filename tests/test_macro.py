@@ -7477,6 +7477,168 @@ class CombatScriptEngineTests(unittest.TestCase):
             self.assertLess(out_hs.click_point[0], 260)
             self.assertGreater(out_hs.click_point[1], 360)
 
+    def test_map_enemy_sprite_direct_walk_sticky_cat_lock_and_smart_ai_anti_charge(self) -> None:
+        from bot.combat_slots import BattleHudSnapshot, SlotState
+        from bot.runner import detect_map_enemy_sprites
+        from bot.self_learning import SelfLearningBrain
+
+        # 1) Universal map enemy sprite detector + sticky anti-turn-back direct approach
+        def _draw_ninja(canvas: np.ndarray, cx: int, cy: int, tunic_bgr: tuple[int, int, int]) -> None:
+            cv2.circle(canvas, (cx, cy - 28), 18, (45, 55, 85), -1)
+            cv2.circle(canvas, (cx, cy - 28), 18, (12, 12, 12), 2)
+            cv2.line(canvas, (cx - 14, cy - 28), (cx + 14, cy - 28), (220, 220, 220), 2)
+            cv2.rectangle(canvas, (cx - 22, cy - 12), (cx + 22, cy + 26), tunic_bgr, -1)
+            cv2.rectangle(canvas, (cx - 22, cy - 12), (cx + 22, cy + 26), (12, 12, 12), 2)
+            cv2.line(canvas, (cx - 20, cy + 6), (cx + 20, cy + 6), (25, 25, 25), 3)
+            cv2.line(canvas, (cx - 16, cy - 10), (cx + 16, cy + 20), (200, 200, 210), 2)
+            cv2.rectangle(canvas, (cx - 18, cy + 24), (cx - 4, cy + 54), (35, 35, 45), -1)
+            cv2.rectangle(canvas, (cx - 18, cy + 24), (cx - 4, cy + 54), (10, 10, 10), 2)
+            cv2.rectangle(canvas, (cx + 4, cy + 24), (cx + 18, cy + 54), (35, 35, 45), -1)
+            cv2.rectangle(canvas, (cx + 4, cy + 24), (cx + 18, cy + 54), (10, 10, 10), 2)
+
+        stage = np.full((550, 960, 3), (95, 130, 160), dtype=np.uint8)
+        _draw_ninja(stage, 190, 270, (45, 55, 185))  # Player on left (0.20)
+        _draw_ninja(stage, 690, 410, (40, 145, 55))  # Enemy #1 on right (0.72)
+        _draw_ninja(stage, 830, 290, (175, 65, 55))  # Enemy #2 further right (0.86)
+
+        detected = detect_map_enemy_sprites(stage)
+        self.assertGreaterEqual(len(detected), 3)
+        self.assertTrue(any(0.65 <= s[0] <= 0.78 for s in detected))
+
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        cfg_walk = BotConfig(
+            mission_mode="daily_tp_routine",
+            mission_name="Daily TP Routine",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        r_map = BossMissionRunner(cfg_walk, {}, FakeScreenBackend([stage] * 5), inp, clock=clk, base_dir=None)
+        r_map.left_main_menu = True
+        r_map.last_nav_click_name = "banner_click_continue"
+
+        o_w1 = r_map.step()
+        self.assertEqual(o_w1.action, "generic_forest_walk")
+        assert o_w1.click_point is not None
+        self.assertGreater(o_w1.click_point[0], 630)
+        self.assertLess(o_w1.click_point[0], 745)
+
+        # Within 0.85s sticky walk window -> holds steady instead of turning back
+        clk.advance(0.45)
+        o_wait = r_map.step()
+        self.assertEqual(o_wait.action, "debounce_nav")
+
+        # Clicks #2 and #3 remain locked onto Enemy #1
+        clk.advance(0.90)
+        o_w2 = r_map.step()
+        self.assertEqual(o_w2.action, "generic_forest_walk")
+        assert o_w2.click_point is not None
+        self.assertGreater(o_w2.click_point[0], 630)
+        self.assertLess(o_w2.click_point[0], 745)
+
+        clk.advance(1.50)
+        o_w3 = r_map.step()
+        self.assertEqual(o_w3.action, "generic_forest_walk")
+
+        # After 3 clicks & >= 2.6s exhausted -> automatically switches to Enemy #2
+        clk.advance(0.95)
+        o_w4 = r_map.step()
+        self.assertEqual(o_w4.action, "generic_forest_walk")
+        assert o_w4.click_point is not None
+        self.assertGreater(o_w4.click_point[0], 770)
+
+        # 2) Sticky NPC lock on Fierce Cats prevents zig-zag when npc_cat_blue flickers
+        real_cfg = BotConfig(
+            mission_mode="fierce_cats",
+            mission_name="[Grade A] Lv 60 · Fierce Cats Gone Wild",
+            templates_dir="templates",
+            templates=default_templates_dict(),
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        tmpls = load_templates(real_cfg, PROJECT_DIR)
+        blue_t = tmpls["npc_cat_blue"]
+        orange_t = tmpls["npc_cat_orange"]
+        vic_b_t = tmpls["mission_victory_banner"]
+        vic_ok_t = tmpls["btn_mission_victory_ok"]
+
+        f_both = np.full((550, 960, 3), 90, dtype=np.uint8)
+        f_both[190 : 190 + blue_t.height, 700 : 700 + blue_t.width] = blue_t.bgr
+        f_both[370 : 370 + orange_t.height, 760 : 760 + orange_t.width] = orange_t.bgr
+
+        f_orange_flicker = np.full((550, 960, 3), 90, dtype=np.uint8)
+        f_orange_flicker[370 : 370 + orange_t.height, 760 : 760 + orange_t.width] = orange_t.bgr
+
+        f_vic = np.full((550, 960, 3), 90, dtype=np.uint8)
+        f_vic[120 : 120 + vic_b_t.height, 360 : 360 + vic_b_t.width] = vic_b_t.bgr
+        f_vic[350 : 350 + vic_ok_t.height, 440 : 440 + vic_ok_t.width] = vic_ok_t.bgr
+
+        clk2 = FakeClock()
+        r_cat = BossMissionRunner(
+            real_cfg,
+            tmpls,
+            FakeScreenBackend([f_both, f_orange_flicker, f_vic, f_orange_flicker]),
+            FakeInputBackend(clk2),
+            clock=clk2,
+            base_dir=PROJECT_DIR,
+            dry_run=True,
+        )
+        c1 = r_cat.step()
+        self.assertEqual(c1.action, "click_npc_cat_blue")
+        clk2.advance(0.4)
+        c2 = r_cat.step()
+        self.assertEqual(c2.action, "wait_sticky_npc_walk")
+        clk2.advance(0.3)
+        c3 = r_cat.step()
+        self.assertEqual(c3.action, "click_mission_victory_ok")
+        clk2.advance(0.2)
+        c4 = r_cat.step()
+        self.assertEqual(c4.action, "click_npc_cat_orange")
+
+        # 3) Smart AI anti-Charge finisher when CP low + enemy dying (HP <= 30%)
+        def _mk_slot(sid: str, kind: str = "basic", status: str = "ready") -> SlotState:
+            return SlotState(sid, kind, (436, 358, 47, 47), (459, 381), status, gx_mean=20.0, color_frac=0.5, sat_p80=80.0, v_p90=210.0)
+
+        brain = SelfLearningBrain(None, persist=False)
+        hud_low = BattleHudSnapshot(
+            anchor_box=(436, 358, 52, 53),
+            anchor_source="test",
+            hp_ratio=0.85,
+            cp_ratio=0.16,
+            basic_slots={"B1": _mk_slot("B1")},
+            talent_slots={},
+            ring_slots={},
+            attack_slot=_mk_slot("attack", "attack"),
+            charge_slot=_mk_slot("charge", "charge"),
+        )
+        d_fin, _e_fin, _r_fin = brain.choose_smart_ai_decision(
+            hud_low,
+            enemies=(),
+            enemy_hp_ratio=0.22,
+            use_talent=False,
+            low_cp_threshold=0.18,
+            base_dir=PROJECT_DIR,
+        )
+        assert d_fin is not None
+        self.assertEqual(d_fin.action_key, "attack")
+
+        d_chg, _e_chg, _r_chg = brain.choose_smart_ai_decision(
+            hud_low,
+            enemies=(),
+            enemy_hp_ratio=0.80,
+            use_talent=False,
+            low_cp_threshold=0.18,
+            base_dir=PROJECT_DIR,
+        )
+        assert d_chg is not None
+        self.assertEqual(d_chg.action_key, "charge")
+
 
 if __name__ == "__main__":
     unittest.main()
