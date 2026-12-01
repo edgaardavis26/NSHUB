@@ -547,6 +547,8 @@ class CdpBrowserSession:
             "--disable-renderer-backgrounding",
             "--disable-backgrounding-occluded-windows",
             "--disable-features=CalculateNativeWinOcclusion",
+            "--enable-gpu-rasterization",
+            "--disable-ipc-flooding-protection",
             "--new-window",
         ]
         if self.maximized:
@@ -700,6 +702,8 @@ class CdpBrowserSession:
             if isinstance(val, dict) and val.get("scrolled") and val.get("ready") == "complete":
                 self._auto_scrolled_startup = True
                 logger.info("Browser otomatis scroll ke bawah agar area game terlihat penuh.")
+                if self.low_resource_browser_mode:
+                    self.apply_browser_anti_lag(True)
                 return
         except Exception:
             pass
@@ -719,9 +723,13 @@ class CdpBrowserSession:
                     if isinstance(val, dict) and val.get("ready") == "complete":
                         if val.get("scrolled"):
                             self._auto_scrolled_startup = True
+                            if self.low_resource_browser_mode:
+                                self.apply_browser_anti_lag(True)
                             return
                         if int(val.get("maxScroll") or 0) > 0:
                             self._auto_scrolled_startup = True
+                            if self.low_resource_browser_mode:
+                                self.apply_browser_anti_lag(True)
                             return
                 except Exception:
                     return
@@ -911,6 +919,92 @@ class CdpBrowserSession:
     def set_auto_crop(self, enabled: bool) -> None:
         self.auto_crop_game_area = bool(enabled)
         self.force_recalibrate()
+        if self._ws is not None:
+            try:
+                self.apply_browser_anti_lag(bool(enabled))
+            except Exception:
+                pass
+
+    def apply_browser_anti_lag(self, enabled: bool = True) -> dict[str, object]:
+        """Minimize non-game web bloat, CSS animations & Ruffle rendering cost inside the active tab."""
+        flag = "true" if enabled else "false"
+        js = f"""(() => {{
+  const styleId = 'nshub-anti-lag-style';
+  let styleEl = document.getElementById(styleId);
+  if (!{flag}) {{
+    if (styleEl) styleEl.remove();
+    for (const el of document.querySelectorAll('[data-nshub-hidden="1"]')) {{
+      el.style.display = el.getAttribute('data-nshub-prev-display') || '';
+      el.removeAttribute('data-nshub-hidden');
+      el.removeAttribute('data-nshub-prev-display');
+    }}
+    return {{ ok: true, enabled: false }};
+  }}
+  if (!styleEl) {{
+    styleEl = document.createElement('style');
+    styleEl.id = styleId;
+    styleEl.textContent = `
+      *:not(canvas):not(ruffle-player):not(embed):not(object) {{
+        animation-duration: 0.001ms !important;
+        transition-duration: 0.001ms !important;
+        box-shadow: none !important;
+        text-shadow: none !important;
+        backdrop-filter: none !important;
+        filter: none !important;
+      }}
+      canvas, ruffle-player, embed, object {{
+        image-rendering: optimizeSpeed !important;
+      }}
+    `;
+    (document.head || document.documentElement).appendChild(styleEl);
+  }}
+  const games = Array.from(document.querySelectorAll('canvas, ruffle-player, embed, object, iframe'));
+  let bestGame = null, bestArea = 0;
+  for (const g of games) {{
+    const r = g.getBoundingClientRect();
+    if (r.width >= 300 && r.height >= 200) {{
+      const a = r.width * r.height;
+      if (a > bestArea) {{ bestArea = a; bestGame = g; }}
+    }}
+    try {{
+      const tag = (g.tagName || '').toLowerCase();
+      if (tag === 'embed' || tag === 'object' || tag === 'ruffle-player') {{
+        if (g.getAttribute('quality') !== 'low') g.setAttribute('quality', 'low');
+        if ('quality' in g && typeof g.quality === 'string') g.quality = 'low';
+      }}
+    }} catch (_) {{}}
+  }}
+  for (const m of document.querySelectorAll('audio, video')) {{
+    try {{ m.muted = true; m.pause(); }} catch (_) {{}}
+  }}
+  const keepSet = new Set();
+  if (bestGame) {{
+    let p = bestGame;
+    while (p) {{ keepSet.add(p); p = p.parentElement; }}
+  }}
+  let hiddenCount = 0;
+  const bloatSelectors = 'footer, [id*="ad" i]:not([id*="load" i]):not([id*="head" i]), [class*="ad-"], [class*="ads" i], [id*="chat" i], [class*="chat" i], [class*="sidebar" i]';
+  for (const el of document.querySelectorAll(bloatSelectors)) {{
+    if (keepSet.has(el)) continue;
+    if (bestGame && el.contains(bestGame)) continue;
+    if (el.querySelector('canvas, ruffle-player, embed, object, form, input[type="password"]')) continue;
+    if (el.getAttribute('data-nshub-hidden') !== '1') {{
+      el.setAttribute('data-nshub-prev-display', el.style.display || '');
+      el.setAttribute('data-nshub-hidden', '1');
+      el.style.display = 'none';
+      hiddenCount += 1;
+    }}
+  }}
+  return {{ ok: true, enabled: true, hidden: hiddenCount, has_game: Boolean(bestGame) }};
+}})()"""
+        try:
+            res = self.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            val = res.get("result", {}).get("value")
+            if isinstance(val, dict):
+                return val
+        except Exception as exc:
+            logger.debug("Browser anti-lag dilewati: %s", exc)
+        return {"ok": False, "enabled": bool(enabled)}
 
     def force_recalibrate(self) -> None:
         """Reset cached viewport/stage scale and crop bounds for immediate recalibration."""
@@ -1225,6 +1319,7 @@ class CdpBrowserSession:
 
         def _worker() -> None:
             current_ws_url = ws_url
+            learned_mission_ids: set[str] = set()
             while not self._amf_stop_event.is_set():
                 ws_host, ws_port, ws_path = _parse_ws_url(current_ws_url)
                 ws: CdpWebSocket | None = None
@@ -1269,6 +1364,7 @@ class CdpBrowserSession:
                                     raw_b = base64.b64decode(body_str) if res.get("base64Encoded") else body_str.encode("latin1", errors="replace")
                                     bp = analyze_mission_swf_bytes(raw_b, msn_id=learned_id)
                                     save_mission_blueprint(self.base_dir or Path.cwd(), bp)
+                                    learned_mission_ids.add(learned_id)
                                     logger.info(
                                         "Mission Learner otomatis mempelajari %s (%s, walk=%s)!",
                                         bp.msn_id,
@@ -1290,7 +1386,22 @@ class CdpBrowserSession:
                             elif req_id:
                                 m_msn = re.search(r"/swf/mission/mission_(\d+)\.swf", url, re.IGNORECASE)
                                 if m_msn:
-                                    mission_reqs[req_id] = f"msn{m_msn.group(1)}"
+                                    m_id_cand = f"msn{m_msn.group(1)}"
+                                    if m_id_cand not in learned_mission_ids:
+                                        already_known = False
+                                        try:
+                                            from bot.mission_blueprint import get_mission_blueprint
+
+                                            already_known = get_mission_blueprint(
+                                                self.base_dir or Path.cwd(),
+                                                m_id_cand,
+                                            ) is not None
+                                        except Exception:
+                                            already_known = False
+                                        if already_known:
+                                            learned_mission_ids.add(m_id_cand)
+                                        else:
+                                            mission_reqs[req_id] = m_id_cand
                         elif method == "Network.loadingFinished":
                             req_id = str(params.get("requestId") or "")
                             if req_id in req_urls:
@@ -1352,6 +1463,9 @@ class CdpBrowserSession:
         try:
             self.call("Page.reload", {"ignoreCache": ignore_cache})
             logger.info("Tab browser CDP berhasil di-refresh (ignore_cache=%s).", ignore_cache)
+            if self.low_resource_browser_mode:
+                self._auto_scrolled_startup = False
+                self._schedule_startup_scroll()
             return True
         except Exception as exc:
             logger.warning("Gagal me-refresh tab browser CDP: %s", exc)
@@ -1508,7 +1622,7 @@ class CdpBrowserSession:
                 "Page.captureScreenshot",
                 {
                     "format": "jpeg",
-                    "quality": 85,
+                    "quality": 70,
                     "fromSurface": True,
                     "clip": {"x": cx, "y": cy, "width": cw, "height": ch, "scale": 1},
                 },
@@ -1541,7 +1655,7 @@ class CdpBrowserSession:
                 int(round(cy * self._scale_y)),
             )
 
-        shot = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 85, "fromSurface": True})
+        shot = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 70, "fromSurface": True})
         raw = base64.b64decode(shot["data"])
         arr = np.frombuffer(raw, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)

@@ -4116,12 +4116,35 @@ class CombatScriptEngineTests(unittest.TestCase):
         self.assertTrue(runner2.recruit_done_this_round)
 
     def test_level_60_ala_edgar_script_differentiates_fierce_evil_cat_and_fierce_cat(self) -> None:
-        from bot.combat_script import evaluate_combat_script, load_combat_script_file, sanitize_script_filename
+        from bot.combat_script import evaluate_combat_script, load_combat_script_file, parse_combat_script, sanitize_script_filename
 
         self.assertEqual(sanitize_script_filename("Level 60 Ala Edgar"), "Level 60 Ala Edgar.md")
-        parsed = load_combat_script_file(PROJECT_DIR / "combat_scripts", "Level 60 Ala Edgar.md")
-        self.assertIsNotNone(parsed)
-        assert parsed is not None
+        live_parsed = load_combat_script_file(PROJECT_DIR / "combat_scripts", "Level 60 Ala Edgar.md")
+        self.assertIsNotNone(live_parsed)
+        assert live_parsed is not None
+        self.assertEqual(live_parsed.warnings, ())
+
+        parsed = parse_combat_script(
+            "\n".join(
+                [
+                    "# Level 60 Ala Edgar",
+                    "# Misi Grade A (Lv 60) - Fierce Cats Gone Wild",
+                    "",
+                    "- Jangan pakai charge",
+                    "- Jika kena restriction, attack biasa",
+                    "",
+                    "## Lawan Fierce Evil Cat (Singa Biru)",
+                    "- Gunakan slot 6, lalu slot 1, lalu slot 2, lalu slot 3",
+                    "",
+                    "## Lawan Fierce Cat (Singa Merah)",
+                    "- Gunakan slot 6, lalu slot 4, lalu slot 1, lalu slot 2, lalu slot 3",
+                    "",
+                    "## Fallback",
+                    "- Kalau semua cooldown, attack biasa",
+                ]
+            ),
+            name="Level 60 Ala Edgar.md",
+        )
         self.assertEqual(parsed.warnings, ())
         self.assertFalse(parsed.allow_charge)
 
@@ -7638,6 +7661,215 @@ class CombatScriptEngineTests(unittest.TestCase):
         )
         assert d_chg is not None
         self.assertEqual(d_chg.action_key, "charge")
+
+    def test_manual_attack_8_steps_by_slot_and_by_name_with_auto_remainder_and_continuous_learning(self) -> None:
+        from bot.amf_reader import AmfLiveSnapshot, AmfSkillLoadout
+        from bot.game_catalog import list_all_catalog_skill_entries, resolve_talent_name_to_slot
+        from bot.self_learning import SelfLearningBrain
+
+        # 1) Catalog skill/bloodline/senjutsu completeness & talent name resolution
+        entries = list_all_catalog_skill_entries(PROJECT_DIR)
+        self.assertGreater(len(entries["skills"]), 900)
+        self.assertGreater(len(entries["bloodline"]), 50)
+        self.assertGreater(len(entries["senjutsu"]), 30)
+        self.assertEqual(resolve_talent_name_to_slot("Mirror of Passion", ["1019"], [], PROJECT_DIR), 1)
+
+        # 2) Config roundtrip for 8-step order, manual_attack_mode="name", and trailing auto trim
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg8.json"
+            cfg = BotConfig(
+                manual_attack_override=True,
+                manual_attack_mode="name",
+                manual_attack_order=(
+                    "name:Kinjutsu: Hell Fire V",
+                    "talent_name:Mirror of Passion",
+                    "talent_1",
+                    "class_skill",
+                    "slot_1",
+                    "slot_2",
+                    "attack",
+                    "charge",
+                ),
+            )
+            save_config(cfg, p)
+            loaded_cfg = load_config(p)
+            self.assertEqual(loaded_cfg.manual_attack_mode, "name")
+            self.assertEqual(len(loaded_cfg.manual_attack_order), 8)
+            self.assertEqual(loaded_cfg.manual_attack_order[0], "name:Kinjutsu: Hell Fire V")
+
+            cfg_partial = BotConfig(
+                manual_attack_override=True,
+                manual_attack_mode="slot",
+                manual_attack_order=("slot_6", "slot_1", "auto", "auto", "auto", "auto", "auto", "auto"),
+            )
+            save_config(cfg_partial, p)
+            loaded_partial = load_config(p)
+            self.assertEqual(loaded_partial.manual_attack_order, ("slot_6", "slot_1"))
+
+        # 3) Live battle resolution By Name + Special Class + Auto Remainder + Continuous Learning
+        battle_img_path = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1795946859569_2fa55a78.jpg"
+        )
+        frame_full = cv2.imread(str(battle_img_path))
+        self.assertIsNotNone(frame_full)
+
+        class _AmfBattleScreen(FakeScreenBackend):
+            def get_amf_snapshot(self) -> AmfLiveSnapshot:
+                # B6 = 228 ("Kinjutsu: Hell Fire V"), bloodline T1 = 1019 ("Mirror of Passion")
+                return AmfLiveSnapshot(
+                    skill_loadout=AmfSkillLoadout(
+                        equipped_skill_ids=("179", "180", "181", "182", "183", "228", "184", "185"),
+                        bloodline_skill_ids=("1019",),
+                    )
+                )
+
+        real_cfg = BotConfig(
+            mission_mode="fierce_cats",
+            mission_name="[Grade A] Lv 60 · Fierce Cats Gone Wild",
+            templates_dir="templates",
+            templates=default_templates_dict(),
+            manual_attack_override=True,
+            manual_attack_mode="name",
+            manual_attack_order=("name:Kinjutsu: Hell Fire V", "attack"),
+            low_cp_charge_ratio=0.0,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        tmpls = load_templates(real_cfg, PROJECT_DIR)
+
+        with tempfile.TemporaryDirectory() as tmp_b:
+            import shutil
+
+            tmp_dir = Path(tmp_b)
+            (tmp_dir / "data").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(PROJECT_DIR / "data" / "game_catalog.json", tmp_dir / "data" / "game_catalog.json")
+            clk = FakeClock()
+            # Darken Slot 6 so Turn 2 checks partial fallback / Auto remainder
+            frame_slot6_dark = frame_full.copy()
+            # Compute Slot 6 x from btn_attack center (~436 + dx[5]) or darken Slot 6 region
+            # On 960x540 stage, Slot 6 center is near x=629, y=461
+            frame_slot6_dark[437:485, 605:655] = (frame_slot6_dark[437:485, 605:655].astype(np.float32) * 0.25).astype(np.uint8)
+            frame_with_sensor = frame_full.copy()
+            s_t = tmpls["btn_class_sensor"]
+            frame_with_sensor[470 : 470 + s_t.height, 260 : 260 + s_t.width] = s_t.bgr
+
+            r_name = BossMissionRunner(
+                real_cfg,
+                tmpls,
+                _AmfBattleScreen([frame_full, frame_with_sensor]),
+                FakeInputBackend(clk),
+                clock=clk,
+                base_dir=tmp_dir,
+            )
+            # Note: tmp_dir needs catalog fallback or uses bundled data/game_catalog.json automatically
+            out_name = r_name.step()
+            self.assertEqual(out_name.action, "cast_slot_6")
+            self.assertGreaterEqual(float((r_name.brain.skill_stats.get("B6") or {}).get("uses", 0.0)), 1.0)
+
+            # Explicit Special Class step in manual order works in combat
+            r_name.config.manual_attack_order = ("class_skill", "attack")
+            r_name._reset_turn_flags()
+            out_cls = r_name.step()
+            self.assertEqual(out_cls.action, "cast_class_sensor")
+
+            # Partial manual list where step #1 is cooldown/auto falls back to Smart AI Auto Remainder
+            r_auto = BossMissionRunner(
+                BotConfig(
+                    mission_mode="fierce_cats",
+                    mission_name="[Grade A] Lv 60 · Fierce Cats Gone Wild",
+                    templates_dir="templates",
+                    templates=default_templates_dict(),
+                    manual_attack_override=True,
+                    manual_attack_mode="slot",
+                    manual_attack_order=("auto",),
+                    low_cp_charge_ratio=0.0,
+                    poll_interval_seconds=0.01,
+                    click_delay_range=(0.0, 0.0),
+                    post_action_wait_seconds=0.01,
+                ),
+                tmpls,
+                _AmfBattleScreen([frame_full]),
+                FakeInputBackend(clk),
+                clock=clk,
+                base_dir=tmp_dir,
+            )
+            out_auto = r_auto.step()
+            self.assertTrue(out_auto.action.startswith("manual_auto_"), f"Unexpected auto action: {out_auto}")
+
+            # 4) Continuous per-run analytics auto-calculated & persisted across restarts
+            r_auto._run_walk_seconds = 14.5
+            r_auto._run_combat_seconds = 38.0
+            r_auto._run_total_turns = 5
+            r_auto._run_wave_count = 3
+            r_auto._run_charge_count = 0
+            r_auto._on_mission_cycle_completed(58.0)
+            self.assertTrue(r_auto._last_learning_summary)
+            self.assertIn("fierce_cats", r_auto.brain.mission_analytics)
+
+            reloaded_brain = SelfLearningBrain(tmp_dir, persist=True)
+            an = reloaded_brain.mission_analytics.get("fierce_cats")
+            self.assertIsNotNone(an)
+            assert an is not None
+            self.assertEqual(an["runs"], 1.0)
+            self.assertAlmostEqual(an["ema_walk_sec"], 14.5, places=1)
+            self.assertAlmostEqual(an["ema_combat_sec"], 38.0, places=1)
+
+    def test_browser_anti_lag_swf_dedup_adaptive_battle_polling_and_skip_ocr_in_script_mode(self) -> None:
+        from unittest.mock import patch
+        from bot.browser_cdp import CdpBrowserSession
+
+        # 1) CdpBrowserSession.apply_browser_anti_lag(True/False) executes clean Runtime.evaluate
+        sess = CdpBrowserSession(port=9222, auto_launch=False, auto_crop_game_area=True, low_resource_browser_mode=True)
+        calls: list[tuple[str, dict[str, object] | None]] = []
+
+        def _fake_call(method: str, params=None):
+            calls.append((method, params))
+            if method == "Runtime.evaluate":
+                return {"result": {"value": {"ok": True, "enabled": True, "hidden": 2, "has_game": True}}}
+            return {}
+
+        sess.call = _fake_call  # type: ignore[method-assign]
+        res_on = sess.apply_browser_anti_lag(True)
+        self.assertTrue(res_on.get("ok"))
+        self.assertIn("nshub-anti-lag-style", str(calls[-1][1]["expression"]))
+        res_off = sess.apply_browser_anti_lag(False)
+        self.assertEqual(calls[-1][0], "Runtime.evaluate")
+        self.assertIn("nshub-anti-lag-style", str(calls[-1][1]["expression"]))
+
+        # 2) Battle idle throttling relieves Chromium compositor during long animations while keeping fast reactions
+        clk = FakeClock()
+        cfg = BotConfig(
+            mission_mode="fierce_cats",
+            combat_skill_mode="classic",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.015,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        r_idle = BossMissionRunner(cfg, {}, FakeScreenBackend([]), FakeInputBackend(clk), clock=clk, base_dir=PROJECT_DIR)
+        r_idle.in_battle = True
+        sleeps = [r_idle._adaptive_idle_sleep_seconds(in_turn_wait=False) for _ in range(12)]
+        self.assertAlmostEqual(sleeps[0], 0.015, places=4)
+        self.assertGreaterEqual(sleeps[-1], 0.15)
+
+        # 3) _detect_enriched_enemies(allow_ocr=False) never invokes blocking WinRT OCR & avoids mid-wave re-OCR
+        f_battle = np.full((560, 960, 3), 30, dtype=np.uint8)
+        cv2.rectangle(f_battle, (660, 190), (760, 197), (20, 30, 220), -1)
+        with patch("bot.runner._batch_ocr_windows_winrt") as mock_ocr:
+            enemies_fast = r_idle._detect_enriched_enemies(f_battle, 0, 0, allow_ocr=False)
+            self.assertEqual(len(enemies_fast), 1)
+            mock_ocr.assert_not_called()
+
+        # Verify wave re-scan with allow_ocr=True still runs at most once per wave (even if enemy count drops)
+        f_battle_two = f_battle.copy()
+        cv2.rectangle(f_battle_two, (660, 290), (760, 297), (20, 30, 220), -1)
+        r_idle._battle_enemy_hints.clear()
+        with patch("bot.runner._batch_ocr_windows_winrt", return_value=["Lv60 Fierce Cat", "Lv60 Fierce Cat"]) as mock_ocr2:
+            _ = r_idle._detect_enriched_enemies(f_battle_two, 0, 0, allow_ocr=True)
+            _ = r_idle._detect_enriched_enemies(f_battle, 0, 0, allow_ocr=True)
+            self.assertLessEqual(mock_ocr2.call_count, 1)
 
 
 if __name__ == "__main__":

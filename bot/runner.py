@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Protocol, Sequence
 
 import cv2
 import numpy as np
@@ -40,7 +40,11 @@ from bot.village_popups import (
     estimate_village_canvas_bounds,
 )
 from bot.custom_missions import CustomMissionSpec, load_custom_missions
-from bot.game_catalog import get_catalog_mission_by_key
+from bot.game_catalog import (
+    get_catalog_mission_by_key,
+    resolve_skill_name_to_slot,
+    resolve_talent_name_to_slot,
+)
 from bot.mission_blueprint import get_mission_blueprint
 from bot.combat_script import (
     ParsedCombatScript,
@@ -74,6 +78,7 @@ from bot.config import (
     MISSION_MODE_LABELS,
     SLOT_ACTIONS,
     TemplateSpec,
+    format_manual_attack_item,
     normalize_eudemon_monster,
     normalize_priority_skill,
     normalize_thanksgiving_enemy,
@@ -481,6 +486,13 @@ class BossMissionRunner:
         self._sticky_forest_npc: tuple[str, int, int, float] | None = None
         self._sticky_generic_walk: tuple[float, float, float, int] | None = None
         self._exhausted_walk_spots: list[tuple[float, float]] = []
+        self._run_walk_seconds: float = 0.0
+        self._run_walk_started_at: float | None = None
+        self._run_combat_seconds: float = 0.0
+        self._run_total_turns: int = 0
+        self._run_wave_count: int = 0
+        self._run_charge_count: int = 0
+        self._last_learning_summary: str = ""
 
         self.stop_reason: StopReason | None = None
         if base_dir is not None:
@@ -798,6 +810,10 @@ class BossMissionRunner:
         logger.info("Klik %s (%s) di (%d, %d) skor=%.2f", match.name, description, px, py, match.score)
         return (px, py)
 
+    def _note_walk_activity(self, now: float) -> None:
+        if self._run_walk_started_at is None:
+            self._run_walk_started_at = now
+
     def _mark_in_battle(self, now: float) -> None:
         if not self.in_battle:
             self.in_battle = True
@@ -805,6 +821,10 @@ class BossMissionRunner:
             self.run_counted_this_cycle = False
             self._consecutive_idle_steps = 0
             self._pending_latency_kind = None
+            if self._run_walk_started_at is not None:
+                self._run_walk_seconds += max(0.0, min(60.0, now - self._run_walk_started_at))
+                self._run_walk_started_at = None
+            self._run_wave_count += 1
             if self._last_forest_npc_and_offset is not None:
                 npc_nm, off_idx = self._last_forest_npc_and_offset
                 self.brain.record_forest_offset_success(npc_nm, off_idx)
@@ -835,7 +855,7 @@ class BossMissionRunner:
             logger.info("Masuk fase pertarungan vs Labu (Misi #%d).", self.runs_completed + 1)
 
     def _adaptive_idle_sleep_seconds(self, *, in_turn_wait: bool = False) -> float:
-        """Throttle polling gently during prolonged idle/animation waits to cut CPU usage."""
+        """Throttle polling gently during prolonged idle/animation waits to relieve CPU & Chromium compositor."""
         base = float(self.config.poll_interval_seconds)
         if base >= 0.05:
             return base
@@ -844,17 +864,28 @@ class BossMissionRunner:
         if in_turn_wait:
             if n <= 3:
                 return base
-            return min(0.055, max(base * 2.5, 0.045))
+            return min(0.10, max(base * 4.5, 0.085))
+        if self.in_battle:
+            if n <= 4:
+                return base
+            if n <= 8:
+                return min(0.09, max(base * 4.5, 0.08))
+            return min(0.18, max(base * 10.0, 0.16))
         if n <= 4:
             return base
         if n <= 10:
-            return min(0.055, max(base * 2.5, 0.045))
-        return min(0.095, max(base * 5.0, 0.085))
+            return min(0.065, max(base * 3.0, 0.055))
+        return min(0.12, max(base * 6.5, 0.10))
 
     def _active_roi_profile_label(self) -> str:
         """Return descriptive benchmark label combining active mission and attack mode."""
         if self.config.manual_attack_override:
-            atk = "Manual(" + ",".join(self.config.manual_attack_order) + ")"
+            if not self.config.manual_attack_order:
+                atk = "Manual(Auto)"
+            else:
+                shown = [format_manual_attack_item(x) for x in self.config.manual_attack_order[:3]]
+                extra = len(self.config.manual_attack_order) - 3
+                atk = "Manual(" + ",".join(shown) + (f"+{extra}" if extra > 0 else "") + ")"
         elif self.config.combat_skill_mode == "smart_ai":
             atk = f"SmartAI({self.config.ai_target_priority})"
         elif self.config.combat_skill_mode == "universal":
@@ -878,12 +909,34 @@ class BossMissionRunner:
         eff_gold = int(DEFAULT_MISSION_GOLD.get(self.config.mission_mode, 0))
         self.brain.finalize_battle_outcome(enemy_defeated=True)
         self.brain.record_roi_run(self.config.mission_mode, prof, dur, eff_xp, eff_gold)
+        self.brain.record_mission_run_analytics(
+            self.config.mission_mode,
+            total_sec=dur,
+            walk_sec=self._run_walk_seconds,
+            combat_sec=self._run_combat_seconds,
+            turns=self._run_total_turns,
+            waves=self._run_wave_count,
+            charges=self._run_charge_count,
+            xp_gain=eff_xp,
+            gold_gain=eff_gold,
+        )
+        summary = self.brain.get_live_learning_summary(self.config.mission_mode)
+        if summary:
+            self._last_learning_summary = summary
+            logger.info("[Auto-Learn] %s", summary)
+        self._run_walk_seconds = 0.0
+        self._run_walk_started_at = None
+        self._run_combat_seconds = 0.0
+        self._run_total_turns = 0
+        self._run_wave_count = 0
+        self._run_charge_count = 0
         friends_used = sorted(self.recruited_friends_this_round) or list(getattr(self, "_last_round_recruited_friends", ()))
         if friends_used:
             self.brain.record_friend_combo_run(friends_used, dur, eff_xp)
         self._last_round_recruited_friends: list[str] = []
         self._last_hud_scan_at = 0.0
-        gc.collect()
+        if self.runs_completed % 5 == 0:
+            gc.collect()
 
     def notify_external_reload(self) -> None:
         """Reset refresh/stuck state after an external reload (e.g. Discord !refresh)."""
@@ -910,6 +963,12 @@ class BossMissionRunner:
         self._sticky_forest_npc = None
         self._sticky_generic_walk = None
         self._exhausted_walk_spots.clear()
+        self._run_walk_seconds = 0.0
+        self._run_walk_started_at = None
+        self._run_combat_seconds = 0.0
+        self._run_total_turns = 0
+        self._run_wave_count = 0
+        self._run_charge_count = 0
         self._repeat_click_name = None
         self._repeat_click_count = 0
         self._repeat_click_since = now
@@ -927,6 +986,10 @@ class BossMissionRunner:
         self._turn_counted_this_turn = False
 
     def _reset_battle_state(self) -> None:
+        if self.in_battle and self.battle_started_at is not None:
+            self._run_combat_seconds += max(0.0, self.clock() - self.battle_started_at)
+        if self.in_battle and self.battle_turn_count > 0:
+            self._run_total_turns += self.battle_turn_count
         self.in_battle = False
         self.battle_started_at = None
         self.last_battle_activity_at = None
@@ -953,8 +1016,10 @@ class BossMissionRunner:
         frame: np.ndarray,
         ox: int,
         oy: int,
+        *,
+        allow_ocr: bool = True,
     ) -> list[DetectedEnemyTarget]:
-        """Detect battle enemy HP/CP bars and enrich once per wave with OCR Lv/Name + stats."""
+        """Detect battle enemy HP/CP bars and enrich at most once per wave (optional WinRT OCR)."""
         enemies = detect_battle_enemies_with_hp(
             frame,
             offset_x=ox,
@@ -965,10 +1030,7 @@ class BossMissionRunner:
             self.last_enemy_summary = ""
             return enemies
 
-        need_refresh = (
-            not self._battle_enemy_hints
-            or self._enemy_hints_wave_count != len(enemies)
-        )
+        need_refresh = not self._battle_enemy_hints
         if need_refresh:
             self._enemy_hints_wave_count = len(enemies)
             fh, fw = frame.shape[:2]
@@ -980,43 +1042,44 @@ class BossMissionRunner:
             except Exception:
                 fallback_lv = None
 
-            label_crops: list[np.ndarray] = []
-            crop_indices: list[int] = []
-            for e in enemies:
-                bx, by, bw, _bh = e.bar_box
-                lx0 = max(0, (bx - ox) - 14)
-                lx1 = min(fw, (bx - ox) + max(bw, 130) + 40)
-                ly0 = max(0, (by - oy) - 26)
-                ly1 = max(ly0 + 1, (by - oy) - 2)
-                if lx1 > lx0 + 20 and ly1 > ly0 + 8:
-                    crop = frame[ly0:ly1, lx0:lx1]
-                    if crop.size > 0 and float(crop.std()) >= 12.0:
-                        big = cv2.resize(crop, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
-                        label_crops.append(big)
-                        crop_indices.append(e.index)
-
-            ocr_texts: list[str] = []
-            if label_crops and sys.platform == "win32":
-                try:
-                    ocr_texts = _batch_ocr_windows_winrt(label_crops)
-                except Exception:
-                    ocr_texts = []
-
             parsed_map: dict[int, tuple[str, int | None]] = {}
-            for e_idx, raw_txt in zip(crop_indices, ocr_texts):
-                txt = (raw_txt or "").strip()
-                if not txt:
-                    continue
-                m = re.search(r"L[v\.]?\s*(\d{1,3})\s*(.*)", txt, re.I)
-                if m:
-                    lv_val = int(m.group(1))
-                    nm_val = re.sub(r"[^A-Za-z0-9 '&-]", "", m.group(2)).strip()
-                    if 1 <= lv_val <= 120:
-                        parsed_map[e_idx] = (nm_val, lv_val)
-                elif len(txt) >= 3:
-                    nm_val = re.sub(r"[^A-Za-z0-9 '&-]", "", txt).strip()
-                    if nm_val:
-                        parsed_map[e_idx] = (nm_val, fallback_lv)
+            if allow_ocr and sys.platform == "win32":
+                label_crops: list[np.ndarray] = []
+                crop_indices: list[int] = []
+                for e in enemies:
+                    bx, by, bw, _bh = e.bar_box
+                    lx0 = max(0, (bx - ox) - 14)
+                    lx1 = min(fw, (bx - ox) + max(bw, 130) + 40)
+                    ly0 = max(0, (by - oy) - 26)
+                    ly1 = max(ly0 + 1, (by - oy) - 2)
+                    if lx1 > lx0 + 20 and ly1 > ly0 + 8:
+                        crop = frame[ly0:ly1, lx0:lx1]
+                        if crop.size > 0 and float(crop.std()) >= 12.0:
+                            big = cv2.resize(crop, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+                            label_crops.append(big)
+                            crop_indices.append(e.index)
+
+                ocr_texts: list[str] = []
+                if label_crops:
+                    try:
+                        ocr_texts = _batch_ocr_windows_winrt(label_crops)
+                    except Exception:
+                        ocr_texts = []
+
+                for e_idx, raw_txt in zip(crop_indices, ocr_texts):
+                    txt = (raw_txt or "").strip()
+                    if not txt:
+                        continue
+                    m = re.search(r"L[v\.]?\s*(\d{1,3})\s*(.*)", txt, re.I)
+                    if m:
+                        lv_val = int(m.group(1))
+                        nm_val = re.sub(r"[^A-Za-z0-9 '&-]", "", m.group(2)).strip()
+                        if 1 <= lv_val <= 120:
+                            parsed_map[e_idx] = (nm_val, lv_val)
+                    elif len(txt) >= 3:
+                        nm_val = re.sub(r"[^A-Za-z0-9 '&-]", "", txt).strip()
+                        if nm_val:
+                            parsed_map[e_idx] = (nm_val, fallback_lv)
 
             new_hints: dict[int, tuple[str, int | None, int | None]] = {}
             for e in enemies:
@@ -1327,6 +1390,8 @@ class BossMissionRunner:
         log_label: str,
     ) -> StepOutcome:
         is_charge = decision.action_key == "charge"
+        if is_charge:
+            self._run_charge_count += 1
         pt = self._perform_click(
             decision.slot.to_match_result(),
             log_label,
@@ -1346,6 +1411,265 @@ class BossMissionRunner:
             clicked_template=decision.slot.slot_id,
             click_point=pt,
         )
+
+    def _handle_manual_attack_turn(
+        self,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+        *,
+        _get: Callable[[str], MatchResult | None],
+        hud: object | None,
+        enemies: Sequence[DetectedEnemyTarget],
+        primary_enemy_hp: float | None,
+        equipped_skill_ids: tuple[str, ...],
+        bloodline_skill_ids: tuple[str, ...],
+        senjutsu_skill_ids: tuple[str, ...],
+    ) -> StepOutcome | None:
+        """Execute 1..8 user-ordered manual steps (By Slot or By Name) then Smart AI Auto remainder."""
+        atk_res_now = _get("btn_attack")
+        chg_res_now = _get("btn_charge")
+        cp_val = hud.cp_ratio if hud is not None else self._last_battle_cp_ratio
+        turn_idx = max(1, self.battle_turn_count)
+
+        def _try_slot(slot_key: str, label: str, track_block: str) -> StepOutcome | None:
+            try:
+                slot_num = int(slot_key.split("_")[1])
+            except (IndexError, ValueError):
+                return None
+            b_key = f"B{slot_num}"
+            if (
+                track_block in self.blocked_actions_this_turn
+                or slot_key in self.blocked_actions_this_turn
+                or b_key in self.blocked_actions_this_turn
+            ):
+                return None
+            if hud is not None:
+                s_obj = hud.basic_slots.get(b_key)
+                if s_obj is not None and s_obj.status in ("cooldown", "empty"):
+                    self.blocked_actions_this_turn.add(slot_key)
+                    return None
+            res = self._resolve_slot_action(slot_key, frame, ox, oy, atk_res_now, chg_res_now)
+            if res and res.matched:
+                pt = self._perform_click(
+                    res,
+                    label,
+                    unhover=(self.config.target_select_mode == "auto"),
+                )
+                self._maybe_click_enemy_target()
+                self.action_taken_this_turn = True
+                self.last_turn_action_kind = slot_key
+                self.last_turn_action_at = self.clock()
+                self.last_battle_activity_at = self.last_turn_action_at
+                self.brain.record_skill_cast(b_key, turn_idx, primary_enemy_hp, cp_val)
+                self.inputs.sleep(self.config.post_action_wait_seconds * 0.6)
+                return StepOutcome(
+                    action=f"cast_{slot_key}",
+                    clicked_template=slot_key,
+                    click_point=pt,
+                )
+            if self._is_visually_disabled(res):
+                self.blocked_actions_this_turn.add(slot_key)
+            return None
+
+        def _try_talent(tid: str, label: str, track_block: str) -> StepOutcome | None:
+            if track_block in self.blocked_actions_this_turn or tid in self.blocked_actions_this_turn:
+                return None
+            if hud is None:
+                return None
+            t_slot = hud.talent_slots.get(tid)
+            if t_slot is None or t_slot.status != "ready":
+                return None
+            self.brain.record_skill_cast(tid, turn_idx, primary_enemy_hp, cp_val)
+            return self._execute_hud_decision(
+                CombatDecision(action_key=tid, slot=t_slot, reason=f"manual_{tid}", skill_kind="talent"),
+                action_prefix="cast",
+                log_label=label,
+            )
+
+        for raw_entry in self.config.manual_attack_order[:8]:
+            entry = str(raw_entry or "").strip()
+            if not entry or entry == "auto":
+                break
+            if entry == "class_skill":
+                if "class_skill" in self.blocked_actions_this_turn or "class_sensor" in self.blocked_actions_this_turn:
+                    continue
+                sensor_res = self._inspect_multiscale("btn_class_sensor", frame, ox, oy)
+                if sensor_res and sensor_res.matched:
+                    pt = self._perform_click(sensor_res, "Manual Special Class (Sensor)", unhover=True)
+                    self.action_taken_this_turn = True
+                    self.last_turn_action_kind = "class_sensor"
+                    self.last_turn_action_at = self.clock()
+                    self.last_battle_activity_at = self.last_turn_action_at
+                    self.brain.record_skill_cast("class_sensor", turn_idx, primary_enemy_hp, cp_val)
+                    self.inputs.sleep(min(0.18, self.config.post_action_wait_seconds * 0.6))
+                    return StepOutcome(
+                        action="cast_class_sensor",
+                        clicked_template="btn_class_sensor",
+                        click_point=pt,
+                    )
+                continue
+
+            if entry in SLOT_ACTIONS:
+                out = _try_slot(entry, f"Manual {MANUAL_ATTACK_LABELS.get(entry, entry)}", entry)
+                if out is not None:
+                    return out
+                continue
+
+            if entry.startswith("talent_") and entry[7:].isdigit():
+                tid = f"T{entry[7:]}"
+                out = _try_talent(tid, f"Manual Talent {entry[7:]} ({tid})", entry)
+                if out is not None:
+                    return out
+                continue
+
+            if entry.startswith("name:"):
+                q = entry[5:].strip()
+                if self.restriction_seen_this_turn or entry in self.blocked_actions_this_turn:
+                    continue
+                slot_num = resolve_skill_name_to_slot(q, equipped_skill_ids, self.base_dir)
+                if slot_num is not None and 1 <= slot_num <= 8:
+                    out = _try_slot(f"slot_{slot_num}", f"Manual [{q} -> Slot {slot_num}]", entry)
+                    if out is not None:
+                        return out
+                continue
+
+            if entry.startswith("talent_name:"):
+                q = entry[12:].strip()
+                if self.restriction_seen_this_turn or entry in self.blocked_actions_this_turn:
+                    continue
+                t_num = resolve_talent_name_to_slot(q, bloodline_skill_ids, senjutsu_skill_ids, self.base_dir)
+                if t_num is not None and 1 <= t_num <= 8:
+                    out = _try_talent(f"T{t_num}", f"Manual Talent [{q} -> T{t_num}]", entry)
+                    if out is not None:
+                        return out
+                elif hud is not None and not bloodline_skill_ids and not senjutsu_skill_ids:
+                    for tid, t_slot in hud.talent_slots.items():
+                        if t_slot.status == "ready" and tid not in self.blocked_actions_this_turn:
+                            out = _try_talent(tid, f"Manual Talent [{q} -> {tid}]", entry)
+                            if out is not None:
+                                return out
+                continue
+
+            if entry == "attack":
+                if "attack" in self.blocked_actions_this_turn:
+                    continue
+                if atk_res_now and atk_res_now.matched:
+                    pt = self._perform_click(
+                        atk_res_now,
+                        "Manual Attack Biasa (Senjata)",
+                        unhover=(self.config.target_select_mode == "auto"),
+                    )
+                    self._maybe_click_enemy_target()
+                    self.action_taken_this_turn = True
+                    self.last_turn_action_kind = "attack"
+                    self.last_turn_action_at = self.clock()
+                    self.last_battle_activity_at = self.last_turn_action_at
+                    self.brain.record_skill_cast("attack", turn_idx, primary_enemy_hp, cp_val)
+                    self.inputs.sleep(self.config.post_action_wait_seconds * 0.6)
+                    return StepOutcome(action="basic_attack", clicked_template="btn_attack", click_point=pt)
+                if hud is not None and hud.attack_slot.status == "ready":
+                    self.brain.record_skill_cast("attack", turn_idx, primary_enemy_hp, cp_val)
+                    return self._execute_hud_decision(
+                        CombatDecision(action_key="attack", slot=hud.attack_slot, reason="manual_attack", skill_kind="attack"),
+                        action_prefix="basic",
+                        log_label="Manual Attack Biasa (Senjata)",
+                    )
+                continue
+
+            if entry == "charge":
+                if "charge" in self.blocked_actions_this_turn:
+                    continue
+                if chg_res_now and chg_res_now.matched:
+                    pt = self._perform_click(chg_res_now, "Manual Charge Chakra", unhover=True)
+                    self.action_taken_this_turn = True
+                    self.last_turn_action_kind = "charge"
+                    self.last_turn_action_at = self.clock()
+                    self.last_battle_activity_at = self.last_turn_action_at
+                    self._run_charge_count += 1
+                    self.brain.record_skill_cast("charge", turn_idx, primary_enemy_hp, cp_val)
+                    self.inputs.sleep(self.config.post_action_wait_seconds * 0.6)
+                    return StepOutcome(action="charge_chakra", clicked_template="btn_charge", click_point=pt)
+                if hud is not None and hud.charge_slot.status == "ready":
+                    self.brain.record_skill_cast("charge", turn_idx, primary_enemy_hp, cp_val)
+                    return self._execute_hud_decision(
+                        CombatDecision(action_key="charge", slot=hud.charge_slot, reason="manual_charge", skill_kind="charge"),
+                        action_prefix="charge",
+                        log_label="Manual Charge Chakra",
+                    )
+
+        # Auto Remainder -> delegate remaining unset/cooldown slots to Smart AI!
+        if hud is not None:
+            decision, skill_eff, ai_reason = self.brain.choose_smart_ai_decision(
+                hud,
+                equipped_skill_ids=equipped_skill_ids,
+                enemies=enemies,
+                enemy_hp_ratio=primary_enemy_hp,
+                turn_number=turn_idx,
+                restriction_active=self.restriction_seen_this_turn,
+                blocked_actions=self.blocked_actions_this_turn,
+                use_talent=True,
+                smart_hp_cp_awareness=self.config.smart_hp_cp_awareness,
+                low_cp_threshold=self.config.low_cp_threshold,
+                low_hp_threshold=self.config.low_hp_threshold,
+                base_dir=self.base_dir,
+            )
+            if decision is not None:
+                chosen_enemy: DetectedEnemyTarget | None = None
+                is_self_only = (
+                    decision.action_key == "charge"
+                    or any(k in skill_eff for k in ("heal", "purify", "add_hp", "add_all_hp", "guard", "dodge"))
+                )
+                if not is_self_only and len(enemies) >= 2:
+                    chosen_enemy = choose_ai_enemy_target(
+                        enemies,
+                        strategy=self.config.ai_target_priority,
+                        skill_effect=skill_eff,
+                        prefer_finisher=(decision.action_key == "attack"),
+                    )
+                    if chosen_enemy is not None:
+                        self._click_ai_enemy_target(
+                            chosen_enemy,
+                            self.config.ai_target_priority,
+                            len(enemies),
+                        )
+                self.brain.record_skill_cast(
+                    decision.action_key,
+                    turn_idx,
+                    chosen_enemy.hp_ratio if chosen_enemy is not None else primary_enemy_hp,
+                    hud.cp_ratio,
+                )
+                return self._execute_hud_decision(
+                    decision,
+                    action_prefix="manual_auto",
+                    log_label=f"Manual→Auto Smart AI: {ai_reason}",
+                )
+
+        # Anchor-only fallback if HUD wasn't available
+        for fb_act in ("attack", "charge"):
+            if fb_act in self.blocked_actions_this_turn:
+                continue
+            tmpl_nm, desc, out_act = ACTION_DEFINITIONS[fb_act]
+            fb_res = _get(tmpl_nm)
+            if fb_res and fb_res.matched:
+                is_chg = fb_act == "charge"
+                pt = self._perform_click(
+                    fb_res,
+                    desc,
+                    unhover=(is_chg or self.config.target_select_mode == "auto"),
+                )
+                if not is_chg:
+                    self._maybe_click_enemy_target()
+                else:
+                    self._run_charge_count += 1
+                self.action_taken_this_turn = True
+                self.last_turn_action_kind = fb_act
+                self.last_turn_action_at = self.clock()
+                self.last_battle_activity_at = self.last_turn_action_at
+                self.brain.record_skill_cast(fb_act, turn_idx, primary_enemy_hp, cp_val)
+                self.inputs.sleep(self.config.post_action_wait_seconds * 0.6)
+                return StepOutcome(action=out_act, clicked_template=tmpl_nm, click_point=pt)
+        return None
 
     def _handle_combat_turn(
         self,
@@ -1469,7 +1793,7 @@ class BossMissionRunner:
             dodge_ready = False
             sensor_ready = False
         if (dodge_ready or sensor_ready) and not atk_ready and not chg_ready:
-            enemies_stun = self._detect_enriched_enemies(frame, ox, oy)
+            enemies_stun = self._detect_enriched_enemies(frame, ox, oy, allow_ocr=False)
             enemy_hp_stun = enemies_stun[0].hp_ratio if enemies_stun else estimate_enemy_hp_ratio(frame)
             player_hp_stun: float | None = None
             hud_stun = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
@@ -1545,54 +1869,72 @@ class BossMissionRunner:
 
         effective_priority = self.config.combat_priority
         early_attack_only = False
-        if self.config.manual_attack_override:
-            ordered: list[str] = []
-            for act in self.config.manual_attack_order:
-                if act in MANUAL_ATTACK_OPTIONS and act not in ordered:
-                    ordered.append(act)
-            if "attack" not in ordered:
-                ordered.append("attack")
-            if "charge" not in ordered:
-                ordered.append("charge")
-            effective_priority = tuple(ordered)
-            early_attack_only = bool(effective_priority and effective_priority[0] == "attack")
-        elif self.config.mission_mode == "assassins_plot":
-            boss_lbl = _get("enemy_assassin_leader")
-            if boss_lbl and boss_lbl.matched:
-                self.in_assassins_boss_wave = True
-            else:
-                ninja_lbl = _get("enemy_ninja_assassin")
-                if ninja_lbl and ninja_lbl.matched and not self.in_assassins_boss_wave:
-                    effective_priority = ("attack", "charge")
-                    early_attack_only = True
-        elif self.config.mission_mode == "blacksmith_trouble":
-            effective_priority = ("jutsu_2",) + tuple(
-                act for act in effective_priority if act != "jutsu_2"
-            )
+        if not self.config.manual_attack_override:
+            if self.config.mission_mode == "assassins_plot":
+                boss_lbl = _get("enemy_assassin_leader")
+                if boss_lbl and boss_lbl.matched:
+                    self.in_assassins_boss_wave = True
+                else:
+                    ninja_lbl = _get("enemy_ninja_assassin")
+                    if ninja_lbl and ninja_lbl.matched and not self.in_assassins_boss_wave:
+                        effective_priority = ("attack", "charge")
+                        early_attack_only = True
+            elif self.config.mission_mode == "blacksmith_trouble":
+                effective_priority = ("jutsu_2",) + tuple(
+                    act for act in effective_priority if act != "jutsu_2"
+                )
 
-        # Natural-Language Markdown Script Engine ('Attack: SESUAI SCRIPT' when .md preset exists)
-        enemies = self._detect_enriched_enemies(frame, ox, oy)
+        # Always collect enemy telemetry, AMF loadout, and HUD stats so Auto-Learn works in EVERY mode!
+        need_enemy_ocr = (
+            self.config.combat_skill_mode == "smart_ai"
+            and not self.config.manual_attack_override
+        )
+        enemies = self._detect_enriched_enemies(frame, ox, oy, allow_ocr=need_enemy_ocr)
         enemy_hp_ratio = enemies[0].hp_ratio if enemies else estimate_enemy_hp_ratio(frame)
+        primary_enemy_hp = enemies[0].hp_ratio if enemies else enemy_hp_ratio
         equipped_skill_ids: tuple[str, ...] = ()
+        bloodline_skill_ids: tuple[str, ...] = ()
+        senjutsu_skill_ids: tuple[str, ...] = ()
         snap_fn = getattr(self.screen, "get_amf_snapshot", None)
         if callable(snap_fn):
             try:
                 amf_snap = snap_fn()
-                if amf_snap and amf_snap.skill_loadout and amf_snap.skill_loadout.equipped_skill_ids:
-                    equipped_skill_ids = tuple(amf_snap.skill_loadout.equipped_skill_ids)
+                if amf_snap and amf_snap.skill_loadout:
+                    sl = amf_snap.skill_loadout
+                    equipped_skill_ids = tuple(sl.equipped_skill_ids or ())
+                    bloodline_skill_ids = tuple(sl.bloodline_skill_ids or ())
+                    senjutsu_skill_ids = tuple(sl.senjutsu_skill_ids or ())
             except Exception:
                 equipped_skill_ids = ()
+
+        hud = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
+        if hud is not None:
+            self._last_battle_cp_ratio = hud.cp_ratio
+            self.brain.observe_turn_hud(hud, max(1, self.battle_turn_count), enemy_hp_ratio=primary_enemy_hp)
+
+        if self.config.manual_attack_override:
+            manual_out = self._handle_manual_attack_turn(
+                frame,
+                ox,
+                oy,
+                _get=_get,
+                hud=hud,
+                enemies=enemies,
+                primary_enemy_hp=primary_enemy_hp,
+                equipped_skill_ids=equipped_skill_ids,
+                bloodline_skill_ids=bloodline_skill_ids,
+                senjutsu_skill_ids=senjutsu_skill_ids,
+            )
+            if manual_out is not None:
+                return manual_out
+
         # Smart AI Combat Engine (Evaluates HP, CP, Cooldown, Damage, Effect, ML & Multi-Enemy Target)
         if (
             self.config.combat_skill_mode == "smart_ai"
             and not self.config.manual_attack_override
             and not early_attack_only
         ):
-            hud = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
             if hud is not None:
-                primary_enemy_hp = enemies[0].hp_ratio if enemies else enemy_hp_ratio
-                self._last_battle_cp_ratio = hud.cp_ratio
-                self.brain.observe_turn_hud(hud, max(1, self.battle_turn_count), enemy_hp_ratio=primary_enemy_hp)
                 decision, skill_eff, ai_reason = self.brain.choose_smart_ai_decision(
                     hud,
                     equipped_skill_ids=equipped_skill_ids,
@@ -1646,10 +1988,7 @@ class BossMissionRunner:
         ):
             script = self._load_active_combat_script()
             if script is not None and script.rules:
-                hud = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
                 if hud is not None:
-                    self._last_battle_cp_ratio = hud.cp_ratio
-                    self.brain.observe_turn_hud(hud, max(1, self.battle_turn_count), enemy_hp_ratio=enemy_hp_ratio)
                     active_enemies = self._detect_battle_enemies(frame, ox, oy, script)
                     decision = evaluate_combat_script(
                         script,
@@ -1682,10 +2021,7 @@ class BossMissionRunner:
             and not self.config.manual_attack_override
             and not early_attack_only
         ):
-            hud = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
             if hud is not None:
-                self._last_battle_cp_ratio = hud.cp_ratio
-                self.brain.observe_turn_hud(hud, max(1, self.battle_turn_count), enemy_hp_ratio=enemy_hp_ratio)
                 if (
                     self.brain.should_use_low_hp_finisher(enemy_hp_ratio)
                     and hud.attack_slot.status == "ready"
@@ -1809,6 +2145,8 @@ class BossMissionRunner:
                 )
                 if not is_charge:
                     self._maybe_click_enemy_target()
+                else:
+                    self._run_charge_count += 1
                 self.action_taken_this_turn = True
                 self.last_turn_action_kind = action_kind
                 self.last_turn_action_at = self.clock()
@@ -2458,6 +2796,7 @@ class BossMissionRunner:
             reason=npc.reason,
         )
         pt = self._perform_click(walk_target, desc, unhover=True, allow_self_heal=False)
+        self._note_walk_activity(now)
         self.last_nav_click_name = tmpl_name
         self.last_nav_click_at = self.clock()
         self.inputs.sleep(self.config.post_action_wait_seconds)
@@ -3363,6 +3702,7 @@ class BossMissionRunner:
             unhover=True,
             allow_self_heal=False,
         )
+        self._note_walk_activity(now)
         self.last_nav_click_name = "generic_forest_walk"
         self.last_nav_click_at = self.clock()
         self.inputs.sleep(self.config.post_action_wait_seconds)
@@ -3485,6 +3825,7 @@ class BossMissionRunner:
                 reason="kekkai_floor_seal_vision",
             )
             pt = self._perform_click(target, "jalan mendekati Segel Kekkai di map", unhover=True, allow_self_heal=False)
+            self._note_walk_activity(now)
             self.last_nav_click_name = "kekkai_walk_seal"
             self.last_nav_click_at = self.clock()
             self.inputs.sleep(max(0.18, self.config.post_action_wait_seconds))
@@ -3560,6 +3901,7 @@ class BossMissionRunner:
                 unhover=True,
                 allow_self_heal=False,
             )
+            self._note_walk_activity(now)
             self.last_nav_click_name = "kekkai_walk_signpost"
             self.last_nav_click_at = self.clock()
             self.inputs.sleep(max(0.22, self.config.post_action_wait_seconds))
@@ -4050,6 +4392,12 @@ class BossMissionRunner:
         self._sticky_forest_npc = None
         self._sticky_generic_walk = None
         self._exhausted_walk_spots.clear()
+        self._run_walk_seconds = 0.0
+        self._run_walk_started_at = None
+        self._run_combat_seconds = 0.0
+        self._run_total_turns = 0
+        self._run_wave_count = 0
+        self._run_charge_count = 0
         self._repeat_click_name = None
         self._repeat_click_count = 0
         self._repeat_click_since = now

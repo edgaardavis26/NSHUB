@@ -827,14 +827,41 @@ def get_skill_info(skill_id: str | int, base_dir: Path | None = None) -> dict[st
 
 
 def get_skill_name(skill_id: str | int, base_dir: Path | None = None) -> str:
-    """Resolve Ninja Saga numeric skill ID to official English skill name."""
+    """Resolve Ninja Saga numeric skill ID to official English skill name (incl. Bloodline/Senjutsu)."""
     raw = str(skill_id or "").strip()
     norm_id = raw[5:] if raw.lower().startswith("skill") else raw
-    skills = load_game_catalog(base_dir).get("skills") or {}
-    entry = skills.get(norm_id)
+    entry = get_skill_info(norm_id, base_dir)
     if isinstance(entry, dict) and entry.get("name"):
         return str(entry["name"])
     return f"Skill #{norm_id}" if norm_id else "Skill"
+
+
+def list_all_catalog_skill_entries(base_dir: Path | None = None) -> dict[str, list[tuple[str, str]]]:
+    """Return deduplicated sorted (skill_id, name) lists for skills, bloodline talents, and senjutsu."""
+    cat = load_game_catalog(base_dir)
+    out: dict[str, list[tuple[str, str]]] = {}
+    for out_key, bucket in (
+        ("skills", "skills"),
+        ("bloodline", "bloodline_skills"),
+        ("senjutsu", "senjutsu_skills"),
+    ):
+        raw_bucket = cat.get(bucket) or {}
+        seen_names: set[str] = set()
+        items: list[tuple[str, str]] = []
+        for sid, info in raw_bucket.items():
+            if not isinstance(info, dict):
+                continue
+            nm = " ".join(str(info.get("name") or "").strip().split())
+            if not nm:
+                continue
+            low = nm.lower()
+            if low in seen_names:
+                continue
+            seen_names.add(low)
+            items.append((str(sid), nm))
+        items.sort(key=lambda pair: pair[1].lower())
+        out[out_key] = items
+    return out
 
 
 def format_skill_ids_with_names(
@@ -855,6 +882,24 @@ def resolve_skill_name_to_slot(
     if not q:
         return None
     for idx, sid in enumerate(equipped_skill_ids, start=1):
+        nm = " ".join(get_skill_name(sid, base_dir).lower().split())
+        if q in nm:
+            return idx
+    return None
+
+
+def resolve_talent_name_to_slot(
+    query: str,
+    bloodline_skill_ids: Sequence[str],
+    senjutsu_skill_ids: Sequence[str] = (),
+    base_dir: Path | None = None,
+) -> int | None:
+    """Return 1-based talent slot index (1..8) matching query across bloodline/senjutsu IDs."""
+    q = " ".join(str(query or "").strip().lower().split())
+    if not q:
+        return None
+    combined = [*bloodline_skill_ids, *senjutsu_skill_ids]
+    for idx, sid in enumerate(combined[:8], start=1):
         nm = " ".join(get_skill_name(sid, base_dir).lower().split())
         if q in nm:
             return idx

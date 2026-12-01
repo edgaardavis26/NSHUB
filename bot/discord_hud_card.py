@@ -11,9 +11,9 @@ from PIL import Image, ImageDraw, ImageFont
 from bot.config import (
     BotConfig,
     EUDEMON_MONSTERS,
-    MANUAL_ATTACK_LABELS,
     MISSION_MODE_LABELS,
     THANKSGIVING_ENEMIES,
+    format_manual_attack_item,
     normalize_eudemon_monster,
     normalize_thanksgiving_enemy,
 )
@@ -141,8 +141,13 @@ def render_nshub_hud_card_bgr(
 
     if config.manual_attack_override:
         atk_badge = "#ea580c"
-        atk_title = "Attack: MANUAL (Slot 1-8)"
-        atk_detail = " → ".join(MANUAL_ATTACK_LABELS.get(k, k) for k in config.manual_attack_order)
+        mode_tag = "By Nama" if config.manual_attack_mode == "name" else "By Slot"
+        atk_title = f"Attack: MANUAL ({mode_tag} · 8 Slot)"
+        atk_detail = (
+            " → ".join(format_manual_attack_item(k) for k in config.manual_attack_order)
+            if config.manual_attack_order
+            else "Auto (Smart AI)"
+        )
     elif config.combat_skill_mode == "universal":
         atk_badge = "#0d9488"
         atk_title = "Attack: UNIVERSAL (8 Jutsu + 8 Talent)"

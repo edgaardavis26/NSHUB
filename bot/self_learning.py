@@ -366,6 +366,9 @@ class SelfLearningBrain:
         # 8. Learned map walk encounter hotspots per mission_key -> [{"xf": float, "yf": float, "hits": float}, ...]
         self.mission_walk_hotspots: dict[str, list[dict[str, float]]] = {}
 
+        # 9. Continuous per-mission Auto-Learn run analytics (total/walk/combat/menu/turns/delta/XP/hr)
+        self.mission_analytics: dict[str, dict[str, float]] = {}
+
         if self.base_dir is not None:
             self.load()
 
@@ -448,6 +451,12 @@ class SelfLearningBrain:
                 if clean_list:
                     loaded_hs[str(k)] = clean_list
             self.mission_walk_hotspots = loaded_hs
+        if isinstance(raw.get("mission_analytics"), dict):
+            self.mission_analytics = {
+                str(k): {str(sk): float(sv) for sk, sv in v.items()}
+                for k, v in raw["mission_analytics"].items()
+                if isinstance(v, dict)
+            }
 
     def save(self, *, force: bool = False) -> None:
         if not self.persist or self.brain_path is None:
@@ -469,6 +478,7 @@ class SelfLearningBrain:
             "forest_offsets": self.forest_offsets,
             "roi_profiles": self.roi_profiles,
             "mission_walk_hotspots": self.mission_walk_hotspots,
+            "mission_analytics": self.mission_analytics,
         }
         try:
             self.brain_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1169,6 +1179,117 @@ class SelfLearningBrain:
         bucket["total_seconds"] = float(bucket.get("total_seconds", 0.0)) + float(duration_seconds)
         self._mark_dirty(flush=True)
 
+    def record_mission_run_analytics(
+        self,
+        mission_mode: str,
+        *,
+        total_sec: float | None,
+        walk_sec: float = 0.0,
+        combat_sec: float = 0.0,
+        turns: int = 0,
+        waves: int = 0,
+        charges: int = 0,
+        xp_gain: int = 0,
+        gold_gain: int = 0,
+    ) -> dict[str, float] | None:
+        """Continuously track walk/combat/menu breakdown, turn efficiency & XP/hr every run."""
+        if total_sec is None or float(total_sec) <= 0.5:
+            return None
+        key = str(mission_mode or "unknown").strip() or "unknown"
+        tot = float(total_sec)
+        w_sec = max(0.0, min(tot, float(walk_sec)))
+        c_sec = max(0.0, min(tot - w_sec, float(combat_sec)))
+        m_sec = max(0.0, tot - w_sec - c_sec)
+        t_cnt = max(0, int(turns))
+        wv_cnt = max(0, int(waves))
+        chg_cnt = max(0, int(charges))
+        xp_hr = (max(0, int(xp_gain)) / tot) * 3600.0
+        gold_hr = (max(0, int(gold_gain)) / tot) * 3600.0
+
+        cur = self.mission_analytics.get(key)
+        if cur is None:
+            entry: dict[str, float] = {
+                "runs": 1.0,
+                "total_sec_sum": tot,
+                "best_sec": tot,
+                "last_sec": tot,
+                "prev_ema_sec": tot,
+                "ema_total_sec": tot,
+                "ema_walk_sec": w_sec,
+                "ema_combat_sec": c_sec,
+                "ema_menu_sec": m_sec,
+                "ema_turns": float(t_cnt),
+                "ema_waves": float(wv_cnt),
+                "ema_charges": float(chg_cnt),
+                "avg_sec_per_turn": (c_sec / t_cnt) if t_cnt > 0 else 0.0,
+                "ema_xp_hr": xp_hr,
+                "ema_gold_hr": gold_hr,
+                "delta_sec": 0.0,
+            }
+            self.mission_analytics[key] = entry
+        else:
+            prev_ema = float(cur.get("ema_total_sec", tot))
+            new_ema = _ema(prev_ema, tot, alpha=0.30)
+            ema_c = _ema(cur.get("ema_combat_sec"), c_sec, alpha=0.30)
+            ema_t = _ema(cur.get("ema_turns"), float(t_cnt), alpha=0.30)
+            entry = {
+                "runs": float(cur.get("runs", 0.0)) + 1.0,
+                "total_sec_sum": float(cur.get("total_sec_sum", 0.0)) + tot,
+                "best_sec": min(float(cur.get("best_sec", tot)), tot),
+                "last_sec": tot,
+                "prev_ema_sec": prev_ema,
+                "ema_total_sec": new_ema,
+                "ema_walk_sec": _ema(cur.get("ema_walk_sec"), w_sec, alpha=0.30),
+                "ema_combat_sec": ema_c,
+                "ema_menu_sec": _ema(cur.get("ema_menu_sec"), m_sec, alpha=0.30),
+                "ema_turns": ema_t,
+                "ema_waves": _ema(cur.get("ema_waves"), float(wv_cnt), alpha=0.30),
+                "ema_charges": _ema(cur.get("ema_charges"), float(chg_cnt), alpha=0.30),
+                "avg_sec_per_turn": (ema_c / ema_t) if ema_t > 0.2 else 0.0,
+                "ema_xp_hr": _ema(cur.get("ema_xp_hr"), xp_hr, alpha=0.30),
+                "ema_gold_hr": _ema(cur.get("ema_gold_hr"), gold_hr, alpha=0.30),
+                "delta_sec": tot - prev_ema,
+            }
+            self.mission_analytics[key] = entry
+        self._mark_dirty(flush=True)
+        return entry
+
+    def get_live_learning_summary(self, mission_mode: str) -> str:
+        """Build a concise 1-line Indonesian Auto-Learn report for logs & HUD."""
+        entry = self.mission_analytics.get(str(mission_mode or "").strip())
+        if not entry:
+            return ""
+        runs = int(round(float(entry.get("runs", 0.0))))
+        ema_t = float(entry.get("ema_total_sec", 0.0))
+        best_t = float(entry.get("best_sec", 0.0))
+        delta = float(entry.get("delta_sec", 0.0))
+        walk_t = float(entry.get("ema_walk_sec", 0.0))
+        combat_t = float(entry.get("ema_combat_sec", 0.0))
+        menu_t = float(entry.get("ema_menu_sec", 0.0))
+        turns = float(entry.get("ema_turns", 0.0))
+        xp_hr = int(round(float(entry.get("ema_xp_hr", 0.0))))
+        delta_tag = f" ({delta:+.1f}d)" if runs >= 2 else ""
+
+        top_skills = sorted(
+            (
+                (k, float(v.get("avg_hp_drop", 0.0)))
+                for k, v in self.skill_stats.items()
+                if float(v.get("uses", 0.0)) > 0 and float(v.get("avg_hp_drop", 0.0)) > 0.01
+            ),
+            key=lambda x: x[1],
+            reverse=True,
+        )[:2]
+        sk_part = ""
+        if top_skills:
+            sk_part = " | Top: " + ", ".join(f"{k}({int(round(d * 100))}%)" for k, d in top_skills)
+        hs_cnt = len(self.mission_walk_hotspots.get(str(mission_mode or "").strip(), ()))
+        hs_part = f" | Spot:{hs_cnt}" if hs_cnt > 0 else ""
+        return (
+            f"Learn({runs}x): {ema_t:.1f}d avg{delta_tag} (Best {best_t:.1f}d) · "
+            f"Menu {menu_t:.0f}d/Jln {walk_t:.0f}d/Cbt {combat_t:.0f}d({turns:.1f}t) · "
+            f"{xp_hr:,} XP/j{sk_part}{hs_part}"
+        )
+
     def get_all_time_roi_summary(self) -> list[dict[str, object]]:
         rows: list[dict[str, object]] = []
         for prof, stats in self.roi_profiles.items():
@@ -1252,5 +1373,16 @@ class SelfLearningBrain:
 
         if self.healed_templates:
             lines.append(f"🩹 **Self-Healed:** {', '.join(self.healed_templates[:6])}")
+
+        if self.mission_analytics:
+            m_parts = [
+                f"`{mk}` {float(mv.get('ema_total_sec', 0.0)):.1f}d avg ({int(round(float(mv.get('runs', 0.0))))}x, Jln {float(mv.get('ema_walk_sec', 0.0)):.0f}d / Cbt {float(mv.get('ema_combat_sec', 0.0)):.0f}d)"
+                for mk, mv in sorted(self.mission_analytics.items())[:3]
+            ]
+            lines.append(f"🧠 **Auto-Learn Misi:** {', '.join(m_parts)}")
+
+        if self.mission_walk_hotspots:
+            hs_tot = sum(len(v) for v in self.mission_walk_hotspots.values())
+            lines.append(f"🗺️ **Walk Hotspots:** {hs_tot} titik di {len(self.mission_walk_hotspots)} misi")
 
         return "\n".join(lines)

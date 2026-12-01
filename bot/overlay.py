@@ -26,6 +26,7 @@ from bot.config import (
     DEFAULT_UNIVERSAL_TALENT_PRIORITY,
     EUDEMON_MONSTERS,
     MANUAL_ATTACK_LABELS,
+    MANUAL_ATTACK_MAX_STEPS,
     MANUAL_ATTACK_OPTIONS,
     MISSION_MODE_LABELS,
     MISSION_MODES,
@@ -34,12 +35,19 @@ from bot.config import (
     UNIVERSAL_JUTSU_CHOICES,
     UNIVERSAL_TALENT_CHOICES,
     VALID_AI_TARGET_PRIORITIES,
+    VALID_MANUAL_ATTACK_MODES,
+    format_manual_attack_item,
     normalize_eudemon_monster,
     normalize_priority_skill,
     normalize_thanksgiving_enemy,
 )
 from bot.custom_missions import CustomMissionSpec, make_custom_mission_key
-from bot.game_catalog import CatalogMission, list_catalog_missions
+from bot.game_catalog import (
+    CatalogMission,
+    get_skill_name,
+    list_all_catalog_skill_entries,
+    list_catalog_missions,
+)
 from bot.git_sync import GitSyncResult, UpdateCheckResult
 from bot.progress import (
     FriendCard,
@@ -119,8 +127,10 @@ class MacroToggleHUD:
         on_change_auto_switch: Callable[[bool, int, str], None] | None = None,
         on_toggle_resource_opt: Callable[[bool], None] | None = None,
         manual_attack_override: bool = False,
-        manual_attack_order: tuple[str, str, str] = DEFAULT_MANUAL_ATTACK_ORDER,
-        on_change_manual_attack: Callable[[bool, tuple[str, str, str]], None] | None = None,
+        manual_attack_mode: str = "slot",
+        manual_attack_order: tuple[str, ...] = DEFAULT_MANUAL_ATTACK_ORDER,
+        on_change_manual_attack: Callable[..., None] | None = None,
+        base_dir: Path | None = None,
         combat_script_file: str = "default.md",
         combat_scripts_dir: Path | None = None,
         on_change_combat_script: Callable[[str], None] | None = None,
@@ -211,10 +221,18 @@ class MacroToggleHUD:
         self.on_change_auto_switch = on_change_auto_switch
         self.on_toggle_resource_opt = on_toggle_resource_opt
         self.manual_attack_override = bool(manual_attack_override)
-        self.manual_attack_order = (
-            manual_attack_order if len(manual_attack_order) == 3 else DEFAULT_MANUAL_ATTACK_ORDER
-        )
+        norm_man_mode = str(manual_attack_mode or "slot").strip().lower()
+        self.manual_attack_mode = norm_man_mode if norm_man_mode in VALID_MANUAL_ATTACK_MODES else "slot"
+        cleaned_man = [str(x).strip() for x in (manual_attack_order or ()) if str(x).strip()][:MANUAL_ATTACK_MAX_STEPS]
+        while cleaned_man and cleaned_man[-1] == "auto":
+            cleaned_man.pop()
+        self.manual_attack_order: tuple[str, ...] = tuple(cleaned_man)
         self.on_change_manual_attack = on_change_manual_attack
+        self.base_dir: Path | None = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parent.parent
+        self._equipped_skill_ids: tuple[str, ...] = ()
+        self._equipped_bloodline_ids: tuple[str, ...] = ()
+        self._equipped_senjutsu_ids: tuple[str, ...] = ()
+        self._last_learning_summary: str = ""
         self.combat_scripts_dir: Path = (
             Path(combat_scripts_dir)
             if combat_scripts_dir is not None
@@ -459,6 +477,19 @@ class MacroToggleHUD:
             highlightbackground=_BORDER_CARD,
         )
         self.status_lbl.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(2, 4))
+
+        self.learn_lbl = tk.Label(
+            self.root,
+            text="Auto-Learn: Aktif otomatis tiap misi & turn",
+            bg="#0b1526",
+            fg="#67e8f9",
+            font=("Segoe UI", 7, "bold"),
+            padx=8,
+            pady=2,
+            justify=tk.LEFT,
+            anchor=tk.W,
+        )
+        self.learn_lbl.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 2))
 
         # --- Scrollable middle container for the 3-Tab Notebook ---
         self._body_wrap = tk.Frame(self.root, bg=_BG_ROOT)
@@ -793,23 +824,87 @@ class MacroToggleHUD:
         )
         self.edit_script_btn.pack(side=tk.RIGHT)
 
-        # Manual Slot 1-8 row
+        # Manual 8-Step row (By Slot 1-8 / Talent / Special Class / Weapon / Charge OR By Nama Jutsu)
         self.row_atk_manual = tk.Frame(self.atk_detail_holder, bg=_BG_CARD)
-        self._atk_label_to_key = {MANUAL_ATTACK_LABELS[k]: k for k in MANUAL_ATTACK_OPTIONS}
-        atk_choices = [MANUAL_ATTACK_LABELS[k] for k in MANUAL_ATTACK_OPTIONS]
+        self._manual_slot_choices: list[tuple[str, str]] = [
+            (k, MANUAL_ATTACK_LABELS[k]) for k in MANUAL_ATTACK_OPTIONS
+        ]
+        self._manual_name_choices: list[tuple[str, str]] = []
+        self._atk_label_to_key: dict[str, str] = {}
+        self._atk_key_to_label: dict[str, str] = {}
+        self._manual_name_labels: list[str] = []
+        self._rebuild_manual_choices()
+
+        row_man_hdr = tk.Frame(self.row_atk_manual, bg=_BG_CARD)
+        row_man_hdr.pack(fill=tk.X, pady=(0, 3))
+        self.manual_mode_btn = tk.Button(
+            row_man_hdr,
+            text="",
+            command=self._on_toggle_manual_attack_mode,
+            bg="#1d4ed8",
+            activebackground="#1e40af",
+            fg="#ffffff",
+            font=("Segoe UI", 7, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=6,
+            pady=1,
+        )
+        self.manual_mode_btn.pack(side=tk.LEFT)
+        tk.Button(
+            row_man_hdr,
+            text="Reset Auto",
+            command=self._on_reset_manual_attack,
+            bg="#334155",
+            activebackground="#475569",
+            fg="#e2e8f0",
+            font=("Segoe UI", 7, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=5,
+            pady=1,
+        ).pack(side=tk.LEFT, padx=(4, 0))
+        tk.Label(
+            row_man_hdr,
+            text="Kosong = Auto AI",
+            bg=_BG_CARD,
+            fg=_FG_MUTED,
+            font=("Segoe UI", 7),
+        ).pack(side=tk.RIGHT)
+
+        grid_man = tk.Frame(self.row_atk_manual, bg=_BG_CARD)
+        grid_man.pack(fill=tk.X)
+        grid_man.columnconfigure(1, weight=1)
+        grid_man.columnconfigure(3, weight=1)
         self.atk_vars: list[tk.StringVar] = []
         self.atk_combos: list[ttk.Combobox] = []
-        for idx in range(3):
+        init_choices = self._active_manual_display_values()
+        for idx in range(MANUAL_ATTACK_MAX_STEPS):
+            r = idx // 2
+            c = (idx % 2) * 2
             tk.Label(
-                self.row_atk_manual, text=f"A{idx + 1}:", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 8, "bold")
-            ).pack(side=tk.LEFT, padx=(0 if idx == 0 else 4, 2))
-            init_key = self.manual_attack_order[idx]
-            var = tk.StringVar(value=MANUAL_ATTACK_LABELS.get(init_key, "Attack Biasa"))
+                grid_man,
+                text=f"{idx + 1}.",
+                bg=_BG_CARD,
+                fg=_FG_MUTED,
+                font=("Segoe UI", 7, "bold"),
+                width=2,
+                anchor=tk.E,
+            ).grid(row=r, column=c, sticky="e", padx=(0 if c == 0 else 4, 2), pady=1)
+            init_tok = self.manual_attack_order[idx] if idx < len(self.manual_attack_order) else "auto"
+            var = tk.StringVar(value=self._manual_token_to_display(init_tok))
             combo = ttk.Combobox(
-                self.row_atk_manual, textvariable=var, values=atk_choices, state="readonly", width=9
+                grid_man,
+                textvariable=var,
+                values=init_choices,
+                state=("normal" if self.manual_attack_mode == "name" else "readonly"),
+                width=13,
             )
-            combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            combo.grid(row=r, column=c + 1, sticky="ew", pady=1)
             combo.bind("<<ComboboxSelected>>", self._on_manual_attack_changed)
+            combo.bind("<Return>", self._on_manual_attack_changed)
+            combo.bind("<FocusOut>", self._on_manual_attack_changed)
+            combo.bind("<KeyRelease>", lambda ev, cb=combo, v=var: self._on_manual_combo_keyrelease(cb, v, ev))
             self.atk_vars.append(var)
             self.atk_combos.append(combo)
 
@@ -1545,8 +1640,157 @@ class MacroToggleHUD:
             self.on_toggle_resource_opt(self.auto_crop_game_area)
         self._refresh_ui()
 
+    def _rebuild_manual_choices(self) -> None:
+        self._atk_label_to_key = {lbl: tok for tok, lbl in self._manual_slot_choices}
+        self._atk_key_to_label = {tok: lbl for tok, lbl in self._manual_slot_choices}
+        name_choices: list[tuple[str, str]] = [
+            ("auto", MANUAL_ATTACK_LABELS["auto"]),
+            ("attack", MANUAL_ATTACK_LABELS["attack"]),
+            ("charge", MANUAL_ATTACK_LABELS["charge"]),
+            ("class_skill", MANUAL_ATTACK_LABELS["class_skill"]),
+        ]
+        seen_tokens: set[str] = {tok for tok, _ in name_choices}
+        for idx, sid in enumerate(self._equipped_skill_ids[:8], start=1):
+            nm = get_skill_name(sid, self.base_dir)
+            tok = f"name:{nm}"
+            lbl = f"★ [S{idx}] {nm}"
+            self._atk_label_to_key[lbl] = tok
+            self._atk_label_to_key[nm] = tok
+            if tok not in seen_tokens:
+                name_choices.append((tok, lbl))
+                self._atk_key_to_label[tok] = lbl
+                seen_tokens.add(tok)
+        eq_talents = [*self._equipped_bloodline_ids, *self._equipped_senjutsu_ids][:8]
+        for idx, sid in enumerate(eq_talents, start=1):
+            nm = get_skill_name(sid, self.base_dir)
+            tok = f"talent_name:{nm}"
+            lbl = f"★ [T{idx}] {nm}"
+            self._atk_label_to_key[lbl] = tok
+            self._atk_label_to_key[f"[Talent] {nm}"] = tok
+            if tok not in seen_tokens:
+                name_choices.append((tok, lbl))
+                self._atk_key_to_label[tok] = lbl
+                seen_tokens.add(tok)
+        try:
+            catalog_entries = list_all_catalog_skill_entries(self.base_dir)
+        except Exception:
+            catalog_entries = {}
+        for _sid, nm in catalog_entries.get("skills", ()):
+            tok = f"name:{nm}"
+            self._atk_label_to_key[nm] = tok
+            if tok not in seen_tokens:
+                name_choices.append((tok, nm))
+                self._atk_key_to_label.setdefault(tok, nm)
+                seen_tokens.add(tok)
+        for _sid, nm in catalog_entries.get("bloodline", ()):
+            tok = f"talent_name:{nm}"
+            lbl = f"[Talent] {nm}"
+            self._atk_label_to_key[lbl] = tok
+            if tok not in seen_tokens:
+                name_choices.append((tok, lbl))
+                self._atk_key_to_label.setdefault(tok, lbl)
+                seen_tokens.add(tok)
+        for _sid, nm in catalog_entries.get("senjutsu", ()):
+            tok = f"talent_name:{nm}"
+            lbl = f"[Senjutsu] {nm}"
+            self._atk_label_to_key[lbl] = tok
+            if tok not in seen_tokens:
+                name_choices.append((tok, lbl))
+                self._atk_key_to_label.setdefault(tok, lbl)
+                seen_tokens.add(tok)
+        self._manual_name_choices = name_choices
+        self._manual_name_labels = [lbl for _tok, lbl in name_choices]
+
+    def _active_manual_display_values(self) -> list[str]:
+        if self.manual_attack_mode == "name":
+            return list(self._manual_name_labels)
+        return [lbl for _tok, lbl in self._manual_slot_choices]
+
+    def _manual_token_to_display(self, token: str) -> str:
+        tok = str(token or "auto").strip() or "auto"
+        if tok in self._atk_key_to_label:
+            return self._atk_key_to_label[tok]
+        return format_manual_attack_item(tok)
+
+    def _manual_display_to_token(self, text: str) -> str:
+        raw = str(text or "").strip()
+        if not raw:
+            return "auto"
+        if raw in self._atk_label_to_key:
+            return self._atk_label_to_key[raw]
+        low = raw.lower()
+        for lbl, tok in self._atk_label_to_key.items():
+            if lbl.lower() == low:
+                return tok
+        for tok, lbl in self._manual_name_choices:
+            if low in lbl.lower() and tok != "auto":
+                return tok
+        return f"name:{raw}"
+
+    def _emit_manual_attack(self) -> None:
+        if self.on_change_manual_attack is None:
+            return
+        try:
+            self.on_change_manual_attack(
+                self.manual_attack_override,
+                self.manual_attack_order,
+                self.manual_attack_mode,
+            )
+        except TypeError:
+            self.on_change_manual_attack(self.manual_attack_override, self.manual_attack_order)
+
+    def update_equipped_skills(
+        self,
+        equipped_ids: tuple[str, ...],
+        bloodline_ids: tuple[str, ...] = (),
+        senjutsu_ids: tuple[str, ...] = (),
+    ) -> None:
+        """Thread-safe refresh of ★ equipped skills pinned at top of By Nama dropdowns."""
+        new_sig = (tuple(equipped_ids), tuple(bloodline_ids), tuple(senjutsu_ids))
+        cur_sig = (self._equipped_skill_ids, self._equipped_bloodline_ids, self._equipped_senjutsu_ids)
+        if new_sig == cur_sig:
+            return
+
+        def _apply() -> None:
+            self._equipped_skill_ids = tuple(equipped_ids)
+            self._equipped_bloodline_ids = tuple(bloodline_ids)
+            self._equipped_senjutsu_ids = tuple(senjutsu_ids)
+            self._rebuild_manual_choices()
+            self._refresh_ui()
+
+        try:
+            self.root.after(0, _apply)
+        except tk.TclError:
+            pass
+
+    def _on_toggle_manual_attack_mode(self) -> None:
+        self.manual_attack_mode = "name" if self.manual_attack_mode == "slot" else "slot"
+        self._emit_manual_attack()
+        self._refresh_ui()
+
+    def _on_reset_manual_attack(self) -> None:
+        self.manual_attack_order = ()
+        auto_lbl = MANUAL_ATTACK_LABELS["auto"]
+        for var in self.atk_vars:
+            var.set(auto_lbl)
+        self._emit_manual_attack()
+        self._refresh_ui()
+
+    def _on_manual_combo_keyrelease(self, combo: ttk.Combobox, var: tk.StringVar, event: tk.Event) -> None:
+        if self.manual_attack_mode != "name":
+            return
+        if event.keysym in ("Return", "Tab", "Escape", "Up", "Down", "Left", "Right"):
+            return
+        q = var.get().strip().lower()
+        if not q:
+            combo.configure(values=self._manual_name_labels)
+            return
+        filtered = [lbl for lbl in self._manual_name_labels if q in lbl.lower()]
+        if filtered:
+            combo.configure(values=filtered[:120])
+
     def _on_cycle_attack_mode(self) -> None:
-        """Cycle between SCRIPT -> SMART AI -> UNIVERSAL -> MANUAL (Slot 1-8)."""
+        """Cycle between SCRIPT -> SMART AI -> UNIVERSAL -> MANUAL (8 Slot)."""
         if not self.manual_attack_override and self.combat_skill_mode == "classic":
             self.manual_attack_override = False
             self.combat_skill_mode = "smart_ai"
@@ -1559,19 +1803,16 @@ class MacroToggleHUD:
         else:
             self.manual_attack_override = False
             self.combat_skill_mode = "classic"
-        if self.on_change_manual_attack is not None:
-            self.on_change_manual_attack(self.manual_attack_override, self.manual_attack_order)
+        self._emit_manual_attack()
         self._emit_universal_combat()
         self._refresh_ui()
 
     def _on_manual_attack_changed(self, _event: tk.Event | None = None) -> None:
-        picked = tuple(
-            self._atk_label_to_key.get(v.get(), DEFAULT_MANUAL_ATTACK_ORDER[i])
-            for i, v in enumerate(self.atk_vars)
-        )
-        self.manual_attack_order = (picked[0], picked[1], picked[2])
-        if self.on_change_manual_attack is not None:
-            self.on_change_manual_attack(self.manual_attack_override, self.manual_attack_order)
+        picked = [self._manual_display_to_token(v.get()) for v in self.atk_vars]
+        while picked and picked[-1] == "auto":
+            picked.pop()
+        self.manual_attack_order = tuple(picked[:MANUAL_ATTACK_MAX_STEPS])
+        self._emit_manual_attack()
         self._refresh_ui()
 
     def _emit_universal_combat(self) -> None:
@@ -1987,8 +2228,9 @@ class MacroToggleHUD:
         recruit_mode: str,
         target_level: int | None,
         manual_attack_override: bool,
-        manual_attack_order: tuple[str, str, str],
+        manual_attack_order: tuple[str, ...],
         auto_shutdown_on_complete: bool,
+        manual_attack_mode: str | None = None,
         combat_skill_mode: str | None = None,
         remaining_skills_random: bool | None = None,
         universal_use_talent: bool | None = None,
@@ -2011,9 +2253,15 @@ class MacroToggleHUD:
             self._progress.target_level = target_level
             self.target_lv_var.set(f"Lv {target_level}" if target_level is not None else "Tanpa Target")
             self.manual_attack_override = bool(manual_attack_override)
-            self.manual_attack_order = manual_attack_order
+            if manual_attack_mode in VALID_MANUAL_ATTACK_MODES:
+                self.manual_attack_mode = manual_attack_mode
+            cleaned = [str(x).strip() for x in (manual_attack_order or ()) if str(x).strip()][:MANUAL_ATTACK_MAX_STEPS]
+            while cleaned and cleaned[-1] == "auto":
+                cleaned.pop()
+            self.manual_attack_order = tuple(cleaned)
             for i, var in enumerate(self.atk_vars):
-                var.set(MANUAL_ATTACK_LABELS.get(manual_attack_order[i], "Attack Biasa"))
+                tok = self.manual_attack_order[i] if i < len(self.manual_attack_order) else "auto"
+                var.set(self._manual_token_to_display(tok))
             self.auto_shutdown_on_complete = bool(auto_shutdown_on_complete)
             if combat_skill_mode in ("classic", "universal", "smart_ai"):
                 self.combat_skill_mode = combat_skill_mode
@@ -2246,6 +2494,7 @@ class MacroToggleHUD:
         action: str,
         progress: ProgressSnapshot | None = None,
         enemy_summary: str | None = None,
+        learning_summary: str | None = None,
     ) -> None:
         self._last_runs = runs
         self._last_refills = refills
@@ -2254,6 +2503,8 @@ class MacroToggleHUD:
             self._progress = progress
         if enemy_summary is not None:
             self._last_enemy_summary = enemy_summary
+        if learning_summary is not None and learning_summary.strip():
+            self._last_learning_summary = learning_summary.strip()
 
     def _schedule_refresh(self) -> None:
         try:
@@ -2364,16 +2615,31 @@ class MacroToggleHUD:
 
         # Attack mode contextual panel
         if self.manual_attack_override:
+            mode_tag = "By Nama" if self.manual_attack_mode == "name" else "By Slot"
             self.attack_mode_btn.configure(
-                text="Attack: MANUAL (Slot 1-8)", bg="#ea580c", activebackground="#c2410c"
+                text=f"Attack: MANUAL ({mode_tag} · 8 Slot)", bg="#ea580c", activebackground="#c2410c"
+            )
+            self.manual_mode_btn.configure(
+                text=("Urut: By Nama Jutsu" if self.manual_attack_mode == "name" else "Urut: By Slot (1-8)"),
+                bg=("#0d9488" if self.manual_attack_mode == "name" else "#1d4ed8"),
+                activebackground=("#0f766e" if self.manual_attack_mode == "name" else "#1e40af"),
             )
             self.row_atk_script.pack_forget()
             self.row_atk_universal.pack_forget()
             self.row_atk_smart_ai.pack_forget()
             if not self.row_atk_manual.winfo_ismapped():
                 self.row_atk_manual.pack(fill=tk.X, pady=(0, 2))
-            for combo in self.atk_combos:
-                combo.configure(state="readonly")
+            man_vals = self._active_manual_display_values()
+            man_state = "normal" if self.manual_attack_mode == "name" else "readonly"
+            for idx_cb, combo in enumerate(self.atk_combos):
+                combo.configure(values=man_vals, state=man_state)
+                try:
+                    focused_w = combo.focus_get()
+                except Exception:
+                    focused_w = None
+                if focused_w is not combo:
+                    tok = self.manual_attack_order[idx_cb] if idx_cb < len(self.manual_attack_order) else "auto"
+                    self.atk_vars[idx_cb].set(self._manual_token_to_display(tok))
         elif self.combat_skill_mode == "smart_ai":
             self.attack_mode_btn.configure(
                 text="Attack: SMART AI (ML + Auto Target)", bg="#7c3aed", activebackground="#6d28d9"
@@ -2467,6 +2733,10 @@ class MacroToggleHUD:
                 f"{target_line}{enemy_line}"
             )
         )
+        if self._last_learning_summary:
+            self.learn_lbl.configure(text=self._last_learning_summary, fg="#4ade80")
+        else:
+            self.learn_lbl.configure(text="Auto-Learn: Aktif menghitung tiap misi & turn...", fg="#67e8f9")
 
     def append_log(self, line: str) -> None:
         """Thread-safe log enqueue for display inside the HUD log box."""

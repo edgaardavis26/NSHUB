@@ -24,11 +24,11 @@ from bot.combat_script import list_combat_scripts
 from bot.config import (
     BotConfig,
     EUDEMON_MONSTERS,
-    MANUAL_ATTACK_LABELS,
     MANUAL_ATTACK_OPTIONS,
     MISSION_MODE_LABELS,
     MISSION_MODES,
     THANKSGIVING_ENEMIES,
+    format_manual_attack_item,
     normalize_eudemon_monster,
     normalize_thanksgiving_enemy,
     upsert_login_history,
@@ -346,7 +346,11 @@ class DiscordRemoteBot:
             else "OFF"
         )
         if self.config.manual_attack_override:
-            atk_order = " -> ".join(MANUAL_ATTACK_LABELS.get(k, k) for k in self.config.manual_attack_order)
+            atk_order = (
+                " -> ".join(format_manual_attack_item(k) for k in self.config.manual_attack_order)
+                if self.config.manual_attack_order
+                else "Auto (Smart AI)"
+            )
             atk_str = f"MANUAL ({atk_order})"
         else:
             atk_str = "SESUAI SCRIPT"
@@ -476,7 +480,11 @@ class DiscordRemoteBot:
         rec_mode = self.config.recruit_mode.upper()
         atk_mode = self._attack_mode_label()
         if self.config.manual_attack_override:
-            atk_detail = " → ".join(MANUAL_ATTACK_LABELS.get(k, k) for k in self.config.manual_attack_order)
+            atk_detail = (
+                " → ".join(format_manual_attack_item(k) for k in self.config.manual_attack_order)
+                if self.config.manual_attack_order
+                else "Auto (Smart AI)"
+            )
         elif self.config.combat_skill_mode == "universal":
             atk_detail = " → ".join(
                 dict(
@@ -1085,7 +1093,11 @@ class DiscordRemoteBot:
             if sub == "manual" and len(args) == 1:
                 self.config.manual_attack_override = True
                 self.on_config_changed()
-                order_lbl = " -> ".join(MANUAL_ATTACK_LABELS.get(k, k) for k in self.config.manual_attack_order)
+                order_lbl = (
+                    " -> ".join(format_manual_attack_item(k) for k in self.config.manual_attack_order)
+                    if self.config.manual_attack_order
+                    else "Auto (Smart AI)"
+                )
                 return RemoteCommandResult(
                     title="⚔️ Attack: MANUAL (Override)",
                     description=f"Urutan aktif: **{order_lbl}**.",
@@ -1093,7 +1105,7 @@ class DiscordRemoteBot:
                 )
             slot_tokens = args[1:] if sub == "manual" else args
             parsed_slots: list[str] = []
-            for tok in slot_tokens[:3]:
+            for tok in slot_tokens[:8]:
                 mapped = self._parse_slot_token(tok)
                 if mapped is None:
                     return RemoteCommandResult(
@@ -1102,12 +1114,14 @@ class DiscordRemoteBot:
                         color=0xEF4444,
                     )
                 parsed_slots.append(mapped)
-            while len(parsed_slots) < 3:
-                parsed_slots.append("attack")
             self.config.manual_attack_override = True
-            self.config.manual_attack_order = (parsed_slots[0], parsed_slots[1], parsed_slots[2])
+            self.config.manual_attack_order = tuple(parsed_slots)
             self.on_config_changed()
-            order_lbl = " -> ".join(MANUAL_ATTACK_LABELS.get(k, k) for k in self.config.manual_attack_order)
+            order_lbl = (
+                " -> ".join(format_manual_attack_item(k) for k in self.config.manual_attack_order)
+                if self.config.manual_attack_order
+                else "Auto (Smart AI)"
+            )
             return RemoteCommandResult(
                 title="⚔️ Attack Manual Diperbarui",
                 description=f"Mode: **MANUAL (Override)**\nUrutan: **{order_lbl}**",

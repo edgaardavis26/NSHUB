@@ -891,9 +891,23 @@ SLOT_ACTIONS: tuple[str, ...] = (
     "slot_8",
 )
 
-MANUAL_ATTACK_OPTIONS: tuple[str, ...] = (*SLOT_ACTIONS, "attack")
+MANUAL_ATTACK_MAX_STEPS = 8
+
+VALID_MANUAL_ATTACK_MODES: tuple[str, ...] = ("slot", "name")
+
+TALENT_MANUAL_ACTIONS: tuple[str, ...] = tuple(f"talent_{i}" for i in range(1, 9))
+
+MANUAL_ATTACK_OPTIONS: tuple[str, ...] = (
+    "auto",
+    *SLOT_ACTIONS,
+    *TALENT_MANUAL_ACTIONS,
+    "class_skill",
+    "attack",
+    "charge",
+)
 
 MANUAL_ATTACK_LABELS: dict[str, str] = {
+    "auto": "Auto (Otomatis)",
     "slot_1": "Slot 1",
     "slot_2": "Slot 2",
     "slot_3": "Slot 3",
@@ -902,10 +916,42 @@ MANUAL_ATTACK_LABELS: dict[str, str] = {
     "slot_6": "Slot 6",
     "slot_7": "Slot 7",
     "slot_8": "Slot 8",
+    "talent_1": "Talent 1",
+    "talent_2": "Talent 2",
+    "talent_3": "Talent 3",
+    "talent_4": "Talent 4",
+    "talent_5": "Talent 5",
+    "talent_6": "Talent 6",
+    "talent_7": "Talent 7",
+    "talent_8": "Talent 8",
+    "class_skill": "Special Class",
     "attack": "Attack Biasa",
+    "charge": "Charge",
 }
 
-DEFAULT_MANUAL_ATTACK_ORDER: tuple[str, str, str] = ("slot_8", "slot_4", "attack")
+DEFAULT_MANUAL_ATTACK_ORDER: tuple[str, ...] = ("slot_8", "slot_4", "attack")
+
+
+def is_valid_manual_attack_item(item: str) -> bool:
+    """Validate whether a manual attack entry is a known slot/action or name/talent token."""
+    raw = str(item or "").strip()
+    if raw in MANUAL_ATTACK_OPTIONS:
+        return True
+    if raw.startswith("name:") and bool(raw[5:].strip()):
+        return True
+    if raw.startswith("talent_name:") and bool(raw[12:].strip()):
+        return True
+    return False
+
+
+def format_manual_attack_item(item: str) -> str:
+    """Format a manual attack entry into a concise human-readable label."""
+    raw = str(item or "").strip()
+    if raw.startswith("name:") and raw[5:].strip():
+        return raw[5:].strip()
+    if raw.startswith("talent_name:") and raw[12:].strip():
+        return f"[Talent] {raw[12:].strip()}"
+    return MANUAL_ATTACK_LABELS.get(raw, raw or "Auto (Otomatis)")
 
 DEFAULT_RECRUIT_FRIENDS: tuple[str, ...] = ("Wyz", "emdiphi")
 
@@ -1169,7 +1215,8 @@ class BotConfig:
     low_cp_charge_ratio: float = 0.095
     combat_priority: tuple[str, ...] = DEFAULT_COMBAT_PRIORITY
     manual_attack_override: bool = False
-    manual_attack_order: tuple[str, str, str] = DEFAULT_MANUAL_ATTACK_ORDER
+    manual_attack_mode: str = "slot"
+    manual_attack_order: tuple[str, ...] = DEFAULT_MANUAL_ATTACK_ORDER
     poll_interval_seconds: float = 0.015
     click_delay_range: tuple[float, float] = (0.002, 0.006)
     post_action_wait_seconds: float = 0.02
@@ -1284,14 +1331,18 @@ def _parse_combat_priority(raw: Any) -> tuple[str, ...]:
     return cleaned or DEFAULT_COMBAT_PRIORITY
 
 
-def _parse_manual_attack_order(raw: Any) -> tuple[str, str, str]:
+def _parse_manual_attack_order(raw: Any) -> tuple[str, ...]:
     defaults = DEFAULT_MANUAL_ATTACK_ORDER
     if not isinstance(raw, (list, tuple)):
         return defaults
-    parsed = [str(item) for item in raw if str(item) in MANUAL_ATTACK_OPTIONS]
-    while len(parsed) < 3:
-        parsed.append(defaults[len(parsed)])
-    return (parsed[0], parsed[1], parsed[2])
+    parsed: list[str] = []
+    for item in list(raw)[:MANUAL_ATTACK_MAX_STEPS]:
+        s = str(item or "").strip()
+        if is_valid_manual_attack_item(s):
+            parsed.append(s)
+    while parsed and parsed[-1] == "auto":
+        parsed.pop()
+    return tuple(parsed)
 
 
 def _parse_priority_skills(raw: Any) -> tuple[str, str, str]:
@@ -1508,6 +1559,11 @@ def load_config(config_path: Path) -> BotConfig:
         low_cp_charge_ratio=max(0.0, min(0.5, float(raw.get("low_cp_charge_ratio", 0.095)))),
         combat_priority=_parse_combat_priority(raw.get("combat_priority")),
         manual_attack_override=bool(raw.get("manual_attack_override", False)),
+        manual_attack_mode=(
+            str(raw.get("manual_attack_mode", "slot")).strip().lower()
+            if str(raw.get("manual_attack_mode", "slot")).strip().lower() in VALID_MANUAL_ATTACK_MODES
+            else "slot"
+        ),
         manual_attack_order=_parse_manual_attack_order(raw.get("manual_attack_order")),
         poll_interval_seconds=max(0.015, float(raw.get("poll_interval_seconds", 0.025))),
         click_delay_range=delay_range,
@@ -1588,6 +1644,7 @@ def save_config(config: BotConfig, config_path: Path) -> None:
         "low_cp_charge_ratio": config.low_cp_charge_ratio,
         "combat_priority": list(config.combat_priority),
         "manual_attack_override": config.manual_attack_override,
+        "manual_attack_mode": config.manual_attack_mode,
         "manual_attack_order": list(config.manual_attack_order),
         "poll_interval_seconds": config.poll_interval_seconds,
         "click_delay_range": [config.click_delay_range[0], config.click_delay_range[1]],

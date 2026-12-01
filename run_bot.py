@@ -26,12 +26,12 @@ from bot.browser_cdp import (
 from bot.combat_script import ensure_default_combat_scripts
 from bot.config import (
     DEFAULT_COMBAT_PRIORITY,
-    MANUAL_ATTACK_LABELS,
     MISSION_MODE_LABELS,
     MISSION_MODES,
     RECRUIT_MODES,
     find_missing_heart_templates,
     find_missing_required_templates,
+    format_manual_attack_item,
     load_config,
     save_config,
     upsert_login_history,
@@ -653,6 +653,7 @@ def main(argv: list[str] | None = None) -> int:
         config.auto_crop_game_area = bool(enabled)
         config.low_resource_browser_mode = bool(enabled)
         if use_cdp and cdp_session is not None:
+            cdp_session.low_resource_browser_mode = bool(enabled)
             cdp_session.set_auto_crop(config.auto_crop_game_area)
         try:
             save_config(config, args.config)
@@ -663,17 +664,29 @@ def main(argv: list[str] | None = None) -> int:
             "ON (area game di-crop + mute/hemat)" if enabled else "OFF (full viewport)",
         )
 
-    def _on_change_manual_attack(override: bool, order: tuple[str, str, str]) -> None:
+    def _on_change_manual_attack(
+        override: bool,
+        order: tuple[str, ...],
+        mode: str | None = None,
+    ) -> None:
         config.manual_attack_override = bool(override)
-        config.manual_attack_order = order
+        config.manual_attack_order = tuple(order)
+        if mode in ("slot", "name"):
+            config.manual_attack_mode = mode
         try:
             save_config(config, args.config)
         except Exception:
             pass
-        order_lbl = " -> ".join(MANUAL_ATTACK_LABELS.get(k, k) for k in order)
+        order_lbl = (
+            " -> ".join(format_manual_attack_item(k) for k in order)
+            if order
+            else "Auto (Smart AI)"
+        )
         logging.getLogger("ninjasaga_boss_macro").info(
             "Preferensi Attack diubah: %s",
-            f"MANUAL ({order_lbl})" if override else f"SESUAI SCRIPT ({config.combat_script_file or 'klasik'})",
+            f"MANUAL [{config.manual_attack_mode}] ({order_lbl})"
+            if override
+            else f"SESUAI SCRIPT ({config.combat_script_file or 'klasik'})",
         )
 
     combat_scripts_dir = config.resolve_combat_scripts_dir(BASE_DIR)
@@ -925,8 +938,10 @@ def main(argv: list[str] | None = None) -> int:
             on_change_auto_switch=_on_change_auto_switch,
             on_toggle_resource_opt=_on_toggle_resource_opt,
             manual_attack_override=config.manual_attack_override,
+            manual_attack_mode=config.manual_attack_mode,
             manual_attack_order=config.manual_attack_order,
             on_change_manual_attack=_on_change_manual_attack,
+            base_dir=BASE_DIR,
             combat_script_file=config.combat_script_file,
             combat_scripts_dir=combat_scripts_dir,
             on_change_combat_script=_on_change_combat_script,
@@ -1002,6 +1017,7 @@ def main(argv: list[str] | None = None) -> int:
                 recruit_mode=config.recruit_mode,
                 target_level=config.target_level,
                 manual_attack_override=config.manual_attack_override,
+                manual_attack_mode=config.manual_attack_mode,
                 manual_attack_order=config.manual_attack_order,
                 auto_shutdown_on_complete=config.auto_shutdown_on_complete,
                 combat_skill_mode=config.combat_skill_mode,
@@ -1072,12 +1088,31 @@ def main(argv: list[str] | None = None) -> int:
             latest_progress_box["roi_summary"] = active_runner_box["runner"].progress.get_roi_summary()
             latest_progress_box["all_time_roi_summary"] = active_runner_box["runner"].brain.get_all_time_roi_summary()
         if hud is not None:
-            enemy_txt = (
-                active_runner_box["runner"].last_enemy_summary
-                if active_runner_box.get("runner") is not None
-                else ""
+            r_obj = active_runner_box.get("runner")
+            enemy_txt = r_obj.last_enemy_summary if r_obj is not None else ""
+            learn_txt = getattr(r_obj, "_last_learning_summary", "") if r_obj is not None else ""
+            hud.update_progress(
+                runs,
+                refills,
+                action_label,
+                progress=progress,
+                enemy_summary=enemy_txt,
+                learning_summary=learn_txt,
             )
-            hud.update_progress(runs, refills, action_label, progress=progress, enemy_summary=enemy_txt)
+            if use_cdp and cdp_session is not None:
+                try:
+                    snap_fn = getattr(cdp_session, "get_amf_snapshot", None)
+                    if callable(snap_fn):
+                        amf_s = snap_fn()
+                        if amf_s and amf_s.skill_loadout:
+                            sl = amf_s.skill_loadout
+                            hud.update_equipped_skills(
+                                tuple(sl.equipped_skill_ids or ()),
+                                tuple(sl.bloodline_skill_ids or ()),
+                                tuple(sl.senjutsu_skill_ids or ()),
+                            )
+                except Exception:
+                    pass
         if web_server is not None:
             web_server.update_progress(runs, refills, action_label)
 
