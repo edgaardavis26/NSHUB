@@ -10,15 +10,22 @@ from typing import Sequence
 import cv2
 import numpy as np
 
+from bot.village_popups import estimate_village_canvas_bounds
+
 # Exact 960x550 stage geometry extracted from 179_mission_171.swf (Mission_171_NM / NinjaMindBase)
 STAGE_W_REF = 960.0
 STAGE_H_REF = 550.0
 
-# Left cream parchment scroll (DefineShape cid 27)
+# Left cream parchment scroll (DefineShape cid 27 outer vs live inner cream bounds)
 LEFT_SCROLL_X0_REL = 49.9
 LEFT_SCROLL_Y0_REL = 40.5
 LEFT_SCROLL_W_REF = 412.7
 LEFT_SCROLL_H_REF = 326.9
+
+LEFT_SCROLL_INNER_X0_REL = 59.0
+LEFT_SCROLL_INNER_Y0_REL = 50.0
+LEFT_SCROLL_INNER_W_REF = 394.0
+LEFT_SCROLL_INNER_H_REF = 312.0
 
 # Right wooden history panel (DefineShape cid 28): (534.9, 1.5, 939.8, 549.5)
 WOOD_PANEL_BOX_REL = (555.0, 35.0, 915.0, 520.0)
@@ -34,6 +41,7 @@ RUNE_BTN_CENTERS_REL: tuple[tuple[float, float], ...] = (
 )
 RUNE_TRAY_BOX_REL = (25.0, 446.0, 487.0, 514.0)
 CLEAR_BTN_CENTER_REL = (452.9, 359.9)
+CLEAR_BTN_REAL_CENTER_REL = (430.0, 334.0)
 
 # Intersection center of sealMc.sealBtnMc.btnMc across all 4 seal groups (levels 2, 3, 4, 5)
 SEAL_SUBMIT_CENTER_REL = (248.0, 180.5)
@@ -49,6 +57,9 @@ SEAL_SOCKET_CENTERS_BY_LEVEL: dict[int, tuple[tuple[float, float], ...]] = {
 # History row badges (history_1 .. history_10, vertical pitch 44.4 px)
 HISTORY_GREEN_BOX0_REL = (599.2, 66.3, 623.6, 91.0)
 HISTORY_YELLOW_BOX0_REL = (641.4, 66.3, 665.7, 91.0)
+HISTORY_GREEN_REAL_BOX0_REL = (600.0, 70.0, 636.0, 106.0)
+HISTORY_YELLOW_REAL_BOX0_REL = (642.0, 70.0, 678.0, 106.0)
+HISTORY_SLOTS_REAL_X_REL = (678.0, 890.0)
 HISTORY_ROW_DY_REL = 44.4
 HISTORY_MAX_ROWS = 10
 
@@ -63,6 +74,7 @@ class SealHistoryRowBoxes:
 
     green_box: tuple[int, int, int, int]
     yellow_box: tuple[int, int, int, int]
+    rune_slots_box: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +101,22 @@ class SealSolverAction:
     click_point: tuple[int, int] | None
     description: str
     wait_seconds: float = 0.08
+
+
+@dataclass(frozen=True)
+class KekkaiSignpostTarget:
+    """Detected wooden signpost arrow portal destination on a Kekkai mission map."""
+
+    side: str  # "left" | "right"
+    click_point: tuple[int, int]
+    box: tuple[int, int, int, int]
+
+
+def estimate_kekkai_stage_bounds(frame_bgr: np.ndarray) -> tuple[int, int, int, int]:
+    """Return the 960x550 Flash stage rect (x0, y0, w, h) strictly above the Friend Bar."""
+    cx0, cy0, cw, ch = estimate_village_canvas_bounds(frame_bgr)
+    stage_h = min(ch, max(180, int(round(cw * STAGE_H_REF / STAGE_W_REF))))
+    return (cx0, cy0, cw, stage_h)
 
 
 def generate_seal_universe(level: int, choose: int = 6) -> list[tuple[int, ...]]:
@@ -221,8 +249,8 @@ def _detect_seal_level_on_parchment(
 ) -> int:
     """Detect whether the displayed Kekkai seal has 2, 3, 4, or 5 rune sockets."""
     fh, fw = frame_bgr.shape[:2]
-    rad_x = max(5, int(round(12.0 * scale_x)))
-    rad_y = max(5, int(round(12.0 * scale_y)))
+    rad_x = max(8, int(round(24.0 * scale_x)))
+    rad_y = max(8, int(round(24.0 * scale_y)))
 
     def _non_cream_score(rx: float, ry: float) -> float:
         fx, fy = _stage_to_frame_xy(rx, ry, stage_x0, stage_y0, scale_x, scale_y)
@@ -275,13 +303,17 @@ def detect_kekkai_seal_board(
         return None
 
     cream = _is_seal_cream_mask(frame_bgr)
-    left_limit = max(60, int(round(fw * 0.60)))
-    left_cream = cream[:, :left_limit]
+    is_tall_uncropped = fh >= int(round(min(fw, 960) * 1.15))
+    ref_w = min(fw, 960) if is_tall_uncropped else fw
+    ref_h = max(180, int(round(ref_w * STAGE_H_REF / STAGE_W_REF))) if is_tall_uncropped else fh
+    x_off = max(0, (fw - ref_w) // 2) if is_tall_uncropped else 0
+    left_limit = min(fw, x_off + max(60, int(round(ref_w * 0.60))))
+    left_cream = cream[:, x_off:left_limit]
 
     row_counts = left_cream.sum(axis=1)
-    row_thresh = max(28, int(round(fw * 0.05)))
+    row_thresh = max(28, int(round(ref_w * 0.05)))
     active_rows = np.where(row_counts >= row_thresh)[0]
-    row_runs = _find_contiguous_runs(active_rows, max_gap=max(18, int(round(fh * 0.06))))
+    row_runs = _find_contiguous_runs(active_rows, max_gap=max(18, int(round(ref_h * 0.06))))
     if not row_runs:
         return None
 
@@ -289,20 +321,20 @@ def detect_kekkai_seal_board(
     best_score = -1.0
     for y0, y1 in row_runs:
         rh = y1 - y0 + 1
-        if rh < int(fh * 0.32):
+        if rh < int(ref_h * 0.32):
             continue
         col_counts = left_cream[y0 : y1 + 1, :].sum(axis=0)
         col_thresh = max(18, int(round(rh * 0.12)))
         active_cols = np.where(col_counts >= col_thresh)[0]
-        col_runs = _find_contiguous_runs(active_cols, max_gap=max(20, int(round(fw * 0.05))))
+        col_runs = _find_contiguous_runs(active_cols, max_gap=max(20, int(round(ref_w * 0.05))))
         if not col_runs:
             continue
         cx0, cx1 = max(col_runs, key=lambda r: r[1] - r[0])
         rw = cx1 - cx0 + 1
-        if rw < int(fw * 0.25):
+        if rw < int(ref_w * 0.25):
             continue
         aspect = rw / float(max(1, rh))
-        center_frac_x = (cx0 + rw * 0.5) / float(fw)
+        center_frac_x = (cx0 + rw * 0.5) / float(ref_w)
         if not (1.02 <= aspect <= 1.56):
             continue
         if center_frac_x >= 0.45:
@@ -313,44 +345,108 @@ def detect_kekkai_seal_board(
         score = float(rw * rh) * cream_density
         if score > best_score:
             best_score = score
-            best_box = (cx0, y0, rw, rh)
+            best_box = (x_off + cx0, y0, rw, rh)
 
     if best_box is None:
         return None
 
     sx, sy, sw, sh = best_box
-    scale_x = sw / LEFT_SCROLL_W_REF
-    scale_y = sh / LEFT_SCROLL_H_REF
-    if scale_x <= 0.0 or scale_y <= 0.0:
+    scale_x_r = sw / LEFT_SCROLL_INNER_W_REF
+    scale_y_r = sh / LEFT_SCROLL_INNER_H_REF
+    if scale_x_r <= 0.0 or scale_y_r <= 0.0:
         return None
-    if not (0.82 <= (scale_x / scale_y) <= 1.22):
+    if not (0.82 <= (scale_x_r / scale_y_r) <= 1.22):
         return None
+    stage_x0_r = sx - LEFT_SCROLL_INNER_X0_REL * scale_x_r
+    stage_y0_r = sy - LEFT_SCROLL_INNER_Y0_REL * scale_y_r
 
-    stage_x0 = sx - LEFT_SCROLL_X0_REL * scale_x
-    stage_y0 = sy - LEFT_SCROLL_Y0_REL * scale_y
+    scale_x_s = sw / LEFT_SCROLL_W_REF
+    scale_y_s = sh / LEFT_SCROLL_H_REF
+    stage_x0_s = sx - LEFT_SCROLL_X0_REL * scale_x_s
+    stage_y0_s = sy - LEFT_SCROLL_Y0_REL * scale_y_s
 
-    # Verify right wooden history board (warm dark brown wood tones, very low cream fraction)
-    wx0, wy0, wx1, wy1 = _stage_to_frame_box(
+    # Check whether right history panel is the live cream-parchment scroll OR synthetic brown wood board
+    wx0_r, wy0_r, wx1_r, wy1_r = _stage_to_frame_box(
         WOOD_PANEL_BOX_REL,
-        stage_x0,
-        stage_y0,
-        scale_x,
-        scale_y,
+        stage_x0_r,
+        stage_y0_r,
+        scale_x_r,
+        scale_y_r,
         fw,
         fh,
     )
-    if (wx1 - wx0) < 40 or (wy1 - wy0) < 80:
+    if (wx1_r - wx0_r) < 40 or (wy1_r - wy0_r) < 80:
         return None
-    wood_roi = frame_bgr[wy0:wy1, wx0:wx1]
-    wood_cream_frac = float(cream[wy0:wy1, wx0:wx1].mean())
-    if wood_cream_frac > 0.20:
-        return None
-    b_mean = float(wood_roi[:, :, 0].mean())
-    g_mean = float(wood_roi[:, :, 1].mean())
-    r_mean = float(wood_roi[:, :, 2].mean())
-    lum_mean = (b_mean + g_mean + r_mean) / 3.0
-    if not (22.0 <= lum_mean <= 185.0 and r_mean > g_mean + 3.0 and r_mean > b_mean + 8.0):
-        return None
+    wood_cream_frac_r = float(cream[wy0_r:wy1_r, wx0_r:wx1_r].mean())
+
+    is_real_cream_scroll = False
+    if wood_cream_frac_r >= 0.35:
+        bx0, by0, bx1, by1 = _stage_to_frame_box(
+            (585.0, 55.0, 650.0, 515.0),
+            stage_x0_r,
+            stage_y0_r,
+            scale_x_r,
+            scale_y_r,
+            fw,
+            fh,
+        )
+        badge_col = frame_bgr[by0:by1, bx0:bx1]
+        if badge_col.size > 0:
+            bg_b = badge_col[:, :, 0].astype(np.int16)
+            bg_g = badge_col[:, :, 1].astype(np.int16)
+            bg_r = badge_col[:, :, 2].astype(np.int16)
+            g_mask = ((bg_g >= 95) & ((bg_g - bg_r) >= 18) & ((bg_g - bg_b) >= 12)).astype(np.uint8)
+            n_badges, _lb, st_b, _cb = cv2.connectedComponentsWithStats(g_mask, connectivity=8)
+            min_badge_area = max(45, int(round(110.0 * scale_x_r * scale_y_r)))
+            green_orb_count = sum(1 for lid in range(1, n_badges) if int(st_b[lid, cv2.CC_STAT_AREA]) >= min_badge_area)
+            if green_orb_count >= 4:
+                is_real_cream_scroll = True
+
+        if not is_real_cream_scroll:
+            # Fallback for live right scroll with vertical wooden poles flanking left/right
+            pole_l = _stage_to_frame_box((538.0, 40.0, 576.0, 510.0), stage_x0_r, stage_y0_r, scale_x_r, scale_y_r, fw, fh)
+            pole_r = _stage_to_frame_box((898.0, 40.0, 940.0, 510.0), stage_x0_r, stage_y0_r, scale_x_r, scale_y_r, fw, fh)
+            lp = frame_bgr[pole_l[1] : pole_l[3], pole_l[0] : pole_l[2]]
+            rp = frame_bgr[pole_r[1] : pole_r[3], pole_r[0] : pole_r[2]]
+            if lp.size > 0 and rp.size > 0:
+                lp_ok = float(lp[:, :, 2].mean()) > float(lp[:, :, 1].mean()) + 12.0 > float(lp[:, :, 0].mean()) + 24.0
+                rp_ok = float(rp[:, :, 2].mean()) > float(rp[:, :, 1].mean()) + 12.0 > float(rp[:, :, 0].mean()) + 24.0
+                if lp_ok and rp_ok:
+                    is_real_cream_scroll = True
+        if not is_real_cream_scroll:
+            return None
+
+    if is_real_cream_scroll:
+        stage_x0, stage_y0, scale_x, scale_y = stage_x0_r, stage_y0_r, scale_x_r, scale_y_r
+        clear_rel = CLEAR_BTN_REAL_CENTER_REL
+        g_box0_rel = HISTORY_GREEN_REAL_BOX0_REL
+        y_box0_rel = HISTORY_YELLOW_REAL_BOX0_REL
+    else:
+        wx0, wy0, wx1, wy1 = _stage_to_frame_box(
+            WOOD_PANEL_BOX_REL,
+            stage_x0_s,
+            stage_y0_s,
+            scale_x_s,
+            scale_y_s,
+            fw,
+            fh,
+        )
+        if (wx1 - wx0) < 40 or (wy1 - wy0) < 80:
+            return None
+        wood_roi = frame_bgr[wy0:wy1, wx0:wx1]
+        wood_cream_frac = float(cream[wy0:wy1, wx0:wx1].mean())
+        if wood_cream_frac > 0.20:
+            return None
+        b_mean = float(wood_roi[:, :, 0].mean())
+        g_mean = float(wood_roi[:, :, 1].mean())
+        r_mean = float(wood_roi[:, :, 2].mean())
+        lum_mean = (b_mean + g_mean + r_mean) / 3.0
+        if not (22.0 <= lum_mean <= 185.0 and r_mean > g_mean + 3.0 and r_mean > b_mean + 8.0):
+            return None
+        stage_x0, stage_y0, scale_x, scale_y = stage_x0_s, stage_y0_s, scale_x_s, scale_y_s
+        clear_rel = CLEAR_BTN_CENTER_REL
+        g_box0_rel = HISTORY_GREEN_BOX0_REL
+        y_box0_rel = HISTORY_YELLOW_BOX0_REL
 
     # Verify bottom rune buttons tray exists & is non-uniform
     rx0, ry0, rx1, ry1 = _stage_to_frame_box(
@@ -392,8 +488,8 @@ def detect_kekkai_seal_board(
         scale_y,
     )
     clr_fx, clr_fy = _stage_to_frame_xy(
-        CLEAR_BTN_CENTER_REL[0],
-        CLEAR_BTN_CENTER_REL[1],
+        clear_rel[0],
+        clear_rel[1],
         stage_x0,
         stage_y0,
         scale_x,
@@ -404,12 +500,7 @@ def detect_kekkai_seal_board(
     for row_idx in range(HISTORY_MAX_ROWS):
         dy = row_idx * HISTORY_ROW_DY_REL
         g_box = _stage_to_frame_box(
-            (
-                HISTORY_GREEN_BOX0_REL[0],
-                HISTORY_GREEN_BOX0_REL[1] + dy,
-                HISTORY_GREEN_BOX0_REL[2],
-                HISTORY_GREEN_BOX0_REL[3] + dy,
-            ),
+            (g_box0_rel[0], g_box0_rel[1] + dy, g_box0_rel[2], g_box0_rel[3] + dy),
             stage_x0,
             stage_y0,
             scale_x,
@@ -418,12 +509,7 @@ def detect_kekkai_seal_board(
             fh,
         )
         y_box = _stage_to_frame_box(
-            (
-                HISTORY_YELLOW_BOX0_REL[0],
-                HISTORY_YELLOW_BOX0_REL[1] + dy,
-                HISTORY_YELLOW_BOX0_REL[2],
-                HISTORY_YELLOW_BOX0_REL[3] + dy,
-            ),
+            (y_box0_rel[0], y_box0_rel[1] + dy, y_box0_rel[2], y_box0_rel[3] + dy),
             stage_x0,
             stage_y0,
             scale_x,
@@ -431,7 +517,23 @@ def detect_kekkai_seal_board(
             fw,
             fh,
         )
-        history_rows.append(SealHistoryRowBoxes(green_box=g_box, yellow_box=y_box))
+        slots_box: tuple[int, int, int, int] | None = None
+        if is_real_cream_scroll:
+            slots_box = _stage_to_frame_box(
+                (
+                    HISTORY_SLOTS_REAL_X_REL[0],
+                    y_box0_rel[1] + dy,
+                    HISTORY_SLOTS_REAL_X_REL[1],
+                    y_box0_rel[3] + dy,
+                ),
+                stage_x0,
+                stage_y0,
+                scale_x,
+                scale_y,
+                fw,
+                fh,
+            )
+        history_rows.append(SealHistoryRowBoxes(green_box=g_box, yellow_box=y_box, rune_slots_box=slots_box))
 
     return KekkaiSealBoard(
         stage_x0=stage_x0,
@@ -447,6 +549,336 @@ def detect_kekkai_seal_board(
     )
 
 
+def _is_kekkai_open_scroll_or_board(frame_bgr: np.ndarray, sx0: int, sy0: int, sw: int, sh: int) -> bool:
+    if detect_kekkai_seal_board(frame_bgr) is not None:
+        return True
+    stage_roi = frame_bgr[sy0 : sy0 + sh, sx0 : sx0 + sw]
+    if stage_roi.size == 0:
+        return True
+    if float(_is_seal_cream_mask(stage_roi).mean()) > 0.35:
+        return True
+    sb = stage_roi[:, :, 0]
+    sg = stage_roi[:, :, 1]
+    sr = stage_roi[:, :, 2]
+    white_frac = float(((sr >= 210) & (sg >= 210) & (sb >= 210)).mean())
+    return white_frac > 0.25
+
+
+def is_kekkai_seals_hud_visible(frame_bgr: np.ndarray) -> bool:
+    """Return True if the top-center 'Seals: X / 2' header is visible on a Kekkai mission map."""
+    if frame_bgr is None or frame_bgr.ndim != 3:
+        return False
+    fh, fw = frame_bgr.shape[:2]
+    if fh < 180 or fw < 320:
+        return False
+    sx0, sy0, sw, sh = estimate_kekkai_stage_bounds(frame_bgr)
+    if _is_kekkai_open_scroll_or_board(frame_bgr, sx0, sy0, sw, sh):
+        return False
+    scale = sw / STAGE_W_REF
+    hx0 = max(0, sx0 + int(round(sw * 0.36)))
+    hx1 = min(fw, sx0 + int(round(sw * 0.64)))
+    hy0 = max(0, sy0 + int(round(sh * 0.01)))
+    hy1 = min(fh, sy0 + int(round(sh * 0.10)))
+    if hx1 <= hx0 + 40 or hy1 <= hy0 + 12:
+        return False
+
+    top_roi = frame_bgr[hy0:hy1, hx0:hx1]
+    b = top_roi[:, :, 0].astype(np.int16)
+    g = top_roi[:, :, 1].astype(np.int16)
+    r = top_roi[:, :, 2].astype(np.int16)
+
+    bg_frac = float(((r <= 155) & (g <= 165) & (b <= 165)).mean())
+    if bg_frac < 0.55:
+        return False
+
+    white_mask = (r >= 210) & (g >= 210) & (b >= 210) & (np.abs(r - b) <= 28)
+    white_count = int(white_mask.sum())
+    if not (int(round(220 * scale * scale)) <= white_count <= int(round(3800 * scale * scale))):
+        return False
+
+    ys, xs = np.where(white_mask)
+    if len(xs) == 0:
+        return False
+    bw = int(xs.max() - xs.min() + 1)
+    bh = int(ys.max() - ys.min() + 1)
+    if not (int(round(75 * scale)) <= bw <= int(round(240 * scale))):
+        return False
+    if not (int(round(10 * scale)) <= bh <= int(round(44 * scale))):
+        return False
+    return (bw / float(max(1, bh))) >= 2.8
+
+
+def detect_kekkai_floor_seal(
+    frame_bgr: np.ndarray,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[int, int, tuple[int, int, int, int]] | None:
+    """Detect the glowing red-lined + cream-oval Kekkai Seal on the forest floor."""
+    if frame_bgr is None or frame_bgr.ndim != 3:
+        return None
+    fh, fw = frame_bgr.shape[:2]
+    if fh < 180 or fw < 320:
+        return None
+    sx0, sy0, sw, sh = estimate_kekkai_stage_bounds(frame_bgr)
+    if _is_kekkai_open_scroll_or_board(frame_bgr, sx0, sy0, sw, sh):
+        return None
+
+    scale = sw / STAGE_W_REF
+    rx0 = max(0, sx0 + int(round(sw * 0.04)))
+    rx1 = min(fw, sx0 + int(round(sw * 0.96)))
+    ry0 = max(0, sy0 + int(round(sh * 0.22)))
+    ry1 = min(fh, sy0 + int(round(sh * 0.88)))
+    if rx1 <= rx0 + 60 or ry1 <= ry0 + 40:
+        return None
+
+    play = frame_bgr[ry0:ry1, rx0:rx1]
+    pb = play[:, :, 0].astype(np.int16)
+    pg = play[:, :, 1].astype(np.int16)
+    pr = play[:, :, 2].astype(np.int16)
+
+    red_mask = ((pr >= 150) & (pg <= 110) & (pb <= 110) & ((pr - pg) >= 65) & ((pr - pb) >= 65)).astype(np.uint8) * 255
+    kh = max(11, int(round(21.0 * scale)))
+    kw = max(13, int(round(25.0 * scale)))
+    dil = cv2.dilate(red_mask, np.ones((kh, kw), dtype=np.uint8))
+
+    num_lbl, _lbl, stats, _cents = cv2.connectedComponentsWithStats(dil, connectivity=8)
+    best_score = -1.0
+    best_result: tuple[int, int, tuple[int, int, int, int]] | None = None
+    min_raw_red = max(110, int(round(140.0 * scale * scale)))
+
+    for lid in range(1, num_lbl):
+        bx = int(stats[lid, cv2.CC_STAT_LEFT])
+        by = int(stats[lid, cv2.CC_STAT_TOP])
+        bw = int(stats[lid, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
+        if not (int(round(95 * scale)) <= bw <= int(round(360 * scale))):
+            continue
+        if not (int(round(55 * scale)) <= bh <= int(round(220 * scale))):
+            continue
+        aspect = bw / float(max(1, bh))
+        if not (1.05 <= aspect <= 3.0):
+            continue
+        raw_red = int((red_mask[by : by + bh, bx : bx + bw] > 0).sum())
+        if raw_red < min_raw_red:
+            continue
+        red_density = raw_red / float(max(1, bw * bh))
+        if red_density > 0.16:
+            continue
+        sub = play[by : by + bh, bx : bx + bw]
+        sb = sub[:, :, 0].astype(np.int16)
+        sg = sub[:, :, 1].astype(np.int16)
+        sr = sub[:, :, 2].astype(np.int16)
+        cream_frac = float(((sr >= 195) & (sg >= 180) & (sb >= 150) & ((sr - sb) <= 65)).mean())
+        if not (0.11 <= cream_frac <= 0.78):
+            continue
+        score = float(raw_red) * cream_frac
+        if score > best_score:
+            best_score = score
+            gx = rx0 + bx
+            gy = ry0 + by
+            cx = offset_x + gx + bw // 2
+            cy = offset_y + gy + bh // 2
+            best_result = (cx, cy, (offset_x + gx, offset_y + gy, bw, bh))
+
+    return best_result
+
+
+def detect_kekkai_map_signpost(
+    frame_bgr: np.ndarray,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    *,
+    attempt: int = 0,
+    prefer_side: str | None = None,
+) -> KekkaiSignpostTarget | None:
+    """Detect the wooden signpost arrow marking the map transition portal on Kekkai maps."""
+    if frame_bgr is None or frame_bgr.ndim != 3:
+        return None
+    fh, fw = frame_bgr.shape[:2]
+    if fh < 180 or fw < 320:
+        return None
+    sx0, sy0, sw, sh = estimate_kekkai_stage_bounds(frame_bgr)
+    if _is_kekkai_open_scroll_or_board(frame_bgr, sx0, sy0, sw, sh):
+        return None
+
+    scale = sw / STAGE_W_REF
+    stage = frame_bgr[sy0 : sy0 + sh, sx0 : sx0 + sw]
+    if stage.size == 0:
+        return None
+
+    b = stage[:, :, 0].astype(np.int16)
+    g = stage[:, :, 1].astype(np.int16)
+    r = stage[:, :, 2].astype(np.int16)
+    wood = (
+        (r >= 95)
+        & (r <= 205)
+        & (g >= 50)
+        & (g <= 145)
+        & (b >= 15)
+        & (b <= 85)
+        & ((r - g) >= 18)
+        & ((g - b) >= 18)
+    )
+    # Exclude top-left player HUD and bottom border/XP strip
+    wood[: int(round(sh * 0.18)), : int(round(sw * 0.34))] = False
+    wood[int(round(sh * 0.88)) :, :] = False
+
+    num_lbl, _lbl, stats, _cents = cv2.connectedComponentsWithStats(wood.astype(np.uint8), connectivity=8)
+    min_area = max(300, int(round(450.0 * scale * scale)))
+    candidates: list[tuple[float, str, int, int, int, int]] = []
+
+    for lid in range(1, num_lbl):
+        area = int(stats[lid, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        bx = int(stats[lid, cv2.CC_STAT_LEFT])
+        by = int(stats[lid, cv2.CC_STAT_TOP])
+        bw = int(stats[lid, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
+        if not (int(round(32 * scale)) <= bw <= int(round(140 * scale))):
+            continue
+        if not (int(round(38 * scale)) <= bh <= int(round(150 * scale))):
+            continue
+        cx_rel = bx + bw * 0.5
+        if cx_rel >= sw * 0.70:
+            side = "right"
+        elif cx_rel <= sw * 0.30:
+            side = "left"
+        else:
+            continue
+        side_bonus = 100000.0 if (prefer_side is not None and side == prefer_side) else 0.0
+        candidates.append((side_bonus + float(area), side, bx, by, bw, bh))
+
+    if not candidates:
+        return None
+
+    _score, side, bx, by, bw, bh = max(candidates, key=lambda item: item[0])
+    sign_x0 = sx0 + bx
+    sign_y0 = sy0 + by
+    sign_x1 = sign_x0 + bw
+    sign_y1 = sign_y0 + bh
+
+    idx = int(attempt) % 4
+    if side == "right":
+        base_x = min(sx0 + sw - int(round(16 * scale)), sign_x1 + int(round(22 * scale)))
+        base_y = min(sy0 + sh - int(round(36 * scale)), sign_y1 + int(round(36 * scale)))
+        jitter_tbl = ((0, 0), (-12, 24), (6, -12), (-24, 40))
+    else:
+        base_x = max(sx0 + int(round(16 * scale)), sign_x0 - int(round(22 * scale)))
+        base_y = min(sy0 + sh - int(round(36 * scale)), sign_y1 + int(round(36 * scale)))
+        jitter_tbl = ((0, 0), (12, 24), (-6, -12), (24, 40))
+
+    jx, jy = jitter_tbl[idx]
+    wx = max(sx0 + int(round(12 * scale)), min(sx0 + sw - int(round(12 * scale)), base_x + int(round(jx * scale))))
+    wy = max(sy0 + int(round(90 * scale)), min(sy0 + sh - int(round(28 * scale)), base_y + int(round(jy * scale))))
+    return KekkaiSignpostTarget(
+        side=side,
+        click_point=(offset_x + wx, offset_y + wy),
+        box=(offset_x + sign_x0, offset_y + sign_y0, bw, bh),
+    )
+
+
+def detect_kekkai_popup_ok(
+    frame_bgr: np.ndarray,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[int, int, tuple[int, int, int, int]] | None:
+    """Detect the green checkmark OK button on a centered wooden Kekkai modal popup."""
+    if frame_bgr is None or frame_bgr.ndim != 3:
+        return None
+    fh, fw = frame_bgr.shape[:2]
+    if fh < 180 or fw < 320:
+        return None
+    sx0, sy0, sw, sh = estimate_kekkai_stage_bounds(frame_bgr)
+    scale = sw / STAGE_W_REF
+    rx0 = max(0, sx0 + int(round(sw * 0.18)))
+    rx1 = min(fw, sx0 + int(round(sw * 0.82)))
+    ry0 = max(0, sy0 + int(round(sh * 0.20)))
+    ry1 = min(fh, sy0 + int(round(sh * 0.78)))
+    if rx1 <= rx0 + 80 or ry1 <= ry0 + 60:
+        return None
+
+    roi = frame_bgr[ry0:ry1, rx0:rx1]
+    b = roi[:, :, 0].astype(np.int16)
+    g = roi[:, :, 1].astype(np.int16)
+    r = roi[:, :, 2].astype(np.int16)
+    wood = (
+        (r >= 85)
+        & (r <= 185)
+        & (g >= 45)
+        & (g <= 125)
+        & (b >= 8)
+        & (b <= 72)
+        & ((r - g) >= 22)
+        & ((g - b) >= 22)
+    ).astype(np.uint8)
+    n_lbl, _lbl, stats, _cents = cv2.connectedComponentsWithStats(wood, connectivity=8)
+    best_wood: tuple[int, int, int, int, int] | None = None
+    for lid in range(1, n_lbl):
+        bx = int(stats[lid, cv2.CC_STAT_LEFT])
+        by = int(stats[lid, cv2.CC_STAT_TOP])
+        bw = int(stats[lid, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lid, cv2.CC_STAT_AREA])
+        if not (int(round(340 * scale)) <= bw <= int(round(660 * scale))):
+            continue
+        if not (int(round(140 * scale)) <= bh <= int(round(320 * scale))):
+            continue
+        if (area / float(max(1, bw * bh))) < 0.55:
+            continue
+        cx_rel = (rx0 + bx + bw * 0.5 - sx0) / float(max(1, sw))
+        if not (0.38 <= cx_rel <= 0.62):
+            continue
+        if best_wood is None or area > best_wood[4]:
+            best_wood = (bx, by, bw, bh, area)
+    if best_wood is None:
+        return None
+
+    bx, by, bw, bh, _area = best_wood
+    gx0 = rx0 + bx + int(round(bw * 0.30))
+    gx1 = rx0 + bx + int(round(bw * 0.70))
+    gy0 = ry0 + by + int(round(bh * 0.55))
+    gy1 = min(fh, ry0 + by + int(round(bh * 0.98)))
+    if gx1 <= gx0 + 20 or gy1 <= gy0 + 20:
+        return None
+
+    btn_roi = frame_bgr[gy0:gy1, gx0:gx1]
+    bb = btn_roi[:, :, 0].astype(np.int16)
+    bg = btn_roi[:, :, 1].astype(np.int16)
+    br = btn_roi[:, :, 2].astype(np.int16)
+    green = ((bg >= 115) & ((bg - br) >= 35) & ((bg - bb) >= 30)).astype(np.uint8) * 255
+    k = max(5, int(round(7.0 * scale)))
+    dil = cv2.dilate(green, np.ones((k, k), dtype=np.uint8))
+
+    ng, _lg, st_g, _cg = cv2.connectedComponentsWithStats(dil, connectivity=8)
+    min_raw_green = max(220, int(round(300.0 * scale * scale)))
+    best_btn: tuple[int, int, int, int, int] | None = None
+    for lid in range(1, ng):
+        tx = int(st_g[lid, cv2.CC_STAT_LEFT])
+        ty = int(st_g[lid, cv2.CC_STAT_TOP])
+        tw = int(st_g[lid, cv2.CC_STAT_WIDTH])
+        th = int(st_g[lid, cv2.CC_STAT_HEIGHT])
+        if not (int(round(24 * scale)) <= tw <= int(round(68 * scale))):
+            continue
+        if not (int(round(24 * scale)) <= th <= int(round(68 * scale))):
+            continue
+        aspect = tw / float(max(1, th))
+        if not (0.65 <= aspect <= 1.55):
+            continue
+        raw_g = int((green[ty : ty + th, tx : tx + tw] > 0).sum())
+        if raw_g < min_raw_green:
+            continue
+        if best_btn is None or raw_g > best_btn[4]:
+            best_btn = (tx, ty, tw, th, raw_g)
+
+    if best_btn is None:
+        return None
+    tx, ty, tw, th, _raw_g = best_btn
+    cx = offset_x + gx0 + tx + tw // 2
+    cy = offset_y + gy0 + ty + th // 2
+    return (cx, cy, (offset_x + gx0 + tx, offset_y + gy0 + ty, tw, th))
+
+
 def _crop_box(frame_bgr: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray:
     fh, fw = frame_bgr.shape[:2]
     x0 = max(0, min(fw - 1, box[0]))
@@ -457,7 +889,7 @@ def _crop_box(frame_bgr: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarr
 
 
 def is_seal_history_row_active(frame_bgr: np.ndarray, row_boxes: SealHistoryRowBoxes) -> bool:
-    """Return True if history_k displays visible greenNotice & yellowNotice badges."""
+    """Return True if history_k displays visible greenNotice & yellowNotice badges (and submitted runes on cream scroll)."""
     g_crop = _crop_box(frame_bgr, row_boxes.green_box)
     y_crop = _crop_box(frame_bgr, row_boxes.yellow_box)
     if g_crop.size == 0 or y_crop.size == 0:
@@ -473,7 +905,18 @@ def is_seal_history_row_active(frame_bgr: np.ndarray, row_boxes: SealHistoryRowB
     yr = y_crop[:, :, 2].astype(np.int16)
     yellow_frac = float(((yr >= 145) & (yg >= 110) & ((yr - yb) >= 35)).mean())
 
-    return green_frac >= 0.16 and yellow_frac >= 0.16
+    if green_frac < 0.14 or yellow_frac < 0.14:
+        return False
+
+    if row_boxes.rune_slots_box is not None:
+        slot_crop = _crop_box(frame_bgr, row_boxes.rune_slots_box)
+        if slot_crop.size == 0:
+            return False
+        upper = slot_crop[: max(1, int(round(slot_crop.shape[0] * 0.72))), :]
+        if float((~_is_seal_cream_mask(upper)).mean()) < 0.09:
+            return False
+
+    return True
 
 
 def _normalize_glyph_mask(binary_mask: np.ndarray) -> np.ndarray | None:
@@ -529,6 +972,8 @@ def _build_digit_templates() -> dict[int, list[np.ndarray]]:
             Path(r"C:\Windows\Fonts\verdanab.ttf"),
             Path(r"C:\Windows\Fonts\arial.ttf"),
             Path(r"C:\Windows\Fonts\arialbd.ttf"),
+            Path(r"C:\Windows\Fonts\timesbd.ttf"),
+            Path(r"C:\Windows\Fonts\georgiab.ttf"),
         ]
         for fpath in font_candidates:
             if not fpath.is_file():
@@ -551,20 +996,67 @@ def _build_digit_templates() -> dict[int, list[np.ndarray]]:
 
 
 def _extract_badge_digit_mask(crop_bgr: np.ndarray) -> np.ndarray | None:
-    """Segment the dark centered integer glyph inside a greenNotice or yellowNotice badge."""
+    """Segment the centered integer glyph (black-in-white-halo, white, or dark) inside a notice badge."""
     if crop_bgr is None or crop_bgr.size == 0 or crop_bgr.ndim != 3:
         return None
     h, w = crop_bgr.shape[:2]
     if h < 8 or w < 8:
         return None
 
-    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-    # Keep inner disk (radius <= 0.74 * R) to cleanly strip the circular black outer stroke
     cy = (h - 1) * 0.5
     cx = (w - 1) * 0.5
-    rad = min(h, w) * 0.5 * 0.74
     yy, xx = np.ogrid[:h, :w]
-    inner_disk = ((yy - cy) ** 2 + (xx - cx) ** 2) <= (rad * rad)
+
+    rad_core = min(h, w) * 0.5 * 0.74
+    core_disk = ((yy - cy) ** 2 + (xx - cx) ** 2) <= (rad_core * rad_core)
+    b_ch = crop_bgr[:, :, 0].astype(np.int16)
+    g_ch = crop_bgr[:, :, 1].astype(np.int16)
+    r_ch = crop_bgr[:, :, 2].astype(np.int16)
+    mn = np.minimum(np.minimum(b_ch, g_ch), r_ch)
+    mx = np.maximum(np.maximum(b_ch, g_ch), r_ch)
+
+    # 1. Priority 1: Live Ninja Saga badge (neutral black digit stroke surrounded by white glow halo)
+    if core_disk.any():
+        white_halo_seed = (mn >= 165) & ((mx - mn) <= 55) & core_disk
+        if int(white_halo_seed.sum()) >= 15:
+            halo = cv2.dilate(white_halo_seed.astype(np.uint8) * 255, np.ones((7, 7), dtype=np.uint8)) > 0
+            fg_halo = ((mx <= 95) & ((mx - mn) <= 45) & halo & core_disk).astype(np.uint8) * 255
+            nl_h, lbl_h, st_h, cent_h = cv2.connectedComponentsWithStats(fg_halo, connectivity=8)
+            min_h_area = max(6, int(round((h * w) * 0.005)))
+            clean_halo = np.zeros_like(fg_halo)
+            for lid in range(1, nl_h):
+                if int(st_h[lid, cv2.CC_STAT_AREA]) >= min_h_area and (h * 0.18 <= float(cent_h[lid][1]) <= h * 0.88):
+                    clean_halo[lbl_h == lid] = 255
+            norm_halo = _normalize_glyph_mask(clean_halo)
+            if norm_halo is not None:
+                return norm_halo
+
+    # 2. Priority 2: Solid white glyph without dark core (e.g. synthetic white-on-orb renders)
+    rad_w = min(h, w) * 0.5 * 0.78
+    white_disk = ((yy - cy) ** 2 + (xx - cx) ** 2) <= (rad_w * rad_w)
+    if white_disk.any():
+        wf = ((mn >= 175) & ((mx - mn) <= 45) & white_disk).astype(np.uint8) * 255
+        nl_w, lbl_w, st_w, cent_w = cv2.connectedComponentsWithStats(wf, connectivity=8)
+        min_w_area = max(10, int(round((h * w) * 0.01)))
+        best_lid = -1
+        best_a = 0
+        for lid in range(1, nl_w):
+            area = int(st_w[lid, cv2.CC_STAT_AREA])
+            cy_c = float(cent_w[lid][1])
+            if area >= min_w_area and (h * 0.26 <= cy_c <= h * 0.86):
+                if area > best_a:
+                    best_a = area
+                    best_lid = lid
+        if best_lid > 0:
+            clean_w = np.zeros_like(wf)
+            clean_w[lbl_w == best_lid] = 255
+            norm_w = _normalize_glyph_mask(clean_w)
+            if norm_w is not None:
+                return norm_w
+
+    # 3. Priority 3: Dark centered integer glyph on flat/bright circle
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    inner_disk = core_disk
     if not inner_disk.any():
         return None
 
@@ -652,7 +1144,9 @@ class KekkaiSealSolver:
     last_board_seen_at: float = 0.0
     last_click_at: float = 0.0
     solved: bool = False
+    solved_at: float = 0.0
     retry_submit_count: int = 0
+    needs_clear: bool = False
 
     def reset(self) -> None:
         self.level = 3
@@ -666,13 +1160,23 @@ class KekkaiSealSolver:
         self.last_board_seen_at = 0.0
         self.last_click_at = 0.0
         self.solved = False
+        self.solved_at = 0.0
         self.retry_submit_count = 0
+        self.needs_clear = False
+
+    def mark_popup_dismissed(self, now: float) -> None:
+        """Preserve Mastermind state across an interruption popup and Clear stale runes next."""
+        self.last_board_seen_at = now
+        self.pending_clicks.clear()
+        self.needs_clear = True
+        if self.waiting_for_row is not None:
+            self.wait_started_at = now
 
     def _enqueue_guess(self, guess: tuple[int, ...], board: KekkaiSealBoard, *, clear_first: bool = False) -> None:
         self.pending_clicks.clear()
         if clear_first:
             self.pending_clicks.append(
-                ("click_clear", board.clear_center, "bersihkan rune segel (Clear)", 0.14)
+                ("click_clear", board.clear_center, "bersihkan rune segel (Clear)", 0.16)
             )
         attempt_no = len(self.history_guesses) + 1
         for slot_i, rune_num in enumerate(guess, start=1):
@@ -690,7 +1194,7 @@ class KekkaiSealSolver:
                 "click_submit",
                 board.seal_submit_center,
                 f"klik Segel Tengah submit tebakan {list(guess)}",
-                0.22,
+                0.65,
             )
         )
         self.history_guesses.append(guess)
@@ -803,15 +1307,44 @@ class KekkaiSealSolver:
             self.reset()
 
         if self.solved:
+            if self.solved_at > 0.0 and (now - self.solved_at) >= 3.5:
+                self.solved = False
+                self.solved_at = 0.0
+                tried = set(self.history_guesses)
+                remaining = [c for c in self.candidates if c not in tried]
+                if not remaining:
+                    remaining = [c for c in self.universe if c not in tried]
+                if not remaining:
+                    remaining = list(self.universe)
+                self.candidates = remaining
+                next_guess = choose_optimal_seal_guess(self.candidates, self.universe, is_first_guess=False)
+                self.waiting_for_row = completed_rows
+                self._enqueue_guess(next_guess, board, clear_first=True)
+                return self._pop_next_click(now)
             return SealSolverAction(
                 kind="wait_unlock",
                 click_point=None,
                 description="Segel Kekkai terbuka! Menunggu animasi selesai...",
-                wait_seconds=0.14,
+                wait_seconds=0.25,
             )
 
         if self.pending_clicks:
             return self._pop_next_click(now)
+
+        if self.needs_clear:
+            self.needs_clear = False
+            if self.waiting_for_row is not None and completed_rows <= self.waiting_for_row:
+                if len(self.history_guesses) > completed_rows:
+                    prev_g = self.history_guesses.pop()
+                    self._enqueue_guess(prev_g, board, clear_first=True)
+                    return self._pop_next_click(now)
+            self.last_click_at = now
+            return SealSolverAction(
+                kind="click_clear",
+                click_point=board.clear_center,
+                description="bersihkan rune segel setelah popup peringatan (Clear)",
+                wait_seconds=0.20,
+            )
 
         if self.waiting_for_row is not None:
             if completed_rows <= self.waiting_for_row:
@@ -822,9 +1355,11 @@ class KekkaiSealSolver:
                         description="Menunggu hasil cek Segel Kekkai...",
                         wait_seconds=0.10,
                     )
-                # Timeout waiting for row feedback: auto-recover
-                if completed_rows == 0 and self.level == 3:
-                    # 3 runes did not trigger submit -> seal actually requires 5 runes!
+                # Timeout waiting for row feedback: auto-recover safely
+                if completed_rows == 0 and self.level == 3 and (
+                    board.detected_level == 5 or (self.retry_submit_count >= 2 and (now - self.wait_started_at) >= 2.2)
+                ):
+                    # 3 runes confirmed not to submit -> seal actually requires 5 runes!
                     self.level = 5
                     self.universe = generate_seal_universe(5, self.choose)
                     self.candidates = list(self.universe)
@@ -832,6 +1367,7 @@ class KekkaiSealSolver:
                     self.recorded_feedback.clear()
                     first_5 = choose_optimal_seal_guess(self.candidates, self.universe, is_first_guess=True)
                     self.waiting_for_row = 0
+                    self.retry_submit_count = 0
                     self._enqueue_guess(first_5, board, clear_first=True)
                     return self._pop_next_click(now)
 
@@ -842,7 +1378,7 @@ class KekkaiSealSolver:
                         kind="click_submit",
                         click_point=board.seal_submit_center,
                         description="klik ulang Segel Tengah (retry submit)",
-                        wait_seconds=0.22,
+                        wait_seconds=0.45,
                     )
                 cur_guess = (
                     self.history_guesses[-1]
@@ -854,6 +1390,14 @@ class KekkaiSealSolver:
                 self.retry_submit_count = 0
                 self._enqueue_guess(cur_guess, board, clear_first=True)
                 return self._pop_next_click(now)
+
+            if self.wait_started_at > 0.0 and (now - self.wait_started_at) < 1.35:
+                return SealSolverAction(
+                    kind="wait_feedback",
+                    click_point=None,
+                    description="Menunggu animasi Segel Kekkai selesai...",
+                    wait_seconds=0.35,
+                )
 
             # New history row appeared! Read (green, yellow) feedback and compute next Mastermind move
             self.retry_submit_count = 0
@@ -868,17 +1412,18 @@ class KekkaiSealSolver:
 
             if g_cnt == self.level:
                 self.solved = True
+                self.solved_at = now
                 return SealSolverAction(
                     kind="wait_unlock",
                     click_point=None,
                     description=f"Segel Kekkai terbuka ({g_cnt} hijau)! Menunggu animasi...",
-                    wait_seconds=0.14,
+                    wait_seconds=0.25,
                 )
 
             self.candidates = next_cands
             next_guess = choose_optimal_seal_guess(self.candidates, self.universe, is_first_guess=False)
             self.waiting_for_row = completed_rows
-            self._enqueue_guess(next_guess, board, clear_first=False)
+            self._enqueue_guess(next_guess, board, clear_first=True)
             return self._pop_next_click(now)
 
         # Fresh Seal board detected -> initialize level & submit first optimal guess

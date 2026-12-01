@@ -13,21 +13,63 @@ import numpy as np
 
 from bot.combat_slots import BattleHudSnapshot, CombatDecision
 from bot.progress import FriendCard
+from bot.village_popups import estimate_village_canvas_bounds
 
 BRAIN_FILENAME = "nshub_brain.json"
 TEMPLATES_LOCAL_DIRNAME = "templates_local"
 SELF_HEAL_EXCLUDED_PREFIXES: tuple[str, ...] = ("npc_", "enemy_", "slot_", "char_slot_")
 
+_BOSS_NAME_KEYWORDS: tuple[str, ...] = (
+    "boss",
+    "king",
+    "lord",
+    "pumpkin",
+    "turkey",
+    "golem",
+    "dragon",
+    "giant",
+    "snake",
+    "orochi",
+    "kage",
+)
+
 
 @dataclass(frozen=True)
 class DetectedEnemyTarget:
-    """One detected battle enemy with its HP ratio and safe click point."""
+    """One detected battle enemy with its HP/CP ratios, estimated stats, and click point."""
 
     index: int
     hp_ratio: float
     bar_box: tuple[int, int, int, int]
     click_point: tuple[int, int]
     bar_width: int
+    cp_ratio: float | None = None
+    name: str = ""
+    level: int | None = None
+    est_max_hp: int | None = None
+    est_cur_hp: int | None = None
+    est_max_cp: int | None = None
+    est_cur_cp: int | None = None
+    cp_is_estimated: bool = True
+
+
+def estimate_enemy_base_hp_cp(
+    level: int | None,
+    *,
+    name: str = "",
+    bar_width: int = 128,
+) -> tuple[int | None, int | None]:
+    """Estimate baseline enemy Max HP and Max CP from level and enemy/boss class."""
+    if level is None or int(level) <= 0:
+        return None, None
+    lv = int(level)
+    base_hp = 60 + lv * 40
+    base_cp = 60 + lv * 40
+    low_name = (name or "").strip().lower()
+    is_boss = any(k in low_name for k in _BOSS_NAME_KEYWORDS) or bar_width >= 155
+    if is_boss:
+        base_hp = int(round(base_hp * 2.0))
+    return int(base_hp), int(base_cp)
 
 
 def detect_battle_enemies_with_hp(
@@ -36,15 +78,17 @@ def detect_battle_enemies_with_hp(
     offset_y: int = 0,
     *,
     max_enemies: int = 3,
+    enemy_hints: Mapping[int, tuple[str, int | None, int | None]] | Sequence[tuple[str, int | None, int | None]] | None = None,
 ) -> list[DetectedEnemyTarget]:
-    """Detect up to `max_enemies` active enemy HP bars & safe torso click targets on the right battle zone."""
+    """Detect up to `max_enemies` active enemy HP/CP bars & safe torso click targets on the right battle zone."""
     if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 120 or frame_bgr.shape[1] < 200:
         return []
     fh, fw = frame_bgr.shape[:2]
-    x0 = int(fw * 0.50)
-    x1 = int(fw * 0.96)
-    y0 = int(fh * 0.12)
-    y1 = int(fh * 0.72)
+    cx0, cy0, cw, ch = estimate_village_canvas_bounds(frame_bgr)
+    x0 = max(0, cx0 + int(cw * 0.50))
+    x1 = min(fw, cx0 + int(cw * 0.96))
+    y0 = max(0, cy0 + int(ch * 0.12))
+    y1 = min(fh, cy0 + int(ch * 0.58))
     roi = frame_bgr[y0:y1, x0:x1]
     if roi.size == 0:
         return []
@@ -53,12 +97,13 @@ def detect_battle_enemies_with_hp(
     g = roi[:, :, 1].astype(np.int16)
     r = roi[:, :, 2].astype(np.int16)
     red_mask = (r >= 135) & (r - g >= 55) & (r - b >= 70)
+    blue_mask = (b >= 135) & (b - r >= 55) & (g >= 60)
     dark_track = (r <= 58) & (g <= 58) & (b <= 58)
 
     work_red = red_mask.copy()
-    suppress_pad = max(26, int(fh * 0.055))
-    max_bar_h = max(14, int(fh * 0.03))
-    raw_hits: list[tuple[float, tuple[int, int, int, int], tuple[int, int], int]] = []
+    suppress_pad = max(26, int(ch * 0.055))
+    max_bar_h = max(14, int(ch * 0.03))
+    raw_hits: list[tuple[float, float | None, tuple[int, int, int, int], tuple[int, int], int]] = []
 
     for _ in range(max(1, max_enemies) * 3):
         if len(raw_hits) >= max_enemies:
@@ -131,28 +176,113 @@ def detect_battle_enemies_with_hp(
                     break
         total_w = max(filled_span, max_span, 70)
 
+        # Scan directly below the HP bar for an enemy CP blue bar if present
+        cp_ratio: float | None = None
+        cp_y0 = min(roi.shape[0], bar_bot + 1)
+        cp_y1 = min(roi.shape[0], bar_bot + 13)
+        cp_x1 = min(roi.shape[1], left_x + total_w + 4)
+        if cp_y1 > cp_y0 and cp_x1 > left_x + 8:
+            cp_sub = blue_mask[cp_y0:cp_y1, left_x:cp_x1]
+            cp_any_row = cp_sub.any(axis=0)
+            cp_xs = np.where(cp_any_row)[0]
+            if len(cp_xs) >= 8:
+                cp_span = int(cp_xs.max()) - int(cp_xs.min()) + 1
+                cp_ratio = max(0.0, min(1.0, float(cp_span) / float(total_w)))
+
         work_red[max(0, bar_top - suppress_pad) : min(roi.shape[0], bar_bot + suppress_pad + 1), :] = False
-        if filled_span < 8 or bar_h > max_bar_h or (total_w / float(max(1, bar_h))) < 3.0:
+        max_fill = max(175, int(cw * 0.19))
+        if filled_span < 8 or filled_span > max_fill or bar_h > max_bar_h or (total_w / float(max(1, bar_h))) < 3.0:
             continue
 
         hp_ratio = max(0.0, min(1.0, float(filled_span) / float(total_w)))
         abs_x = offset_x + x0 + left_x
         abs_y = offset_y + y0 + bar_top
         cx = abs_x + total_w // 2
-        cy = min(offset_y + int(fh * 0.68), abs_y + max(28, int(fh * 0.09)))
-        raw_hits.append((hp_ratio, (abs_x, abs_y, int(total_w), int(bar_h)), (int(cx), int(cy)), int(total_w)))
+        cy = min(offset_y + cy0 + int(ch * 0.68), abs_y + max(28, int(ch * 0.09)))
+        raw_hits.append((hp_ratio, cp_ratio, (abs_x, abs_y, int(total_w), int(bar_h)), (int(cx), int(cy)), int(total_w)))
 
-    raw_hits.sort(key=lambda item: (item[1][1], item[1][0]))
-    return [
-        DetectedEnemyTarget(
-            index=idx,
-            hp_ratio=hp_ratio,
-            bar_box=bar_box,
-            click_point=click_point,
-            bar_width=bar_width,
+    raw_hits.sort(key=lambda item: (item[2][1], item[2][0]))
+    out_targets: list[DetectedEnemyTarget] = []
+    for idx, (hp_ratio, cp_ratio, bar_box, click_point, bar_width) in enumerate(raw_hits, start=1):
+        hint: tuple[str, int | None, int | None] | None = None
+        if isinstance(enemy_hints, Mapping):
+            hint = enemy_hints.get(idx) or enemy_hints.get(0)
+        elif isinstance(enemy_hints, (list, tuple)) and len(enemy_hints) > 0:
+            hint = enemy_hints[idx - 1] if (idx - 1) < len(enemy_hints) else enemy_hints[0]
+
+        h_name = str(hint[0] or "").strip() if hint else ""
+        h_level = int(hint[1]) if (hint and hint[1] is not None) else None
+        h_cal_hp = int(hint[2]) if (hint and hint[2] is not None and int(hint[2]) > 0) else None
+        base_hp, base_cp = estimate_enemy_base_hp_cp(h_level, name=h_name, bar_width=bar_width)
+        est_max_hp = h_cal_hp if h_cal_hp is not None else base_hp
+        est_cur_hp = int(round(est_max_hp * hp_ratio)) if est_max_hp is not None else None
+        est_max_cp = base_cp
+        eff_cp_r = cp_ratio if cp_ratio is not None else 1.0
+        est_cur_cp = int(round(est_max_cp * eff_cp_r)) if est_max_cp is not None else None
+        out_targets.append(
+            DetectedEnemyTarget(
+                index=idx,
+                hp_ratio=hp_ratio,
+                bar_box=bar_box,
+                click_point=click_point,
+                bar_width=bar_width,
+                cp_ratio=cp_ratio,
+                name=h_name,
+                level=h_level,
+                est_max_hp=est_max_hp,
+                est_cur_hp=est_cur_hp,
+                est_max_cp=est_max_cp,
+                est_cur_cp=est_cur_cp,
+                cp_is_estimated=(cp_ratio is None),
+            )
         )
-        for idx, (hp_ratio, bar_box, click_point, bar_width) in enumerate(raw_hits, start=1)
-    ]
+    return out_targets
+
+
+def format_enemy_status_line(enemies: Sequence[DetectedEnemyTarget]) -> str:
+    """Format human-readable enemy HP & CP telemetry for HUD overlay and battle logs."""
+    if not enemies:
+        return ""
+    if len(enemies) == 1:
+        e = enemies[0]
+        title_parts: list[str] = []
+        if e.level is not None and e.level > 0:
+            title_parts.append(f"Lv{e.level}")
+        if e.name:
+            title_parts.append(e.name)
+        title = " ".join(title_parts) if title_parts else f"Musuh #{e.index}"
+        hp_pct = int(round(e.hp_ratio * 100))
+        if e.est_cur_hp is not None and e.est_max_hp is not None:
+            hp_str = f"HP ~{e.est_cur_hp:,}/{e.est_max_hp:,} ({hp_pct}%)"
+        else:
+            hp_str = f"HP {hp_pct}%"
+        if e.est_cur_cp is not None and e.est_max_cp is not None:
+            if e.cp_ratio is not None:
+                cp_pct = int(round(e.cp_ratio * 100))
+                cp_str = f"CP {e.est_cur_cp:,}/{e.est_max_cp:,} ({cp_pct}%)"
+            else:
+                cp_str = f"CP ~{e.est_max_cp:,} (est)"
+            return f"{title} · {hp_str} | {cp_str}"
+        if e.cp_ratio is not None:
+            return f"{title} · {hp_str} | CP {int(round(e.cp_ratio * 100))}%"
+        return f"{title} · {hp_str}"
+
+    parts: list[str] = []
+    for e in enemies[:3]:
+        tag = f"#{e.index}"
+        if e.level is not None and e.level > 0:
+            tag += f" Lv{e.level}"
+        if e.name:
+            tag += f" {e.name[:12]}"
+        hp_pct = int(round(e.hp_ratio * 100))
+        seg = f"{tag} {hp_pct}%"
+        if e.est_cur_hp is not None and e.est_max_hp is not None:
+            seg += f" (~{e.est_cur_hp:,}/{e.est_max_hp:,})"
+        if e.est_cur_cp is not None:
+            cp_tag = f"{int(round(e.cp_ratio * 100))}%" if e.cp_ratio is not None else "est"
+            seg += f" CP~{e.est_cur_cp:,}({cp_tag})"
+        parts.append(seg)
+    return " · ".join(parts)
 
 
 def estimate_enemy_hp_ratio(frame_bgr: np.ndarray) -> float | None:
@@ -522,15 +652,37 @@ class SelfLearningBrain:
         primary_enemy_hp = min((e.hp_ratio for e in enemies), default=None)
         max_enemy_hp = max((e.hp_ratio for e in enemies), default=None)
         enemy_count = len(enemies)
+        target_enemy = min(enemies, key=lambda e: (e.hp_ratio, e.index)) if enemies else None
+        telemetry_suffix = f" | {format_enemy_status_line(enemies)}" if enemies else ""
 
-        # Conserve CP & cooldowns on weak lone survivor.
+        # Conserve CP & cooldowns when remaining HP can be finished with Basic Attack.
+        avg_atk_drop = float((self.skill_stats.get("attack") or {}).get("avg_hp_drop", 0.0))
+        can_basic_finish = False
         if (
             enemy_count <= 1
-            and self.should_use_low_hp_finisher(primary_enemy_hp)
+            and target_enemy is not None
+            and target_enemy.est_cur_hp is not None
+            and target_enemy.est_max_hp is not None
+        ):
+            est_basic_dmg = (
+                max(120.0, avg_atk_drop * target_enemy.est_max_hp)
+                if avg_atk_drop > 0.0
+                else (140.0 + float(target_enemy.level or 40) * 3.5)
+            )
+            if target_enemy.est_cur_hp <= est_basic_dmg * 1.05:
+                can_basic_finish = True
+
+        if (
+            enemy_count <= 1
+            and (can_basic_finish or self.should_use_low_hp_finisher(primary_enemy_hp))
             and hud.attack_slot.status == "ready"
             and "attack" not in blocked_actions
         ):
             hp_pct = int(round(float(primary_enemy_hp or 0.0) * 100))
+            if target_enemy is not None and target_enemy.est_cur_hp is not None and target_enemy.est_max_hp is not None:
+                fin_lbl = f"Finisher Attack (sisa HP musuh ~{target_enemy.est_cur_hp:,}/{target_enemy.est_max_hp:,}, {hp_pct}%)"
+            else:
+                fin_lbl = f"Finisher Attack (HP musuh {hp_pct}%)"
             return (
                 CombatDecision(
                     action_key="attack",
@@ -539,7 +691,7 @@ class SelfLearningBrain:
                     skill_kind="attack",
                 ),
                 "",
-                f"Finisher Attack (HP musuh {hp_pct}%)",
+                fin_lbl,
             )
 
         ready_talents = (
@@ -656,7 +808,32 @@ class SelfLearningBrain:
                 score += max(-40.0, min(140.0, avg_drop * 160.0))
                 if cd_obs > 0.0:
                     score += min(25.0, (avg_drop / max(1.0, cd_obs)) * 80.0)
-            candidates.append((score, "basic", slot, eff, f"{skill_name} [{bid}] (skor {score:.0f})"))
+
+            # Calibrate skill Damage/CP/CD against remaining enemy HP & CP
+            if 1 <= slot_num <= len(equipped_skill_ids):
+                info_cal = get_skill_info(equipped_skill_ids[slot_num - 1], cat_root)
+                if info_cal:
+                    cal_dmg = float(info_cal.get("damage") or 0.0)
+                    cal_cp = float(info_cal.get("cp") or 0.0)
+                    cal_cd = float(info_cal.get("cooldown") or 0.0)
+                    cal_eff = str(info_cal.get("effect_type") or "").lower()
+                    if (
+                        enemy_count == 1
+                        and target_enemy is not None
+                        and target_enemy.est_cur_hp is not None
+                        and target_enemy.est_max_hp is not None
+                        and (cal_dmg > 0.0 or avg_drop > 0.0)
+                    ):
+                        est_skill_dmg = max(cal_dmg, avg_drop * target_enemy.est_max_hp)
+                        if est_skill_dmg >= target_enemy.est_cur_hp and cal_cp <= 280.0 and cal_cd <= 2.0:
+                            score += 65.0
+                        elif target_enemy.est_cur_hp < est_skill_dmg * 0.45 and (cal_cp >= 420.0 or cal_cd >= 4.0):
+                            score -= 55.0
+                    if any(e.cp_ratio is not None and e.cp_ratio >= 0.50 for e in enemies):
+                        if any(k in cal_eff for k in ("burn_cp", "drain_cp", "meridians_seal", "reduce_target_cp")):
+                            score += 45.0
+
+            candidates.append((score, "basic", slot, eff, f"{skill_name} [{bid}] (skor {score:.0f}){telemetry_suffix}"))
 
         for tid, slot in hud.talent_slots.items():
             if not use_talent or slot.status != "ready" or tid in blocked_actions:

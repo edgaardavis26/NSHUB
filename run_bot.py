@@ -1072,7 +1072,12 @@ def main(argv: list[str] | None = None) -> int:
             latest_progress_box["roi_summary"] = active_runner_box["runner"].progress.get_roi_summary()
             latest_progress_box["all_time_roi_summary"] = active_runner_box["runner"].brain.get_all_time_roi_summary()
         if hud is not None:
-            hud.update_progress(runs, refills, action_label, progress=progress)
+            enemy_txt = (
+                active_runner_box["runner"].last_enemy_summary
+                if active_runner_box.get("runner") is not None
+                else ""
+            )
+            hud.update_progress(runs, refills, action_label, progress=progress, enemy_summary=enemy_txt)
         if web_server is not None:
             web_server.update_progress(runs, refills, action_label)
 

@@ -472,13 +472,55 @@ class ScrollCardSequenceSolver:
         )
 
 
+def _detect_pair_grid_origin(frame_bgr: np.ndarray) -> tuple[float, float, float, bool]:
+    """Return (scale, gx, gy, on_cream_scroll) for MemoryPairGridSolver."""
+    fh, fw = frame_bgr.shape[:2]
+    b = frame_bgr[:, :, 0]
+    g = frame_bgr[:, :, 1]
+    r = frame_bgr[:, :, 2]
+    cream_mask = ((r >= 235) & (g >= 230) & (b >= 140) & (b <= 232)).astype(np.uint8) * 255
+    n_lbl, _lbls, stats, _cents = cv2.connectedComponentsWithStats(cream_mask, connectivity=8)
+    best_rect: tuple[int, int, int, int] | None = None
+    best_area = 0
+    for lid in range(1, n_lbl):
+        sx0 = int(stats[lid, cv2.CC_STAT_LEFT])
+        sy0 = int(stats[lid, cv2.CC_STAT_TOP])
+        sw = int(stats[lid, cv2.CC_STAT_WIDTH])
+        sh = int(stats[lid, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lid, cv2.CC_STAT_AREA])
+        if sw < 340 or sh < 210 or area < 60000:
+            continue
+        aspect = sw / float(max(1, sh))
+        if 1.30 <= aspect <= 2.05 and area > best_area:
+            best_area = area
+            best_rect = (sx0, sy0, sw, sh)
+    if best_rect is not None:
+        sx0, sy0, sw, _sh = best_rect
+        scale = sw / 616.0
+        gx = sx0 - 176.0 * scale
+        gy = sy0 - 134.0 * scale
+        return scale, gx, gy, True
+
+    if fh >= int(round(min(fw, 960) * 1.15)):
+        cw = min(fw, 960) if fw >= 960 else fw
+        scale = cw / 960.0
+        gx = (fw - 960.0 * scale) / 2.0
+        gy = float(int(round(fh * 0.20)))
+        return scale, gx, gy, False
+
+    scale = min(fw / 960.0, fh / 780.0) if fw >= 480 else 1.0
+    gx = (fw - 960.0 * scale) / 2.0
+    return scale, gx, 0.0, False
+
+
 @dataclass
 class MemoryPairGridSolver:
-    """Pure-vision solver for TP Missions msn170 & msn173 (5x4 20-card memory pair grid)."""
+    """Pure-vision solver for TP Missions msn170, msn173 & Daily msn225 (5x4 memory pair grid)."""
 
     known_faces: dict[int, np.ndarray] = field(default_factory=dict)
     card_back_ref: np.ndarray | None = None
     solved: set[int] = field(default_factory=set)
+    paired_until: dict[int, float] = field(default_factory=dict)
     pending_first_idx: int | None = None
     pending_pair_second: int | None = None
     last_click_at: float = 0.0
@@ -486,20 +528,25 @@ class MemoryPairGridSolver:
     def reset(self) -> None:
         self.known_faces.clear()
         self.solved.clear()
+        self.paired_until.clear()
         self.card_back_ref = None
         self.pending_first_idx = None
         self.pending_pair_second = None
         self.last_click_at = 0.0
 
-    def _slot_centers(self, fw: int, fh: int, ox: int, oy: int) -> tuple[float, list[tuple[int, int]]]:
-        scale = min(fw / 960.0, fh / 780.0) if fw >= 480 else 1.0
-        gx = (fw - 960.0 * scale) / 2.0
-        gy = 0.0
+    def _slot_centers(
+        self,
+        scale: float,
+        gx: float,
+        gy: float,
+        ox: int,
+        oy: int,
+    ) -> list[tuple[int, int]]:
         centers: list[tuple[int, int]] = []
         for ry in PAIR_GRID_YS_REL:
             for rx in PAIR_GRID_XS_REL:
                 centers.append((ox + int(round(gx + rx * scale)), oy + int(round(gy + ry * scale))))
-        return scale, centers
+        return centers
 
     def step(
         self,
@@ -512,20 +559,20 @@ class MemoryPairGridSolver:
         if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 320 or frame_bgr.shape[1] < 480:
             return None
         fh, fw = frame_bgr.shape[:2]
-        scale, centers = self._slot_centers(fw, fh, offset_x, offset_y)
-        gx = (fw - 960.0 * scale) / 2.0
+        scale, gx, gy, on_cream_scroll = _detect_pair_grid_origin(frame_bgr)
+        centers = self._slot_centers(scale, gx, gy, offset_x, offset_y)
 
         sx0 = max(0, int(round(gx + PAIR_START_BOX_REL[0] * scale)))
-        sy0 = max(0, int(round(PAIR_START_BOX_REL[1] * scale)))
+        sy0 = max(0, int(round(gy + PAIR_START_BOX_REL[1] * scale)))
         sx1 = min(fw, int(round(gx + PAIR_START_BOX_REL[2] * scale)))
-        sy1 = min(fh, int(round(PAIR_START_BOX_REL[3] * scale)))
+        sy1 = min(fh, int(round(gy + PAIR_START_BOX_REL[3] * scale)))
         if sx1 > sx0 + 20 and sy1 > sy0 + 16:
             s_roi = frame_bgr[sy0:sy1, sx0:sx1]
             red_btn = (s_roi[:, :, 2] >= 100) & (s_roi[:, :, 1] <= 48) & (s_roi[:, :, 0] <= 42)
             if float(red_btn.mean()) >= 0.22:
                 self.reset()
                 scx = offset_x + int(round(gx + PAIR_START_CENTER_REL[0] * scale))
-                scy = offset_y + int(round(PAIR_START_CENTER_REL[1] * scale))
+                scy = offset_y + int(round(gy + PAIR_START_CENTER_REL[1] * scale))
                 self.last_click_at = now
                 return CardSolverAction(
                     kind="click_start",
@@ -538,48 +585,107 @@ class MemoryPairGridSolver:
         half_h = max(10, int(round(CARD_CROP_HALF_H_REF * scale)))
 
         crops: list[np.ndarray | None] = []
-        valid_cards = 0
-        for cx, cy in centers:
+        slot_stats: list[tuple[float, float] | None] = []
+        active_indices: list[int] = []
+        for idx, (cx, cy) in enumerate(centers):
             lx, ly = cx - offset_x, cy - offset_y
             st = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
             crop = crop_card_face(frame_bgr, lx, ly, half_w, half_h)
-            if crop is not None and st is not None and st[1] >= 24.0:
-                valid_cards += 1
+            slot_stats.append(st)
+            if crop is not None and st is not None and st[0] < 0.55 and st[1] >= 24.0:
+                active_indices.append(idx)
             crops.append(crop)
 
-        if valid_cards < 10:
+        if on_cream_scroll:
+            if any(
+                idx in self.solved and slot_stats[idx] is not None and slot_stats[idx][0] < 0.30 and slot_stats[idx][1] >= 35.0
+                for idx in range(len(centers))
+            ):
+                self.reset()
+            if len(active_indices) < 2:
+                return None
+        elif len(active_indices) < 10:
             return None
 
         if self.card_back_ref is None:
-            for crop in crops:
-                if crop is not None and _is_card_back_like(crop):
-                    self.card_back_ref = crop
-                    break
+            if on_cream_scroll:
+                if len(active_indices) == 2:
+                    c0, c1 = active_indices
+                    target_idx = c1 if self.pending_first_idx == c0 else c0
+                    self.pending_first_idx = None if self.pending_first_idx == c0 else c0
+                    self.paired_until[c0] = now + 1.35
+                    self.paired_until[c1] = now + 1.35
+                    self.last_click_at = now
+                    return CardSolverAction(
+                        kind="click_card",
+                        click_point=centers[target_idx],
+                        description=f"pasangkan 2 kartu terakhir #{target_idx + 1}",
+                        wait_seconds=0.14,
+                    )
+                cand_pool = [idx for idx in active_indices if crops[idx] is not None]
+                min_peers = 2
+            else:
+                cand_pool = [
+                    idx for idx in active_indices if crops[idx] is not None and _is_card_back_like(crops[idx])
+                ]
+                if len(cand_pool) < 4:
+                    return None
+                min_peers = 3
+
+            # Require mutually identical card-back textures so menus/UI buttons never masquerade as card backs
+            best_back_idx: int | None = None
+            best_peers = -1
+            for cand_idx in cand_pool:
+                cand_crop = crops[cand_idx]
+                assert cand_crop is not None
+                peers = sum(
+                    1
+                    for other_idx in cand_pool
+                    if other_idx != cand_idx and card_similarity(cand_crop, crops[other_idx]) >= 0.86
+                )
+                if peers > best_peers:
+                    best_peers = peers
+                    best_back_idx = cand_idx
+            if best_back_idx is None or best_peers < min_peers:
+                return None
+            self.card_back_ref = crops[best_back_idx]
 
         face_up_indices: list[int] = []
         for idx, crop in enumerate(crops):
             if crop is None:
                 continue
-            st = _patch_cream_frac_and_std(frame_bgr, centers[idx][0] - offset_x, centers[idx][1] - offset_y, half_w, half_h)
+            st = slot_stats[idx]
             if st is None or st[0] >= 0.55 or st[1] < 24.0:
                 self.solved.add(idx)
                 continue
-            is_back = (
-                self.card_back_ref is not None and card_similarity(crop, self.card_back_ref) >= 0.78
-            ) or _is_card_back_like(crop)
+            if self.card_back_ref is not None:
+                is_back = card_similarity(crop, self.card_back_ref) >= 0.78
+            else:
+                is_back = _is_card_back_like(crop)
             if not is_back:
                 face_up_indices.append(idx)
                 self.known_faces[idx] = crop
 
+        if on_cream_scroll and len(face_up_indices) >= 2 and (now - self.last_click_at) < 0.95:
+            return CardSolverAction(
+                kind="wait_reveal",
+                click_point=None,
+                description="tunggu 2 kartu tertutup kembali",
+                wait_seconds=0.08,
+            )
+
         if (now - self.last_click_at) < 0.24:
             return CardSolverAction(kind="wait_reveal", click_point=None, description="jeda balik kartu", wait_seconds=0.05)
+
+        def _is_unavailable(i: int) -> bool:
+            return (i in self.solved) or (now < self.paired_until.get(i, 0.0))
 
         if self.pending_pair_second is not None:
             idx2 = self.pending_pair_second
             self.pending_pair_second = None
             if self.pending_first_idx is not None:
-                self.solved.add(self.pending_first_idx)
-                self.solved.add(idx2)
+                self.paired_until[self.pending_first_idx] = now + 1.35
+                self.paired_until[idx2] = now + 1.35
                 self.pending_first_idx = None
             self.last_click_at = now
             return CardSolverAction(
@@ -595,7 +701,7 @@ class MemoryPairGridSolver:
             best_idx: int | None = None
             best_sim = 0.84
             for k_idx, k_crop in self.known_faces.items():
-                if k_idx == self.pending_first_idx or k_idx in self.solved:
+                if k_idx == self.pending_first_idx or _is_unavailable(k_idx):
                     continue
                 sim = card_similarity(first_crop, k_crop)
                 if sim >= best_sim:
@@ -604,8 +710,8 @@ class MemoryPairGridSolver:
             first_idx = self.pending_first_idx
             self.pending_first_idx = None
             if best_idx is not None:
-                self.solved.add(first_idx)
-                self.solved.add(best_idx)
+                self.paired_until[first_idx] = now + 1.35
+                self.paired_until[best_idx] = now + 1.35
                 self.last_click_at = now
                 return CardSolverAction(
                     kind="click_card",
@@ -615,7 +721,7 @@ class MemoryPairGridSolver:
                 )
 
         # Look for any known matching pair not yet solved
-        known_unsolved = [i for i in sorted(self.known_faces) if i not in self.solved and i not in face_up_indices]
+        known_unsolved = [i for i in sorted(self.known_faces) if not _is_unavailable(i) and i not in face_up_indices]
         for i_pos, idx_a in enumerate(known_unsolved):
             for idx_b in known_unsolved[i_pos + 1 :]:
                 if card_similarity(self.known_faces[idx_a], self.known_faces[idx_b]) >= 0.84:
@@ -631,7 +737,7 @@ class MemoryPairGridSolver:
 
         # Otherwise probe next unseen unsolved card
         for idx in range(len(centers)):
-            if idx not in self.solved and idx not in self.known_faces and idx not in face_up_indices:
+            if not _is_unavailable(idx) and idx not in self.known_faces and idx not in face_up_indices:
                 self.pending_first_idx = idx
                 self.last_click_at = now
                 return CardSolverAction(
@@ -643,7 +749,7 @@ class MemoryPairGridSolver:
 
         # Fallback: click any unsolved face-down card
         for idx in range(len(centers)):
-            if idx not in self.solved and idx not in face_up_indices:
+            if not _is_unavailable(idx) and idx not in face_up_indices:
                 self.pending_first_idx = idx
                 self.last_click_at = now
                 return CardSolverAction(
@@ -654,3 +760,160 @@ class MemoryPairGridSolver:
                 )
 
         return None
+
+
+@dataclass
+class SpeedMatchingSolver:
+    """Pure-vision solver for SpeedMatchingBase2 missions (e.g. msn224 Sorting Out Recipe)."""
+
+    last_click_at: float = 0.0
+
+    def reset(self) -> None:
+        self.last_click_at = 0.0
+
+    def step(
+        self,
+        frame_bgr: np.ndarray,
+        now: float,
+        *,
+        offset_x: int = 0,
+        offset_y: int = 0,
+    ) -> CardSolverAction | None:
+        if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 320 or frame_bgr.shape[1] < 480:
+            return None
+        fh, fw = frame_bgr.shape[:2]
+        scale, gx, gy, on_cream_scroll = _detect_pair_grid_origin(frame_bgr)
+        if not on_cream_scroll:
+            return None
+
+        # Guard against dark brown "Are you sure want to abort this mission?" dialog
+        ab_x0 = max(0, int(round(gx + 260.0 * scale)))
+        ab_x1 = min(fw, int(round(gx + 690.0 * scale)))
+        ab_y0 = max(0, int(round(gy + 210.0 * scale)))
+        ab_y1 = min(fh, int(round(gy + 390.0 * scale)))
+        if ab_x1 > ab_x0 + 40 and ab_y1 > ab_y0 + 40:
+            ab_roi = frame_bgr[ab_y0:ab_y1, ab_x0:ab_x1]
+            brown = (
+                (ab_roi[:, :, 2] >= 80)
+                & (ab_roi[:, :, 2] <= 175)
+                & (ab_roi[:, :, 1] >= 40)
+                & (ab_roi[:, :, 1] <= 110)
+                & (ab_roi[:, :, 0] <= 55)
+            )
+            if float(brown.mean()) >= 0.35:
+                return None
+
+        # Confirm lavender/lilac Question strip inside cream scroll
+        qx0_band = max(0, int(round(gx + 312.0 * scale)))
+        qx1_band = min(fw, int(round(gx + 700.0 * scale)))
+        qy0_band = max(0, int(round(gy + 128.0 * scale)))
+        qy1_band = min(fh, int(round(gy + 235.0 * scale)))
+        if qx1_band <= qx0_band + 80 or qy1_band <= qy0_band + 36:
+            return None
+        lav_roi = frame_bgr[qy0_band:qy1_band, qx0_band:qx1_band]
+        r_l = lav_roi[:, :, 2].astype(np.int16)
+        g_l = lav_roi[:, :, 1].astype(np.int16)
+        b_l = lav_roi[:, :, 0].astype(np.int16)
+        lav_mask = (r_l >= 190) & (g_l >= 180) & (b_l >= 190) & (np.abs(r_l - b_l) <= 35) & ((r_l - g_l) >= 3)
+        if float(lav_mask.mean()) < 0.16:
+            return None
+
+        lav_rows = np.where(lav_mask.mean(axis=1) >= 0.18)[0]
+        if len(lav_rows) < 28:
+            return None
+        q_top = qy0_band + int(lav_rows[0])
+        q_bot = qy0_band + int(lav_rows[-1]) + 1
+
+        # Segment individual card squares strictly to the right of "Question" text
+        cx_s0 = max(0, int(round(gx + 392.0 * scale)))
+        cx_s1 = min(fw, int(round(gx + 680.0 * scale)))
+        iy0 = min(fh - 12, q_top + max(6, int(round(10.0 * scale))))
+        iy1 = min(fh, q_top + max(30, int(round(62.0 * scale))))
+        if iy1 <= iy0 + 20 or cx_s1 <= cx_s0 + 50:
+            return None
+
+        q_strip = frame_bgr[iy0:iy1, cx_s0:cx_s1]
+        bg = np.median(q_strip.reshape(-1, 3), axis=0)
+        non_bg = (np.abs(q_strip.astype(np.float32) - bg).sum(axis=2) > 45.0).mean(axis=0) > 0.25
+
+        min_cw = max(24, int(round(36.0 * scale)))
+        max_cw = int(round(82.0 * scale))
+        slots: list[tuple[int, int]] = []
+        in_run = False
+        run_s = 0
+        for i, flag in enumerate(non_bg):
+            if flag and not in_run:
+                run_s = i
+                in_run = True
+            elif not flag and in_run:
+                if min_cw <= (i - run_s) <= max_cw:
+                    slots.append((cx_s0 + run_s, cx_s0 + i))
+                in_run = False
+        if in_run and min_cw <= (len(non_bg) - run_s) <= max_cw:
+            slots.append((cx_s0 + run_s, cx_s0 + len(non_bg)))
+        if len(slots) < 2:
+            return None
+
+        pad_x = max(4, int(round(7.0 * scale)))
+        pad_y = max(4, int(round(6.0 * scale)))
+        cy0 = min(iy1 - 12, iy0 + pad_y)
+        cy1 = max(cy0 + 12, iy1 - pad_y)
+        q_crops: list[np.ndarray] = []
+        for sx0, sx1 in slots:
+            if (sx1 - pad_x) <= (sx0 + pad_x + 12):
+                return None
+            crop = frame_bgr[cy0:cy1, sx0 + pad_x : sx1 - pad_x]
+            if crop.size == 0 or float(crop.std()) < 14.0:
+                return None
+            q_crops.append(crop)
+
+        # Evaluate choices A, B, C below Question strip
+        row_h = max(48, int(round(90.0 * scale)))
+        row_offsets = (("A", 86.0), ("B", 184.0), ("C", 282.0))
+        tol_x = max(8, int(round(12.0 * scale)))
+        scored: list[tuple[float, str, int]] = []
+        for label, rel_dy in row_offsets:
+            ry0 = max(0, q_top + int(round(rel_dy * scale)))
+            ry1 = min(fh, ry0 + row_h)
+            if ry1 <= ry0 + (cy1 - cy0) + 4:
+                continue
+            card_sims: list[float] = []
+            for (sx0, sx1), qc in zip(slots, q_crops):
+                ux0 = max(0, sx0 - tol_x)
+                ux1 = min(fw, sx1 + tol_x)
+                if ux1 <= ux0 + qc.shape[1]:
+                    card_sims.append(-1.0)
+                    continue
+                patch = frame_bgr[ry0:ry1, ux0:ux1]
+                res = cv2.matchTemplate(patch, qc, cv2.TM_CCOEFF_NORMED)
+                card_sims.append(float(res.max()))
+            if card_sims:
+                combined = 0.45 * min(card_sims) + 0.55 * (sum(card_sims) / float(len(card_sims)))
+                row_mid_y = (ry0 + ry1) // 2
+                scored.append((combined, label, row_mid_y))
+
+        if len(scored) < 2:
+            return None
+        scored.sort(key=lambda item: item[0], reverse=True)
+        best_score, best_lbl, best_y = scored[0]
+        second_score = scored[1][0]
+        if best_score < 0.78 or (best_score - second_score) < 0.10:
+            return None
+
+        if (now - self.last_click_at) < 0.45:
+            return CardSolverAction(
+                kind="wait_reveal",
+                click_point=None,
+                description="jeda transisi soal SpeedMatching",
+                wait_seconds=0.08,
+            )
+
+        click_x = offset_x + int(round(gx + 525.0 * scale))
+        click_y = offset_y + best_y
+        self.last_click_at = now
+        return CardSolverAction(
+            kind="click_speed_choice",
+            click_point=(click_x, click_y),
+            description=f"pilih jawaban {best_lbl} ({best_score:.2f})",
+            wait_seconds=0.22,
+        )

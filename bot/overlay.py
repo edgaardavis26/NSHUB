@@ -287,6 +287,7 @@ class MacroToggleHUD:
         self._last_runs = 0
         self._last_refills = 0
         self._last_action = "Menunggu..."
+        self._last_enemy_summary = ""
         self._error_msg = ""
         self._progress = ProgressSnapshot(target_level=target_level)
         self._eligible_cards: list[FriendCard] = list(eligible_friends or [])
@@ -2244,12 +2245,15 @@ class MacroToggleHUD:
         refills: int,
         action: str,
         progress: ProgressSnapshot | None = None,
+        enemy_summary: str | None = None,
     ) -> None:
         self._last_runs = runs
         self._last_refills = refills
         self._last_action = action
         if progress is not None:
             self._progress = progress
+        if enemy_summary is not None:
+            self._last_enemy_summary = enemy_summary
 
     def _schedule_refresh(self) -> None:
         try:
@@ -2454,12 +2458,13 @@ class MacroToggleHUD:
         else:
             target_line = "Target Level: Tidak diset (jalan terus)"
 
+        enemy_line = f"\nMusuh: {self._last_enemy_summary}" if self._last_enemy_summary else ""
         self.status_lbl.configure(
             text=(
                 f"Status: {state_txt} | Misi: {self._last_runs}/{runs_cap} | Sesi: {sess_str}\n"
                 f"Waktu: {last_t} (Avg {avg_t}) | {xp_hr_txt} XP/j | ~{g_hr_txt} G/j\n"
                 f"{lv_line} | Aksi: {self._last_action}\n"
-                f"{target_line}"
+                f"{target_line}{enemy_line}"
             )
         )
 
