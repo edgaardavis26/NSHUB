@@ -221,6 +221,12 @@ def build_friend_zip(base_dir: Path, output_zip: Path) -> tuple[Path, int]:
                 zf.write(md_file, f"{prefix}/combat_scripts/{md_file.name}")
                 count += 1
 
+        data_dir = base_dir / "data"
+        if data_dir.is_dir():
+            for json_file in sorted(data_dir.glob("*.json")):
+                zf.write(json_file, f"{prefix}/data/{json_file.name}")
+                count += 1
+
         sanitized_cfg = json.dumps(build_sanitized_friend_config_dict(), indent=2, ensure_ascii=False) + "\n"
         zf.writestr(f"{prefix}/config.json", sanitized_cfg.encode("utf-8"))
         count += 1

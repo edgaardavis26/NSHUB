@@ -10,56 +10,129 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
-from bot.amf_reader import format_daily_and_amf_report, resolve_friend_cards_with_amf
-from bot.custom_missions import CustomMissionSpec, load_custom_missions, save_custom_mission
-from bot.game_catalog import get_catalog_mission_by_key, list_catalog_missions
-from bot.browser_cdp import (
-    CdpBrowserSession,
-    CdpInputBackend,
-    CdpScreenBackend,
-    find_monitor_index,
-    list_monitor_choices,
-    pick_target_monitor,
-)
-from bot.combat_script import ensure_default_combat_scripts
-from bot.config import (
-    DEFAULT_COMBAT_PRIORITY,
-    MISSION_MODE_LABELS,
-    MISSION_MODES,
-    RECRUIT_MODES,
-    find_missing_heart_templates,
-    find_missing_required_templates,
-    format_manual_attack_item,
-    load_config,
-    save_config,
-    upsert_login_history,
-)
-from bot.discord_notify import send_discord_webhook, send_discord_webhook_async
-from bot.discord_remote import DiscordRemoteBot
-from bot.dpi import enable_dpi_awareness, is_emergency_stop_triggered
-from bot.git_sync import check_update_available, pull_latest_from_github, push_changes_to_github
-from bot.hotkeys import GlobalHotkeyListener, MacroController
-from bot.overlay import MacroToggleHUD
-from bot.power import abort_pc_shutdown, schedule_pc_shutdown
-from bot.progress import (
-    FriendCard,
-    MissionProgressTracker,
-    filter_eligible_friends,
-    format_duration_short,
-    read_hud_xp_and_level,
-    scan_friendlist_cards,
-)
-from bot.runner import (
-    BossMissionRunner,
-    MssScreenBackend,
-    PyAutoGuiInputBackend,
-    StopReason,
-)
-from bot.vision import TemplateMatcher, load_templates
-
 BASE_DIR = Path(__file__).resolve().parent
+_STARTED_HEADLESS_STDIO = (
+    sys.stderr is None
+    or sys.stdout is None
+    or ("pythonw" in str(sys.executable).lower())
+)
+
+
+def _show_startup_error(
+    title: str,
+    message: str,
+    *,
+    tb: str = "",
+    force_dialog: bool = False,
+) -> None:
+    """Persist startup error to debug/macro.log and show a visible Windows popup under pythonw."""
+    log_path = BASE_DIR / "debug" / "macro.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n[STARTUP ERROR] {title}: {message}\n")
+            if tb:
+                fh.write(tb.rstrip() + "\n")
+    except Exception:
+        pass
+
+    full_msg = f"{message}\n\nDetail log tersimpan di:\n{log_path}"
+    if not (_STARTED_HEADLESS_STDIO or force_dialog):
+        target_err = sys.stderr
+        if target_err is not None:
+            try:
+                print(f"\n[!] {title}\n{full_msg}", file=target_err)
+                if tb:
+                    print(tb, file=target_err)
+            except Exception:
+                pass
+        return
+
+    shown = False
+    try:
+        import tkinter as _tk
+        from tkinter import messagebox as _mb
+
+        root = _tk.Tk()
+        root.withdraw()
+        _mb.showerror(title, full_msg, parent=root)
+        root.destroy()
+        shown = True
+    except Exception:
+        shown = False
+
+    if not shown and os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(None, full_msg, title, 0x10)
+        except Exception:
+            pass
+
+
+try:
+    from bot.amf_reader import format_daily_and_amf_report, resolve_friend_cards_with_amf
+    from bot.custom_missions import CustomMissionSpec, load_custom_missions, save_custom_mission
+    from bot.game_catalog import get_catalog_mission_by_key, list_catalog_missions
+    from bot.browser_cdp import (
+        CdpBrowserSession,
+        CdpInputBackend,
+        CdpScreenBackend,
+        find_monitor_index,
+        list_monitor_choices,
+        pick_target_monitor,
+    )
+    from bot.combat_script import ensure_default_combat_scripts
+    from bot.config import (
+        DEFAULT_COMBAT_PRIORITY,
+        MISSION_MODE_LABELS,
+        MISSION_MODES,
+        RECRUIT_MODES,
+        find_missing_heart_templates,
+        find_missing_required_templates,
+        format_manual_attack_item,
+        load_config,
+        save_config,
+        upsert_login_history,
+    )
+    from bot.discord_notify import send_discord_webhook, send_discord_webhook_async
+    from bot.discord_remote import DiscordRemoteBot
+    from bot.dpi import enable_dpi_awareness, is_emergency_stop_triggered
+    from bot.git_sync import check_update_available, pull_latest_from_github, push_changes_to_github
+    from bot.hotkeys import GlobalHotkeyListener, MacroController
+    from bot.overlay import MacroToggleHUD
+    from bot.power import abort_pc_shutdown, schedule_pc_shutdown
+    from bot.progress import (
+        FriendCard,
+        MissionProgressTracker,
+        filter_eligible_friends,
+        format_duration_short,
+        read_hud_xp_and_level,
+        scan_friendlist_cards,
+    )
+    from bot.runner import (
+        BossMissionRunner,
+        MssScreenBackend,
+        PyAutoGuiInputBackend,
+        StopReason,
+    )
+    from bot.vision import TemplateMatcher, load_templates
+except Exception as _import_exc:
+    if __name__ == "__main__":
+        _show_startup_error(
+            "NSHUB - Gagal Memuat Library",
+            (
+                f"Gagal memuat modul/library NSHUB:\n{_import_exc}\n\n"
+                "Solusi: jalankan Install.bat (atau tools\\UPDATE_TERBARU.bat) lalu buka NSHUB.bat lagi."
+            ),
+            tb=traceback.format_exc(),
+            force_dialog=True,
+        )
+        sys.exit(1)
+    raise
 
 
 def configure_logging(verbose: bool = False) -> None:
@@ -309,10 +382,23 @@ def main(argv: list[str] | None = None) -> int:
 
     missing = find_missing_required_templates(config, BASE_DIR)
     if missing:
+        missing_lines = "\n".join(f"  - {item.name}.png : {item.title}" for item in missing[:8])
         print("\n[!] Template wajib berikut belum ada di folder templates/:")
         for item in missing:
             print(f"    - {item.name}.png : {item.title}")
         if not args.dry_run:
+            logging.getLogger("ninjasaga_boss_macro").error(
+                "Template wajib tidak lengkap (%d file):\n%s", len(missing), missing_lines
+            )
+            if not args.no_hud or _STARTED_HEADLESS_STDIO:
+                _show_startup_error(
+                    "NSHUB - Template Kurang",
+                    (
+                        f"Ada {len(missing)} file template wajib di folder templates/ belum tersedia:\n"
+                        f"{missing_lines}\n\n"
+                        "Jalankan tools\\UPDATE_TERBARU.bat untuk melengkapi file, atau setup_wizard.py."
+                    ),
+                )
             print("\nJalankan wizard setup/rekam dulu:")
             print("    .venv\\Scripts\\python.exe setup_wizard.py\n")
             return 1
@@ -366,11 +452,23 @@ def main(argv: list[str] | None = None) -> int:
             base_dir=BASE_DIR,
         )
         try:
-            cdp_session.ensure_connected(wait_seconds=18.0)
+            cdp_session.ensure_connected(wait_seconds=25.0)
         except Exception as exc:
             logging.getLogger("ninjasaga_boss_macro").error(
                 "Gagal membuka/terhubung ke browser CDP: %s", exc
             )
+            if not args.no_hud or _STARTED_HEADLESS_STDIO:
+                _show_startup_error(
+                    "NSHUB - Gagal Membuka Browser",
+                    (
+                        f"Tidak dapat terhubung ke Google Chrome / Edge:\n{exc}\n\n"
+                        "Tips perbaikan cepat:\n"
+                        "1. Pastikan Google Chrome atau Microsoft Edge sudah terinstall.\n"
+                        "2. Jika masih ada jendela Chrome/Edge NSHUB terbuka, tutup dulu semuanya.\n"
+                        "3. Coba jalankan NSHUB.bat lagi."
+                    ),
+                    tb=traceback.format_exc(),
+                )
             print(f"\n[!] Gagal membuka/terhubung ke browser CDP: {exc}")
             return 1
         print(
@@ -724,11 +822,22 @@ def main(argv: list[str] | None = None) -> int:
 
     def _on_restart_app() -> None:
         logging.getLogger("ninjasaga_boss_macro").info("Memulai ulang aplikasi setelah update GitHub...")
+        controller.request_stop(source="HUD Update")
+        if use_cdp and cdp_session is not None:
+            try:
+                cdp_session.close()
+            except Exception:
+                pass
         try:
-            subprocess.Popen([sys.executable, *sys.argv], cwd=str(BASE_DIR))
+            popen_kwargs: dict[str, object] = {"cwd": str(BASE_DIR)}
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                    | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                )
+            subprocess.Popen([sys.executable, *sys.argv], **popen_kwargs)
         except Exception as exc:
             logging.getLogger("ninjasaga_boss_macro").warning("Gagal restart otomatis: %s", exc)
-        controller.request_stop(source="HUD Update")
 
     remote_bot: DiscordRemoteBot | None = None
     active_runner_box: dict[str, BossMissionRunner | None] = {"runner": None}
@@ -1047,7 +1156,14 @@ def main(argv: list[str] | None = None) -> int:
         on_reset_runs=_on_reset_runs,
         get_recent_logs_fn=lambda: list(recent_logs),
         get_brain_report_fn=(
-            lambda: active_runner_box["runner"].brain.format_brain_report()
+            lambda: "\n\n".join(
+                part
+                for part in (
+                    active_runner_box["runner"].brain.format_brain_report(),
+                    active_runner_box["runner"].scene_engine.format_scene_report(),
+                )
+                if part
+            )
             if active_runner_box.get("runner") is not None
             else ""
         ),
@@ -1152,6 +1268,10 @@ def main(argv: list[str] | None = None) -> int:
 
             def get_amf_snapshot(self):
                 fn = getattr(raw_screen, "get_amf_snapshot", None)
+                return fn() if callable(fn) else None
+
+            def get_stage_rect_in_frame(self):
+                fn = getattr(raw_screen, "get_stage_rect_in_frame", None)
                 return fn() if callable(fn) else None
 
             def close(self) -> None:
@@ -1308,31 +1428,11 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as _fatal_exc:
-        import traceback
-
         _tb = traceback.format_exc()
-        _log_path = Path(__file__).resolve().parent / "debug" / "macro.log"
-        try:
-            _log_path.parent.mkdir(parents=True, exist_ok=True)
-            with _log_path.open("a", encoding="utf-8") as _fh:
-                _fh.write(f"\n[FATAL] NSHUB gagal start:\n{_tb}\n")
-        except Exception:
-            pass
-        if sys.stderr is None or "pythonw" in str(sys.executable).lower():
-            try:
-                import tkinter as _tk
-                from tkinter import messagebox as _mb
-
-                _r = _tk.Tk()
-                _r.withdraw()
-                _mb.showerror(
-                    "NSHUB Error",
-                    f"NSHUB gagal dibuka:\n{_fatal_exc}\n\nDetail error tersimpan di:\n{_log_path}",
-                    parent=_r,
-                )
-                _r.destroy()
-            except Exception:
-                pass
-        else:
-            print(_tb, file=sys.stderr)
+        _show_startup_error(
+            "NSHUB Error",
+            f"NSHUB gagal dibuka:\n{_fatal_exc}",
+            tb=_tb,
+            force_dialog=_STARTED_HEADLESS_STDIO,
+        )
         sys.exit(1)

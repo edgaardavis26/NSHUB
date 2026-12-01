@@ -29,9 +29,18 @@ def estimate_village_canvas_bounds(
     hud_cp_box: tuple[int, int, int, int] | None = None,
     team_badge_box: tuple[int, int, int, int] | None = None,
     recruit_box: tuple[int, int, int, int] | None = None,
+    stage_rect: tuple[int, int, int, int] | None = None,
 ) -> tuple[int, int, int, int]:
     """Estimate the 960x780 Flash game canvas rect (x0, y0, w, h) in frame coordinates."""
     fh, fw = frame_bgr.shape[:2]
+    if stage_rect is not None and len(stage_rect) == 4:
+        sx0, sy0, sw, sh = (int(v) for v in stage_rect)
+        if sw >= 300 and sh >= 200:
+            cx0 = max(0, min(fw - 100, sx0))
+            cy0 = max(0, min(fh - 100, sy0))
+            cw = min(fw - cx0, max(300, sw))
+            ch = min(fh - cy0, max(200, sh))
+            return (cx0, cy0, cw, ch)
     # Canonical 960x780 stage anchor coordinates from live Ninja Saga captures:
     # hud_cp_icon center ~= (81, 47), team_badge center ~= (291, 20), btn_recruit y ~= 727
     if hud_cp_box is not None:
@@ -76,6 +85,19 @@ def estimate_village_canvas_bounds(
         cx0 = max(0, (fw - cw) // 2)
         cy0 = max(0, min(fh - ch, int(round(fh * 0.20))))
         return (cx0, cy0, cw, ch)
+
+    # Fallback for wide uncropped browser captures (e.g. 1920x1000 or 1366x768 with uniform side margins)
+    if fw >= 1060:
+        margin = (fw - 960) // 2
+        if margin >= 45:
+            left_strip = frame_bgr[:, :margin]
+            right_strip = frame_bgr[:, fw - margin :]
+            center_strip = frame_bgr[:, margin : margin + 960]
+            margin_std = 0.5 * (float(left_strip.std()) + float(right_strip.std()))
+            center_std = float(center_strip.std())
+            if margin_std < 28.0 and margin_std + 4.0 < center_std:
+                ch = min(fh, 780)
+                return (margin, 0, 960, ch)
 
     return (0, 0, fw, fh)
 
@@ -278,6 +300,7 @@ class VillagePopupHandler:
         hud_cp_box: tuple[int, int, int, int] | None = None,
         team_badge_box: tuple[int, int, int, int] | None = None,
         recruit_box: tuple[int, int, int, int] | None = None,
+        stage_rect: tuple[int, int, int, int] | None = None,
         offset_x: int = 0,
         offset_y: int = 0,
     ) -> VillagePopupAction | None:
@@ -287,6 +310,7 @@ class VillagePopupHandler:
             hud_cp_box=hud_cp_box,
             team_badge_box=team_badge_box,
             recruit_box=recruit_box,
+            stage_rect=stage_rect,
         )
         claim_act = detect_village_popup_claim_button(
             frame_bgr,

@@ -39,6 +39,7 @@ from bot.village_popups import (
     detect_village_popup_close_x,
     estimate_village_canvas_bounds,
 )
+from bot.scene_engine import ActiveSceneEngine, SceneFingerprint
 from bot.custom_missions import CustomMissionSpec, load_custom_missions
 from bot.game_catalog import (
     get_catalog_mission_by_key,
@@ -211,6 +212,26 @@ GRADE_A_FAST_NAV_NAMES: tuple[str, ...] = (
     "mission_blacksmith_trouble",
     "mission_rock_village",
     "mission_fierce_cats",
+)
+_CROSS_PC_NAV_TEMPLATES: frozenset[str] = frozenset(
+    {
+        "btn_mission_room",
+        "btn_grade_a_mission",
+        "btn_mission_next_page",
+        "btn_mission_confirm_ok",
+        "btn_char_play",
+        "btn_play_character",
+        "btn_mission_success_ok",
+        "btn_mission_victory_ok",
+        "btn_win_close",
+        "btn_attack",
+        "btn_charge",
+        "btn_battle_orange",
+        "btn_battle_green",
+        "btn_event_turkey",
+        "btn_eudemon_garden",
+        "btn_hunting_house",
+    }
 )
 
 
@@ -452,6 +473,8 @@ class BossMissionRunner:
         self.custom_missions: dict[str, CustomMissionSpec] = {}
         self._custom_page_flips: int = 0
         self._mission_other_tab_clicked: bool = False
+        self._mission_other_tab_clicked_at: float = 0.0
+        self._mission_other_tab_retries: int = 0
         self._last_grade_a_box: tuple[int, int, int, int] | None = None
         self._mission_grade_anchor_box: tuple[int, int, int, int] | None = None
         self.scroll_card_solver = ScrollCardSequenceSolver()
@@ -480,8 +503,16 @@ class BossMissionRunner:
         self._step_inspect_cache: dict[tuple[str, int, int], MatchResult | None] = {}
         self._step_frame_id: int = 0
         self._step_canvas_roi: tuple[np.ndarray, int, int] | None = None
+        self._step_stage_rect: tuple[int, int, int, int] | None = None
         self._step_minigame_active: bool | None = None
         self._multiscale_tmpl_cache: dict[tuple[str, float], LoadedTemplate] = {}
+        self._cross_pc_scale: float | None = None
+        self._last_scale_probe_at: float = -10.0
+        self._last_scale_matched: dict[str, tuple[float, np.ndarray]] = {}
+        self.scene_engine = ActiveSceneEngine(self.base_dir)
+        self._current_scene_fp: SceneFingerprint | None = None
+        self._last_scene_observe_at: float = 0.0
+        self._last_scene_recovery_at: float = 0.0
         self._last_walk_coord: tuple[str, float, float, float] | None = None
         self._sticky_forest_npc: tuple[str, int, int, float] | None = None
         self._sticky_generic_walk: tuple[float, float, float, int] | None = None
@@ -497,6 +528,88 @@ class BossMissionRunner:
         self.stop_reason: StopReason | None = None
         if base_dir is not None:
             self.reload_custom_missions()
+
+    def _infer_current_scene_type(self) -> str:
+        """Infer lightweight semantic scene_type using already-known runner state & cached template hits."""
+        if self.in_battle:
+            return "battle"
+        if self._step_minigame_active:
+            return "minigame_seal" if (self.seal_solver.last_board_seen_at > 0.0) else "minigame_card"
+        nav = str(self.last_nav_click_name or "")
+        for key, res in self._step_inspect_cache.items():
+            if res is None or not res.matched:
+                continue
+            tname = key[0]
+            if tname in ("btn_mission_success_ok", "btn_mission_victory_ok", "btn_win_close", "mission_success_banner", "popup_mission_success", "mission_victory_banner"):
+                return "victory"
+            if tname == "btn_mission_confirm_ok":
+                return "confirm_modal"
+            if tname == "btn_mission_next_page":
+                return "mission_list"
+            if tname == "btn_grade_a_mission":
+                return "mission_room"
+            if tname == "btn_mission_room":
+                return "village"
+            if tname in ("btn_char_play", "btn_play_character", "char_slot_level"):
+                return "select_char"
+            if tname == "banner_click_continue":
+                return "story_dialog"
+        if nav.startswith("seal_"):
+            return "minigame_seal"
+        if nav.startswith("card_"):
+            return "minigame_card"
+        if nav == "banner_click_continue":
+            return "story_dialog"
+        if nav in ("generic_forest_walk", "forest_walk_right", "kekkai_walk_search"):
+            return "map_walk"
+        if nav.startswith("village_popup_"):
+            return "popup"
+        if nav == "btn_mission_room" or nav == "btn_mission_other_tab":
+            return "mission_room"
+        if nav.startswith("select_") or nav in ("btn_grade_a_mission", "btn_mission_next_page"):
+            return "mission_list"
+        if nav == "btn_mission_confirm_ok":
+            return "map_walk" if self.left_main_menu else "confirm_modal"
+        return "village" if not self.left_main_menu else "unknown"
+
+    def _observe_current_scene(self, now: float, frame: np.ndarray) -> None:
+        """Record active screen cluster, classify mission archetype & hot-reload confirmed healed templates."""
+        has_pending = self.scene_engine._pending_click is not None
+        if not has_pending and self.in_battle and (now - self._last_scene_observe_at) < 0.25:
+            return
+        self._last_scene_observe_at = now
+        stage_rect = self._get_stage_rect(frame)
+        bp_kind = ""
+        cat_m = get_catalog_mission_by_key(self.base_dir, str(self.config.mission_mode or ""))
+        if cat_m is not None:
+            bp_obj = get_mission_blueprint(self.base_dir, cat_m.msn_id)
+            if bp_obj is not None:
+                bp_kind = bp_obj.kind
+        self._current_scene_fp = self.scene_engine.observe_scene(
+            frame,
+            scene_type=self._infer_current_scene_type(),
+            mission_mode=self.config.mission_mode,
+            stage_rect=stage_rect,
+            now=now,
+            blueprint_kind=bp_kind,
+        )
+        healed = self.scene_engine.pop_last_healed_template()
+        if healed is not None:
+            t_name, crop_bgr = healed
+            old_tmpl = self.templates.get(t_name)
+            if old_tmpl is not None:
+                try:
+                    self.templates[t_name] = load_template_from_array(old_tmpl.spec, crop_bgr)
+                    self._multiscale_tmpl_cache = {
+                        k: v for k, v in self._multiscale_tmpl_cache.items() if k[0] != t_name
+                    }
+                    logger.info(
+                        "SceneEngine Auto-Heal aktif live untuk '%s' (templates_local/%s.png)",
+                        t_name,
+                        t_name,
+                    )
+                except Exception:
+                    pass
 
     def reload_custom_missions(self) -> None:
         specs = load_custom_missions(self.base_dir)
@@ -606,7 +719,103 @@ class BossMissionRunner:
         self._step_frame_id = frame_id
         self._step_inspect_cache.clear()
         self._step_canvas_roi = None
+        self._step_stage_rect = None
         self._step_minigame_active = None
+
+    def _get_live_cdp_stage_rect(self, frame: np.ndarray) -> tuple[int, int, int, int] | None:
+        """Return validated DOM stage rect from CDP screen backend when smaller than full capture."""
+        fn = getattr(self.screen, "get_stage_rect_in_frame", None)
+        if not callable(fn):
+            return None
+        try:
+            raw = fn()
+        except Exception:
+            return None
+        if not raw or len(raw) != 4:
+            return None
+        fh, fw = frame.shape[:2]
+        sx0, sy0, sw, sh = (int(v) for v in raw)
+        if sw < 300 or sh < 200 or sx0 >= fw - 60 or sy0 >= fh - 60:
+            return None
+        cx0 = max(0, min(fw - 100, sx0))
+        cy0 = max(0, min(fh - 100, sy0))
+        cw = min(fw - cx0, sw)
+        ch = min(fh - cy0, sh)
+        if cw < 300 or ch < 200:
+            return None
+        return (cx0, cy0, cw, ch)
+
+    def _get_stage_rect(self, frame: np.ndarray) -> tuple[int, int, int, int]:
+        """Resolve exact 960px-equivalent Flash stage rect (cached per frame)."""
+        if self._step_stage_rect is not None:
+            return self._step_stage_rect
+        cdp_rect = self._get_live_cdp_stage_rect(frame)
+        rect = estimate_village_canvas_bounds(frame, stage_rect=cdp_rect)
+        self._step_stage_rect = rect
+        self.scene_engine.update_pc_calibration(stage_w=rect[2], stage_h=rect[3])
+        return rect
+
+    def _mission_ui_scale(
+        self,
+        frame: np.ndarray,
+        anchor_box: tuple[int, int, int, int] | None = None,
+        anchor_name: str = "",
+    ) -> float:
+        """Compute Mission Room UI scale from matched anchor button width or live stage width (never raw monitor width)."""
+        if anchor_box is not None and anchor_name:
+            tmpl = self.templates.get(anchor_name)
+            if tmpl is not None and tmpl.width >= 16:
+                return max(0.55, min(2.2, float(anchor_box[2]) / float(tmpl.width)))
+        sx0, _sy0, sw, _sh = self._get_stage_rect(frame)
+        _ = sx0
+        if sw >= 300:
+            return max(0.55, min(2.2, float(sw) / 960.0))
+        return 1.0
+
+    def _inspect_cross_pc_fallback(
+        self,
+        name: str,
+        frame: np.ndarray,
+        offset_x: int,
+        offset_y: int,
+    ) -> MatchResult | None:
+        """Auto-calibrate DPI/stage scale across monitors & GPUs when 1.0x key nav template misses."""
+        tmpl = self.templates.get(name)
+        if tmpl is None:
+            return None
+        if self._cross_pc_scale is not None and abs(self._cross_pc_scale - 1.0) > 0.02:
+            probe_scales: tuple[float, ...] = (self._cross_pc_scale,)
+        else:
+            now_t = self.clock()
+            if (now_t - self._last_scale_probe_at) < 1.2:
+                return None
+            self._last_scale_probe_at = now_t
+            probe_scales = (0.90, 1.10, 0.85, 1.15, 0.80, 1.25)
+
+        min_hit = max(0.82, tmpl.spec.threshold)
+        for sc in probe_scales:
+            cand = self._inspect_multiscale(name, frame, offset_x, offset_y, scales=(sc,))
+            if cand is not None and cand.matched and cand.score >= min_hit and cand.box is not None:
+                if self._cross_pc_scale != sc:
+                    self._cross_pc_scale = sc
+                    self.scene_engine.update_pc_calibration(detected_scale=sc)
+                    logger.info(
+                        "Auto-kalibrasi skala lintas PC: memakai skala %.2fx (terdeteksi dari %s skor=%.2f)",
+                        sc,
+                        name,
+                        cand.score,
+                    )
+                bx, by, bw, bh = cand.box
+                lx0 = max(0, bx - offset_x)
+                ly0 = max(0, by - offset_y)
+                lx1 = min(frame.shape[1], lx0 + bw)
+                ly1 = min(frame.shape[0], ly0 + bh)
+                if (lx1 - lx0) >= 12 and (ly1 - ly0) >= 12:
+                    crop = frame[ly0:ly1, lx0:lx1]
+                    if float(crop.std()) >= 16.0:
+                        self._last_scale_matched[name] = (sc, crop.copy())
+                return cand
+        return None
 
     def _inspect(
         self,
@@ -633,7 +842,8 @@ class BossMissionRunner:
             and name not in ("popup_captcha", "popup_defeat")
         ):
             if self._step_canvas_roi is None:
-                cx0, cy0, cw, ch = estimate_village_canvas_bounds(frame)
+                cdp_rect = self._get_live_cdp_stage_rect(frame)
+                cx0, cy0, cw, ch = estimate_village_canvas_bounds(frame, stage_rect=cdp_rect)
                 rx0 = max(0, cx0 - 28)
                 rx1 = min(fw, cx0 + cw + 28)
                 ry0 = max(0, cy0 - 80)
@@ -647,10 +857,18 @@ class BossMissionRunner:
                     offset_x=offset_x + sub_ox,
                     offset_y=offset_y + sub_oy,
                 )
+                if not res.matched and not self._is_visually_disabled(res) and name in _CROSS_PC_NAV_TEMPLATES:
+                    fb = self._inspect_cross_pc_fallback(name, frame, offset_x, offset_y)
+                    if fb is not None and fb.matched:
+                        res = fb
                 self._step_inspect_cache[key] = res
                 return res
 
         res = self.matcher.inspect(frame, tmpl, offset_x=offset_x, offset_y=offset_y)
+        if not res.matched and not self._is_visually_disabled(res) and name in _CROSS_PC_NAV_TEMPLATES:
+            fb = self._inspect_cross_pc_fallback(name, frame, offset_x, offset_y)
+            if fb is not None and fb.matched:
+                res = fb
         self._step_inspect_cache[key] = res
         return res
 
@@ -800,6 +1018,24 @@ class BossMissionRunner:
         self.last_activity_at = now_clicked
         self.last_activity_desc = f"{match.name} ({description})"
         self.last_discord_alert_at = 0.0
+        if self._current_scene_fp is not None and self._last_frame_ctx is not None:
+            ctx_frame, ctx_ox, ctx_oy = self._last_frame_ctx
+            stage_rect = self._get_stage_rect(ctx_frame)
+            heal_cand: tuple[str, np.ndarray] | None = None
+            scaled_entry = self._last_scale_matched.pop(match.name, None)
+            if scaled_entry is not None and allow_self_heal and match.name in _CROSS_PC_NAV_TEMPLATES:
+                heal_cand = (match.name, scaled_entry[1])
+            elif self._last_marginal_match is not None and self._last_marginal_match[0] == match.name:
+                heal_cand = (match.name, self._last_marginal_match[1])
+            self.scene_engine.record_click(
+                self._current_scene_fp,
+                match.name,
+                (px - ctx_ox, py - ctx_oy),
+                stage_rect=stage_rect,
+                mission_mode=self.config.mission_mode,
+                now=now_clicked,
+                heal_candidate=heal_cand,
+            )
         if match.name == self._repeat_click_name:
             self._repeat_click_count += 1
         else:
@@ -921,9 +1157,18 @@ class BossMissionRunner:
             gold_gain=eff_gold,
         )
         summary = self.brain.get_live_learning_summary(self.config.mission_mode)
-        if summary:
-            self._last_learning_summary = summary
-            logger.info("[Auto-Learn] %s", summary)
+        bp_kind = ""
+        cat_m = get_catalog_mission_by_key(self.base_dir, str(self.config.mission_mode or ""))
+        if cat_m is not None:
+            bp_obj = get_mission_blueprint(self.base_dir, cat_m.msn_id)
+            if bp_obj is not None:
+                bp_kind = bp_obj.kind
+        self.scene_engine.note_mission_completed(self.config.mission_mode, blueprint_kind=bp_kind)
+        scene_sum = self.scene_engine.format_scene_summary(self.config.mission_mode)
+        combined_summary = f"{summary} · {scene_sum}" if summary else scene_sum
+        if combined_summary:
+            self._last_learning_summary = combined_summary
+            logger.info("[Auto-Learn] %s", combined_summary)
         self._run_walk_seconds = 0.0
         self._run_walk_started_at = None
         self._run_combat_seconds = 0.0
@@ -951,6 +1196,8 @@ class BossMissionRunner:
         self._last_page_flip_thumb = None
         self._custom_page_flips = 0
         self._mission_other_tab_clicked = False
+        self._mission_other_tab_clicked_at = 0.0
+        self._mission_other_tab_retries = 0
         self._last_grade_a_box = None
         self.scroll_card_solver.reset()
         self.pair_card_solver.reset()
@@ -3233,34 +3480,9 @@ class BossMissionRunner:
             c_out = self._handle_custom_grade_a_menu(c_spec, now, frame, ox, oy)
             if c_out is not None:
                 return c_out
-            if (
-                self._mission_other_tab_clicked
-                and self._last_grade_a_box is not None
-                and c_spec.category in OTHER_TAB_MISSION_CATEGORIES
-            ):
-                if self.last_nav_click_name == "btn_mission_other_tab" and (now - self.last_nav_click_at) < 0.25:
-                    self.inputs.sleep(self.config.poll_interval_seconds)
-                    return StepOutcome(action="debounce_nav")
-                anchor = MatchResult(
-                    name="btn_grade_a_mission",
-                    matched=True,
-                    score=1.0,
-                    box=self._last_grade_a_box,
-                    center=(
-                        self._last_grade_a_box[0] + self._last_grade_a_box[2] // 2,
-                        self._last_grade_a_box[1] + self._last_grade_a_box[3] // 2,
-                    ),
-                    reason="cached_grade_a_anchor",
-                )
-                pt, _desc = self._click_mission_grade_button(anchor, c_spec.category, frame)
-                self.last_nav_click_name = "btn_grade_a_mission"
-                self.last_nav_click_at = self.clock()
-                self.inputs.sleep(min(0.015, self.config.post_action_wait_seconds))
-                return StepOutcome(
-                    action="click_grade_a_mission",
-                    clicked_template="btn_grade_a_mission",
-                    click_point=pt,
-                )
+            other_out = self._resolve_pending_other_tab_click(c_spec, now, frame, ox, oy)
+            if other_out is not None:
+                return other_out
 
         target_mission_map = {
             "blacksmith_trouble": ("mission_blacksmith_trouble", "pilih misi 'Blacksmith's Trouble'", "select_blacksmith_trouble"),
@@ -3333,6 +3555,63 @@ class BossMissionRunner:
 
         return None
 
+    def _resolve_pending_other_tab_click(
+        self,
+        spec: CustomMissionSpec,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Wait for Story->Other tab transition and verify Story button cleared before clicking TP/Special/Daily."""
+        if not (
+            self._mission_other_tab_clicked
+            and self._last_grade_a_box is not None
+            and spec.category in OTHER_TAB_MISSION_CATEGORIES
+        ):
+            return None
+        elapsed = now - max(self.last_nav_click_at, self._mission_other_tab_clicked_at)
+        if self.last_nav_click_name == "btn_mission_other_tab" and elapsed < 0.30:
+            self.inputs.sleep(self.config.poll_interval_seconds)
+            return StepOutcome(action="debounce_nav")
+        story_still = self._inspect("btn_grade_a_mission", frame, ox, oy)
+        if story_still and story_still.matched:
+            if elapsed < 0.85:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="debounce_nav")
+            if self._mission_other_tab_retries < 2:
+                self._mission_other_tab_retries += 1
+                self._mission_other_tab_clicked = False
+                pt, _desc = self._click_mission_grade_button(story_still, spec.category, frame)
+                self.last_nav_click_name = "btn_mission_other_tab"
+                self.last_nav_click_at = self.clock()
+                self.inputs.sleep(min(0.02, self.config.post_action_wait_seconds))
+                return StepOutcome(
+                    action="click_mission_other_tab",
+                    clicked_template="btn_grade_a_mission",
+                    click_point=pt,
+                )
+        anchor = MatchResult(
+            name="btn_grade_a_mission",
+            matched=True,
+            score=1.0,
+            box=self._last_grade_a_box,
+            center=(
+                self._last_grade_a_box[0] + self._last_grade_a_box[2] // 2,
+                self._last_grade_a_box[1] + self._last_grade_a_box[3] // 2,
+            ),
+            reason="cached_grade_a_anchor",
+        )
+        pt, _desc = self._click_mission_grade_button(anchor, spec.category, frame)
+        self.last_nav_click_name = "btn_grade_a_mission"
+        self.last_nav_click_at = self.clock()
+        self.inputs.sleep(min(0.015, self.config.post_action_wait_seconds))
+        return StepOutcome(
+            action="click_grade_a_mission",
+            clicked_template="btn_grade_a_mission",
+            click_point=pt,
+        )
+
     def _click_mission_grade_button(
         self,
         grade_res: MatchResult,
@@ -3342,8 +3621,8 @@ class BossMissionRunner:
         """Click Story Grade A/B/C or Other-tab Special Event (-90), Daily (-2), TP Training (+89)."""
         cat = str(category or "grade_a").strip().lower()
         self._custom_page_flips = 0
-        scale = (frame.shape[1] / 960.0) if frame.shape[1] >= 480 else 1.0
         assert grade_res.box is not None
+        scale = self._mission_ui_scale(frame, grade_res.box, "btn_grade_a_mission")
         bx, by, bw, bh = grade_res.box
         self._mission_grade_anchor_box = grade_res.box
 
@@ -3351,6 +3630,8 @@ class BossMissionRunner:
             if not self._mission_other_tab_clicked:
                 self._last_grade_a_box = grade_res.box
                 self._mission_other_tab_clicked = True
+                self._mission_other_tab_clicked_at = self.clock()
+                self._mission_other_tab_retries = 0
                 dx = int(round(87.0 * scale))
                 dy = -int(round(192.0 * scale))
                 target = MatchResult(
@@ -3364,6 +3645,7 @@ class BossMissionRunner:
                 desc = "buka tab misi Special/Other (Special Event / Daily / TP)"
                 return self._perform_click(target, desc, allow_self_heal=False), desc
             self._mission_other_tab_clicked = False
+            self._mission_other_tab_retries = 0
             self._last_grade_a_box = None
             other_offsets = {
                 "special": (-90.0, "buka daftar Special Event"),
@@ -3479,7 +3761,10 @@ class BossMissionRunner:
                         stop_reason=self.stop_reason,
                     )
             fh, fw = frame.shape[:2]
-            scale = (fw / 960.0) if fw >= 480 else 1.0
+            if next_res and next_res.matched and next_res.box is not None:
+                scale = self._mission_ui_scale(frame, next_res.box, "btn_mission_next_page")
+            else:
+                scale = self._mission_ui_scale(frame, self._mission_grade_anchor_box, "btn_grade_a_mission")
             row_idx = max(0, min(2, int(spec.row) - 1))
             if next_res and next_res.matched and next_res.center is not None:
                 nx, ny = next_res.center
@@ -3947,6 +4232,22 @@ class BossMissionRunner:
             click_point=pt,
         )
 
+    def _slice_stage_frame(
+        self,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> tuple[np.ndarray, int, int, tuple[int, int, int, int]]:
+        """Slice the exact Flash stage sub-frame when uncropped captures have wide/tall margins."""
+        cdp_rect = self._get_live_cdp_stage_rect(frame)
+        stage_rect = estimate_village_canvas_bounds(frame, stage_rect=cdp_rect)
+        fh, fw = frame.shape[:2]
+        sx0, sy0, sw, sh = stage_rect
+        if (sw < fw - 40 or sh < fh - 40) and sx0 + sw <= fw and sy0 + sh <= fh:
+            sub = frame[sy0 : sy0 + sh, sx0 : sx0 + sw]
+            return sub, ox + sx0, oy + sy0, (0, 0, sw, sh)
+        return frame, ox, oy, stage_rect
+
     def _handle_card_minigame(
         self,
         now: float,
@@ -3958,7 +4259,8 @@ class BossMissionRunner:
         if self.in_battle:
             return None
 
-        seal_act = self.seal_solver.step(frame, now, offset_x=ox, offset_y=oy)
+        st_frame, st_ox, st_oy, st_rect = self._slice_stage_frame(frame, ox, oy)
+        seal_act = self.seal_solver.step(st_frame, now, offset_x=st_ox, offset_y=st_oy)
         if seal_act is not None:
             self._kekkai_signpost_attempts = 0
             self._kekkai_last_floor_seal_at = 0.0
@@ -3989,15 +4291,15 @@ class BossMissionRunner:
             self.inputs.sleep(max(0.01, float(seal_act.wait_seconds)))
             return StepOutcome(action=f"seal_{seal_act.kind}")
 
-        kekkai_popup_out = self._handle_kekkai_popup(now, frame, ox, oy)
+        kekkai_popup_out = self._handle_kekkai_popup(now, st_frame, st_ox, st_oy)
         if kekkai_popup_out is not None:
             return kekkai_popup_out
 
-        kekkai_map_out = self._handle_kekkai_map_navigation(now, frame, ox, oy)
+        kekkai_map_out = self._handle_kekkai_map_navigation(now, st_frame, st_ox, st_oy)
         if kekkai_map_out is not None:
             return kekkai_map_out
 
-        act = self.scroll_card_solver.step(frame, now, offset_x=ox, offset_y=oy)
+        act = self.scroll_card_solver.step(st_frame, now, offset_x=st_ox, offset_y=st_oy)
         active_mode_key = self._current_tp_routine_key() or str(self.config.mission_mode or "")
         pair_eligible = self.config.mission_mode == "daily_tp_routine" or active_mode_key in (
             "cat_msn170",
@@ -4022,9 +4324,21 @@ class BossMissionRunner:
                         in_lobby_or_menu = True
                         break
             if not in_lobby_or_menu:
-                act = self.speed_match_solver.step(frame, now, offset_x=ox, offset_y=oy)
+                act = self.speed_match_solver.step(
+                    st_frame,
+                    now,
+                    offset_x=st_ox,
+                    offset_y=st_oy,
+                    stage_rect=st_rect,
+                )
                 if act is None and pair_eligible:
-                    act = self.pair_card_solver.step(frame, now, offset_x=ox, offset_y=oy)
+                    act = self.pair_card_solver.step(
+                        st_frame,
+                        now,
+                        offset_x=st_ox,
+                        offset_y=st_oy,
+                        stage_rect=st_rect,
+                    )
         if act is None:
             return None
 
@@ -4061,12 +4375,13 @@ class BossMissionRunner:
             self._reset_step_caches(frame_id)
         if self._step_minigame_active is not None:
             return self._step_minigame_active
+        st_frame, _st_ox, _st_oy, st_rect = self._slice_stage_frame(frame, 0, 0)
         active = bool(
-            _detect_pair_grid_origin(frame)[3]
-            or detect_scroll_card_board(frame) is not None
-            or detect_kekkai_seal_board(frame) is not None
-            or detect_kekkai_popup_ok(frame) is not None
-            or is_kekkai_seals_hud_visible(frame)
+            _detect_pair_grid_origin(st_frame, stage_rect=st_rect)[3]
+            or detect_scroll_card_board(st_frame) is not None
+            or detect_kekkai_seal_board(st_frame) is not None
+            or detect_kekkai_popup_ok(st_frame) is not None
+            or is_kekkai_seals_hud_visible(st_frame)
         )
         self._step_minigame_active = active
         return active
@@ -4119,7 +4434,7 @@ class BossMissionRunner:
             )
             if not (has_success_banner or recent_ok_click):
                 return None
-            canvas_rect = estimate_village_canvas_bounds(frame)
+            canvas_rect = estimate_village_canvas_bounds(frame, stage_rect=self._get_live_cdp_stage_rect(frame))
             x_act = detect_village_popup_close_x(
                 frame,
                 canvas_rect,
@@ -4279,6 +4594,7 @@ class BossMissionRunner:
             hud_cp_box=_to_frame(hud_cp_box),
             team_badge_box=_to_frame(team_badge_box),
             recruit_box=_to_frame(recruit_box),
+            stage_rect=self._get_live_cdp_stage_rect(frame),
             offset_x=ox,
             offset_y=oy,
         )
@@ -4380,6 +4696,8 @@ class BossMissionRunner:
         self._last_page_flip_thumb = None
         self._custom_page_flips = 0
         self._mission_other_tab_clicked = False
+        self._mission_other_tab_clicked_at = 0.0
+        self._mission_other_tab_retries = 0
         self._last_grade_a_box = None
         self.scroll_card_solver.reset()
         self.pair_card_solver.reset()
@@ -4459,6 +4777,7 @@ class BossMissionRunner:
         frame, ox, oy = self.screen.grab(self.config.game_region)
         self._last_frame_ctx = (frame, ox, oy)
         self._reset_step_caches(id(frame))
+        self._observe_current_scene(now, frame)
 
         # 0. Periodic HUD Level/XP scan + Auto-Switch Mission + Auto-Stop at Target Level
         self.progress.mission_mode = self.config.mission_mode
@@ -4935,27 +5254,9 @@ class BossMissionRunner:
             c_menu_out = self._handle_custom_grade_a_menu(custom_spec, now, frame, ox, oy)
             if c_menu_out is not None:
                 return c_menu_out
-            if (
-                self._mission_other_tab_clicked
-                and self._last_grade_a_box is not None
-                and custom_spec.category in OTHER_TAB_MISSION_CATEGORIES
-            ):
-                anchor = MatchResult(
-                    name="btn_grade_a_mission",
-                    matched=True,
-                    score=1.0,
-                    box=self._last_grade_a_box,
-                    center=(
-                        self._last_grade_a_box[0] + self._last_grade_a_box[2] // 2,
-                        self._last_grade_a_box[1] + self._last_grade_a_box[3] // 2,
-                    ),
-                    reason="cached_grade_a_anchor",
-                )
-                pt, _desc = self._click_mission_grade_button(anchor, custom_spec.category, frame)
-                self.last_nav_click_name = "btn_grade_a_mission"
-                self.last_nav_click_at = self.clock()
-                self.inputs.sleep(self.config.post_action_wait_seconds)
-                return StepOutcome(action="click_grade_a_mission", clicked_template="btn_grade_a_mission", click_point=pt)
+            other_out = self._resolve_pending_other_tab_click(custom_spec, now, frame, ox, oy)
+            if other_out is not None:
+                return other_out
             for nav_name, desc, action_label in (
                 ("btn_grade_a_mission", "buka daftar Grade A Mission", "click_grade_a_mission"),
                 ("btn_mission_room", "buka gedung Mission Room di desa utama", "click_mission_room"),
@@ -5424,17 +5725,67 @@ class BossMissionRunner:
 
         if self.unknown_since is None:
             self.unknown_since = now
-        elif (
-            self.config.max_unknown_seconds is not None
-            and (now - self.unknown_since) > self.config.max_unknown_seconds
-        ):
-            logger.error(
-                "Layar tidak dikenali selama %.0fs. Menghentikan bot agar aman.",
-                self.config.max_unknown_seconds,
-            )
-            self._maybe_save_debug(frame, ox, oy, "debug_unknown_timeout.png")
-            self.stop_reason = StopReason.UNKNOWN_TIMEOUT
-            return StepOutcome(action="stop", stop_reason=self.stop_reason)
+        else:
+            unk_elapsed = now - self.unknown_since
+            if (
+                not self.in_battle
+                and not self.dry_run
+                and self._current_scene_fp is not None
+                and 4.5 <= unk_elapsed <= 30.0
+                and (now - self._last_scene_recovery_at) >= 2.5
+            ):
+                stage_rect = self._get_stage_rect(frame)
+                rec = self.scene_engine.suggest_recovery_action(
+                    self._current_scene_fp,
+                    stage_rect=stage_rect,
+                    mission_mode=self.config.mission_mode,
+                    ox=ox,
+                    oy=oy,
+                )
+                if rec is not None:
+                    sug, (rx, ry) = rec
+                    if not self.scene_engine.is_action_dead(self._current_scene_fp.cluster_id, sug.action_name):
+                        self._last_scene_recovery_at = now
+                        rec_target = MatchResult(
+                            name=sug.action_name,
+                            matched=True,
+                            score=sug.confidence,
+                            box=(rx - 14, ry - 14, 28, 28),
+                            center=(rx, ry),
+                            reason="scene_engine_recovery",
+                        )
+                        pt = self._perform_click(
+                            rec_target,
+                            f"SceneEngine recovery '{sug.action_name}'",
+                            unhover=True,
+                            allow_self_heal=False,
+                        )
+                        logger.info(
+                            "SceneEngine Recovery: klik learned '%s' pada scene %s (sukses %dx/%dx)",
+                            sug.action_name,
+                            sug.scene_id,
+                            sug.successes,
+                            sug.attempts,
+                        )
+                        self.last_nav_click_name = sug.action_name
+                        self.last_nav_click_at = self.clock()
+                        self.inputs.sleep(self.config.post_action_wait_seconds)
+                        return StepOutcome(
+                            action="scene_engine_recovery",
+                            clicked_template=sug.action_name,
+                            click_point=pt,
+                        )
+            if (
+                self.config.max_unknown_seconds is not None
+                and unk_elapsed > self.config.max_unknown_seconds
+            ):
+                logger.error(
+                    "Layar tidak dikenali selama %.0fs. Menghentikan bot agar aman.",
+                    self.config.max_unknown_seconds,
+                )
+                self._maybe_save_debug(frame, ox, oy, "debug_unknown_timeout.png")
+                self.stop_reason = StopReason.UNKNOWN_TIMEOUT
+                return StepOutcome(action="stop", stop_reason=self.stop_reason)
 
         self.inputs.sleep(self._adaptive_idle_sleep_seconds())
         return StepOutcome(action="wait_animation_or_load")

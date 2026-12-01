@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import posixpath
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -21,6 +23,7 @@ VERSION_FILE_NAME = ".nshub_version.json"
 HTTP_PROTECTED_PREFIXES: tuple[str, ...] = (
     "config.json",
     "nshub_brain.json",
+    "nshub_scene_graph.json",
     "templates_local",
     "amf_schema_report.json",
     "custom_missions.json",
@@ -213,6 +216,53 @@ def _is_safe_http_update_path(rel_posix: str) -> bool:
     return True
 
 
+def _cleanup_stale_pycache(base_dir: Path) -> None:
+    """Remove cached .pyc bytecode so updated .py files never hit stale/corrupt cache on startup."""
+    for cache_dir in (base_dir / "__pycache__", base_dir / "bot" / "__pycache__"):
+        if not cache_dir.is_dir():
+            continue
+        for pyc in cache_dir.glob("*.pyc"):
+            try:
+                pyc.unlink()
+            except OSError:
+                pass
+
+
+def _write_bytes_atomic(dest: Path, data: bytes) -> None:
+    """Write via temp sibling + atomic os.replace with short AV-lock retries."""
+    tmp_path = dest.with_name(dest.name + ".nshub_tmp")
+    tmp_path.write_bytes(data)
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            os.replace(tmp_path, dest)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.08 * (attempt + 1))
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+    try:
+        if tmp_path.exists():
+            tmp_path.unlink()
+    except OSError:
+        pass
+    assert last_exc is not None
+    raise last_exc
+
+
+def _has_missing_core_dependencies() -> bool:
+    for mod_name in ("cv2", "mss", "PIL", "pyautogui"):
+        if importlib.util.find_spec(mod_name) is None:
+            return True
+    return False
+
+
 def _extract_repo_zip_safely(base_dir: Path, zip_bytes: bytes) -> tuple[int, bool]:
     base_dir = Path(base_dir)
     updated_files = 0
@@ -221,6 +271,9 @@ def _extract_repo_zip_safely(base_dir: Path, zip_bytes: bytes) -> tuple[int, boo
     req_changed = False
 
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        entries: list[tuple[zipfile.ZipInfo, str, Path]] = []
+        has_run_bot = False
+        base_resolved = base_dir.resolve()
         for info in zf.infolist():
             if info.is_dir():
                 continue
@@ -232,15 +285,25 @@ def _extract_repo_zip_safely(base_dir: Path, zip_bytes: bytes) -> tuple[int, boo
                 continue
             dest = (base_dir / rel).resolve()
             try:
-                dest.relative_to(base_dir.resolve())
+                dest.relative_to(base_resolved)
             except ValueError:
                 continue
+            if rel == "run_bot.py":
+                has_run_bot = True
+            entries.append((info, rel, dest))
+
+        if not entries or not has_run_bot:
+            raise ValueError("Arsip update tidak lengkap atau rusak (run_bot.py tidak ditemukan).")
+
+        for info, rel, dest in entries:
             dest.parent.mkdir(parents=True, exist_ok=True)
             data = zf.read(info.filename)
             if rel == "requirements.txt" and data != old_req:
                 req_changed = True
-            dest.write_bytes(data)
+            _write_bytes_atomic(dest, data)
             updated_files += 1
+
+    _cleanup_stale_pycache(base_dir)
     return updated_files, req_changed
 
 
@@ -299,7 +362,7 @@ def _pull_latest_http(
     if sha:
         _write_local_version(base_dir, sha, commit_line)
 
-    if install_requirements and req_changed and (base_dir / "requirements.txt").is_file():
+    if install_requirements and (req_changed or _has_missing_core_dependencies()) and (base_dir / "requirements.txt").is_file():
         _run_cmd(
             [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "-r", "requirements.txt"],
             base_dir,
@@ -363,6 +426,7 @@ def pull_latest_from_github(base_dir: Path, *, install_requirements: bool = True
     before_head = _head_hash(base_dir)
     pull_res = _run_cmd(["git", "pull", "--rebase", "--autostash", "origin", branch], base_dir, timeout=120.0)
     if pull_res.returncode != 0:
+        _run_cmd(["git", "rebase", "--abort"], base_dir, timeout=10.0)
         detail = (pull_res.stderr or pull_res.stdout).strip()
         return GitSyncResult(
             ok=False,

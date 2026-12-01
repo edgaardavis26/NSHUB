@@ -419,6 +419,7 @@ class CdpBrowserSession:
         self._last_shot_shape: tuple[int, int] | None = None
         self._raw_shot_shape: tuple[int, int] | None = None
         self._stage_css_width: float = 0.0
+        self._stage_rect_frame: tuple[int, int, int, int] | None = None
         self._stage_probe_at: float = 0.0
         self._cached_crop_css: tuple[int, int, int, int] | None = None
         self._cached_crop_viewport: tuple[int, int] | None = None
@@ -511,7 +512,7 @@ class CdpBrowserSession:
             self._start_amf_listener(ws_url)
         return True
 
-    def _launch_browser(self) -> None:
+    def _launch_browser(self, *, safe_gpu: bool = False) -> None:
         exe = self.browser_exe or find_browser_executable()
         mon = pick_target_monitor(self.prefer_monitor, self.monitor_index)
         # Keep window tall enough for the full Ninja Saga stage while staying inside monitor height
@@ -547,10 +548,11 @@ class CdpBrowserSession:
             "--disable-renderer-backgrounding",
             "--disable-backgrounding-occluded-windows",
             "--disable-features=CalculateNativeWinOcclusion",
-            "--enable-gpu-rasterization",
             "--disable-ipc-flooding-protection",
             "--new-window",
         ]
+        if not safe_gpu:
+            cmd.append("--enable-gpu-rasterization")
         if self.maximized:
             cmd.append("--start-maximized")
         if self.low_resource_browser_mode:
@@ -752,6 +754,33 @@ class CdpBrowserSession:
             logger.debug("Scroll game viewport dilewati: %s", exc)
             return False
 
+    def _cleanup_stale_profile_locks(self) -> None:
+        if self.profile_dir is None:
+            return
+        for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            lock_path = self.profile_dir / lock_name
+            try:
+                if lock_path.exists() or lock_path.is_symlink():
+                    lock_path.unlink()
+            except OSError:
+                pass
+
+    def _navigate_tab_if_needed_locked(self) -> None:
+        if self._ws is None or not self.target_url:
+            return
+        hint = self._url_hint()
+        try:
+            res = self._call_locked(
+                "Runtime.evaluate",
+                {"expression": "window.location.href || ''", "returnByValue": True},
+            )
+            cur_url = str(res.get("result", {}).get("value") or "").lower()
+            if hint and hint in cur_url:
+                return
+            self._call_locked("Page.navigate", {"url": self.target_url})
+        except Exception as exc:
+            logger.debug("Navigasi ulang tab CDP dilewati: %s", exc)
+
     def ensure_connected(self, wait_seconds: float = 15.0) -> None:
         with self._lock:
             if self._ws is not None:
@@ -776,7 +805,8 @@ class CdpBrowserSession:
                 raise ConnectionError(
                     f"Tidak ada tab Ninja Saga CDP di {self.host}:{self.port} dan auto_launch dimatikan"
                 )
-            self._launch_browser()
+            self._launch_browser(safe_gpu=False)
+            retried_safe_gpu = False
             deadline = time.monotonic() + wait_seconds
             while time.monotonic() < deadline:
                 if self._connect_existing(require_hint_match=False):
@@ -785,6 +815,30 @@ class CdpBrowserSession:
                         self._apply_monitor_bounds_locked(target_mon, maximized=True)
                     self._schedule_startup_scroll()
                     return
+                if self._launched_proc is not None and self._launched_proc.poll() is not None:
+                    # Chrome exits immediately when an existing process already holds `profile_dir`.
+                    for cand_port in tuple(dict.fromkeys([p for p in (saved_port, self.port) if p is not None])):
+                        if self._connect_existing(port=cand_port, require_hint_match=False):
+                            self._navigate_tab_if_needed_locked()
+                            if self.maximized:
+                                target_mon = pick_target_monitor(self.prefer_monitor, self.monitor_index)
+                                self._apply_monitor_bounds_locked(target_mon, maximized=True)
+                            self._schedule_startup_scroll()
+                            return
+                    if not retried_safe_gpu:
+                        retried_safe_gpu = True
+                        logger.warning(
+                            "Browser keluar lebih cepat saat start (code=%s) — mencoba ulang mode Safe GPU tanpa gpu-rasterization.",
+                            self._launched_proc.returncode,
+                        )
+                        self._cleanup_stale_profile_locks()
+                        self._launch_browser(safe_gpu=True)
+                        deadline = time.monotonic() + max(12.0, wait_seconds * 0.75)
+                        continue
+                    raise ConnectionError(
+                        f"Browser langsung tertutup saat dibuka (exit={self._launched_proc.returncode}). "
+                        "Tutup jendela Chrome/Edge NSHUB yang masih tersisa lalu coba lagi."
+                    )
                 time.sleep(0.2)
             raise TimeoutError(
                 f"Browser CDP gagal merespons di port {self.port} dalam {wait_seconds:.0f} detik"
@@ -839,12 +893,15 @@ class CdpBrowserSession:
             "(() => {"
             " const vw = window.innerWidth || 0, vh = window.innerHeight || 0;"
             " const dpr = window.devicePixelRatio || 1;"
-            " let sw = 0;"
+            " let sw = 0, sl = 0, st = 0, sh = 0, area = 0;"
             " for (const el of document.querySelectorAll('canvas, ruffle-player, embed, object')) {"
             "  const r = el.getBoundingClientRect();"
-            "  if (r.width >= 300 && r.height >= 200 && r.width > sw) sw = r.width;"
+            "  if (r.width >= 300 && r.height >= 200 && (r.width * r.height) > area) {"
+            "   area = r.width * r.height;"
+            "   sw = r.width; sl = r.left; st = r.top; sh = r.height;"
+            "  }"
             " }"
-            " return [vw, vh, dpr, sw];"
+            " return [vw, vh, dpr, sw, sl, st, sh];"
             "})()"
         )
         try:
@@ -862,6 +919,9 @@ class CdpBrowserSession:
                 raw_sx = float(img_w) / css_w
                 raw_sy = float(img_h) / css_h
                 stage_w = float(vals[3]) if len(vals) >= 4 else 0.0
+                stage_l = float(vals[4]) if len(vals) >= 5 else 0.0
+                stage_t = float(vals[5]) if len(vals) >= 6 else 0.0
+                stage_h = float(vals[6]) if len(vals) >= 7 else 0.0
                 norm_x = 1.0
                 norm_y = 1.0
                 if self.normalize_stage_scale and len(vals) >= 3:
@@ -886,10 +946,17 @@ class CdpBrowserSession:
                 self._scale_x = raw_sx * norm_x
                 self._scale_y = raw_sy * norm_y
                 self._raw_shot_shape = (img_w, img_h)
-                self._last_shot_shape = (
-                    max(1, int(round(img_w * norm_x))),
-                    max(1, int(round(img_h * norm_y))),
-                )
+                nw = max(1, int(round(img_w * norm_x)))
+                nh = max(1, int(round(img_h * norm_y)))
+                self._last_shot_shape = (nw, nh)
+                if stage_w >= 300.0 and stage_h >= 200.0:
+                    rx0 = max(0, min(nw - 100, int(round(stage_l * self._scale_x))))
+                    ry0 = max(0, min(nh - 100, int(round(stage_t * self._scale_y))))
+                    rw = min(nw - rx0, max(300, int(round(stage_w * self._scale_x))))
+                    rh = min(nh - ry0, max(200, int(round(stage_h * self._scale_y))))
+                    self._stage_rect_frame = (rx0, ry0, rw, rh)
+                else:
+                    self._stage_rect_frame = None
                 logger.debug(
                     "Kalibrasi CDP: raw=%dx%d, viewport=%.0fx%.0f, stage=%.0f, norm=(%.3f,%.3f), scale=(%.3f,%.3f)",
                     img_w,
@@ -1014,7 +1081,12 @@ class CdpBrowserSession:
         self._last_shot_shape = None
         self._raw_shot_shape = None
         self._stage_css_width = 0.0
+        self._stage_rect_frame = None
         self._stage_probe_at = 0.0
+
+    def get_stage_rect_in_frame(self) -> tuple[int, int, int, int] | None:
+        """Return cached (x, y, w, h) of the live Ninja Saga canvas inside captured frames."""
+        return self._stage_rect_frame
 
     def fit_game_to_viewport(self) -> dict[str, object]:
         """Auto-zoom & center the Ninja Saga stage inside the current browser viewport cleanly."""
@@ -1649,6 +1721,7 @@ class CdpBrowserSession:
             frame = self._normalize_frame_scale(frame)
             nh, nw = frame.shape[:2]
             self._last_shot_shape = (nw, nh)
+            self._stage_rect_frame = (0, 0, nw, nh)
             return (
                 np.ascontiguousarray(frame),
                 int(round(cx * self._scale_x)),
@@ -1716,6 +1789,9 @@ class CdpScreenBackend:
         # Desktop GameRegion coordinates belong to monitor-wide mss; CDP already crops to the game tab.
         _ = region
         return self.session.capture_frame_with_offset()
+
+    def get_stage_rect_in_frame(self) -> tuple[int, int, int, int] | None:
+        return self.session.get_stage_rect_in_frame()
 
     def reload(self) -> bool:
         return self.session.reload()

@@ -7871,6 +7871,277 @@ class CombatScriptEngineTests(unittest.TestCase):
             _ = r_idle._detect_enriched_enemies(f_battle, 0, 0, allow_ocr=True)
             self.assertLessEqual(mock_ocr2.call_count, 1)
 
+    def test_cross_pc_compatibility_zip_bom_cdp_recovery_and_friend_data(self) -> None:
+        import io
+        import zipfile
+        from unittest.mock import patch
+        from bot.browser_cdp import CdpBrowserSession
+        import bot.git_sync as gs
+        from export_untuk_teman import build_friend_zip
+
+        # 1) _extract_repo_zip_safely rejects incomplete ZIPs without touching disk & cleans stale __pycache__
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            target_run = app_dir / "run_bot.py"
+            target_run.write_text("# original intact\n", encoding="utf-8")
+            stale_dir = app_dir / "bot" / "__pycache__"
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            stale_pyc = stale_dir / "old_mod.cpython-313.pyc"
+            stale_pyc.write_bytes(b"stale")
+
+            bad_buf = io.BytesIO()
+            with zipfile.ZipFile(bad_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("NSHUB-main/README.md", "incomplete")
+            with self.assertRaises(ValueError):
+                gs._extract_repo_zip_safely(app_dir, bad_buf.getvalue())
+            self.assertEqual(target_run.read_text(encoding="utf-8"), "# original intact\n")
+            self.assertTrue(stale_pyc.exists())
+
+            good_buf = io.BytesIO()
+            with zipfile.ZipFile(good_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("NSHUB-main/run_bot.py", "# atomic updated\n")
+                zf.writestr("NSHUB-main/bot/helper.py", "OK = 1\n")
+            updated_cnt, _req_ch = gs._extract_repo_zip_safely(app_dir, good_buf.getvalue())
+            self.assertEqual(updated_cnt, 2)
+            self.assertEqual(target_run.read_text(encoding="utf-8"), "# atomic updated\n")
+            self.assertFalse(stale_pyc.exists())
+
+            # 2) load_config cleanly parses UTF-8 BOM config & backs up corrupt JSON
+            bom_cfg_path = app_dir / "bom_config.json"
+            bom_cfg_path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"mission_mode": "fierce_cats", "character_slot": 4}).encode("utf-8"))
+            bom_cfg = load_config(bom_cfg_path)
+            self.assertEqual(bom_cfg.mission_mode, "fierce_cats")
+            self.assertEqual(bom_cfg.character_slot, 4)
+
+            corrupt_path = app_dir / "corrupt_config.json"
+            corrupt_path.write_text("{broken json", encoding="utf-8")
+            recovered_cfg = load_config(corrupt_path)
+            self.assertEqual(recovered_cfg.mission_mode, "turkey_pumpkin")
+            self.assertTrue((app_dir / "corrupt_config.json.corrupt.bak").is_file())
+
+            # 3) CdpBrowserSession.ensure_connected retries Safe GPU (without --enable-gpu-rasterization) after early exit
+            launch_flags: list[bool] = []
+
+            class _ProcExitEarly:
+                def __init__(self, rc: int = 1) -> None:
+                    self.returncode = rc
+
+                def poll(self):
+                    return self.returncode
+
+            class _ProcRunning:
+                returncode = None
+
+                def poll(self):
+                    return None
+
+            sess = CdpBrowserSession(port=9555, profile_dir=app_dir / "bp", auto_launch=True, maximized=False)
+
+            def _fake_launch(*, safe_gpu: bool = False) -> None:
+                launch_flags.append(safe_gpu)
+                sess._launched_proc = _ProcExitEarly() if not safe_gpu else _ProcRunning()  # type: ignore[assignment]
+
+            connect_calls = 0
+
+            def _fake_connect(*, port=None, require_hint_match=True) -> bool:
+                nonlocal connect_calls
+                connect_calls += 1
+                if require_hint_match:
+                    return False
+                return bool(launch_flags and launch_flags[-1] is True)
+
+            with (
+                patch.object(sess, "_launch_browser", side_effect=_fake_launch),
+                patch.object(sess, "_connect_existing", side_effect=_fake_connect),
+                patch.object(sess, "_schedule_startup_scroll"),
+            ):
+                sess.ensure_connected(wait_seconds=1.0)
+            self.assertEqual(launch_flags, [False, True])
+
+            # 4) build_friend_zip includes data/game_catalog.json & data/mission_blueprints.json
+            out_zip, _cnt = build_friend_zip(PROJECT_DIR, app_dir / "friend_out.zip")
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("NSHUB/data/game_catalog.json", names)
+                self.assertIn("NSHUB/data/mission_blueprints.json", names)
+
+    def test_cross_pc_tp_mission_wide_screen_retry_and_active_scene_engine(self) -> None:
+        from bot.card_minigame import _detect_pair_grid_origin
+        from bot.git_sync import _is_safe_http_update_path
+        from bot.scene_engine import ActiveSceneEngine, SCENE_GRAPH_FILENAME
+        from bot.seal_minigame import (
+            LEFT_SCROLL_H_REF,
+            LEFT_SCROLL_W_REF,
+            LEFT_SCROLL_X0_REL,
+            LEFT_SCROLL_Y0_REL,
+            RUNE_BTN_CENTERS_REL,
+            detect_kekkai_seal_board,
+        )
+        from bot.village_popups import estimate_village_canvas_bounds
+
+        # 1) Wide 1920x1000 uncropped TP Mission Room navigation MUST keep UI scale == 1.0 & verify Other tab
+        grade_a_patch = make_distinct_patch(34, 120, (220, 110, 20), (140, 60, 10), "bars")
+        loaded = {
+            "btn_grade_a_mission": load_template_from_array(
+                TemplateSpec(name="btn_grade_a_mission", filename="btn_grade_a_mission.png", threshold=0.80, check_color=True),
+                grade_a_patch,
+            ),
+        }
+        # Put centered 960px Ninja Saga stage inside 1920x1000 capture (margin = 480)
+        f_grade_wide = np.full((1000, 1920, 3), 18, dtype=np.uint8)
+        f_grade_wide[60:840, 480:1440] = (40, 46, 54)
+        # Button at canonical stage pos (617, 268) -> wide frame (480+617=1097, 268)
+        f_grade_wide[268:302, 1097:1217] = grade_a_patch
+        f_other_wide = np.full((1000, 1920, 3), 18, dtype=np.uint8)
+        f_other_wide[60:840, 480:1440] = (44, 52, 60)
+
+        cfg = BotConfig(
+            mission_mode="cat_msn171",
+            mission_name="[TP] Lv 40 · The Kekkai in the Forest (Hal 1·B2)",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            post_action_wait_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+        )
+        clk = FakeClock()
+        # Simulate slow Ruffle PC where frame #2 STILL shows btn_grade_a_mission before frame #3 switches to Other tab!
+        runner = BossMissionRunner(
+            cfg,
+            loaded,
+            FakeScreenBackend([f_grade_wide, f_grade_wide, f_other_wide]),
+            FakeInputBackend(clk),
+            clock=clk,
+            base_dir=None,
+        )
+        runner.last_nav_click_name = "btn_mission_room"
+
+        out1 = runner.step()
+        self.assertEqual(out1.action, "click_mission_other_tab")
+        assert out1.click_point is not None
+        # Must use anchor width scale (1.0x -> dx=+87, dy=-192), NOT 1920/960 = 2.0x!
+        self.assertAlmostEqual(out1.click_point[0], 1157 + 87, delta=55)
+        self.assertAlmostEqual(out1.click_point[1], 285 - 192, delta=25)
+
+        clk.advance(0.4)
+        out2 = runner.step()
+        self.assertEqual(out2.action, "debounce_nav")
+
+        out3 = runner.step()
+        self.assertEqual(out3.action, "click_grade_a_mission")
+        assert out3.click_point is not None
+        self.assertAlmostEqual(out3.click_point[0], 1157, delta=55)
+        self.assertAlmostEqual(out3.click_point[1], 285 + 89, delta=20)
+
+        # 2) Wide 1920x1000 uncropped TP minigames & village canvas detection
+        f_pair_wide = np.full((1000, 1920, 3), 20, dtype=np.uint8)
+        f_pair_wide[60:840, 480:1440] = (95, 78, 60)
+        cv2.circle(f_pair_wide, (960, 420), 90, (210, 180, 110), -1)
+        bounds = estimate_village_canvas_bounds(f_pair_wide)
+        self.assertEqual(bounds, (480, 0, 960, 780))
+
+        explicit_bounds = estimate_village_canvas_bounds(f_pair_wide, stage_rect=(490, 90, 960, 780))
+        self.assertEqual(explicit_bounds, (490, 90, 960, 780))
+
+        pg_scale, pg_gx, pg_gy, on_scroll = _detect_pair_grid_origin(f_pair_wide)
+        self.assertFalse(on_scroll)
+        self.assertAlmostEqual(pg_scale, 1.0, places=2)
+        self.assertAlmostEqual(pg_gx, 480.0, delta=2.0)
+
+        # Synthetic centered 960px Seal board inside 1920x1000 uncropped browser frame
+        f_seal_wide = np.full((1000, 1920, 3), 24, dtype=np.uint8)
+        f_seal_wide[0:550, 480:1440] = 28
+        cv2.rectangle(f_seal_wide, (480 + 535, 2), (480 + 940, 549), (42, 85, 145), -1)
+        x0_s = 480 + int(round(LEFT_SCROLL_X0_REL))
+        y0_s = int(round(LEFT_SCROLL_Y0_REL))
+        x1_s = x0_s + int(round(LEFT_SCROLL_W_REF))
+        y1_s = y0_s + int(round(LEFT_SCROLL_H_REF))
+        cv2.rectangle(f_seal_wide, (x0_s, y0_s), (x1_s, y1_s), (202, 230, 249), -1)
+        for rx, ry in RUNE_BTN_CENTERS_REL:
+            cv2.circle(f_seal_wide, (480 + int(round(rx)), int(round(ry))), 26, (60, 180, 220), -1)
+        seal_board = detect_kekkai_seal_board(f_seal_wide)
+        self.assertIsNotNone(seal_board)
+        assert seal_board is not None
+        self.assertGreaterEqual(seal_board.scroll_box[0], 480)
+
+        # 3) ActiveSceneEngine: clustering, transitions, dead-click pruning, cross-PC healing & recovery
+        self.assertFalse(_is_safe_http_update_path(SCENE_GRAPH_FILENAME))
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            eng = ActiveSceneEngine(app_dir)
+
+            scene_a = np.full((780, 960, 3), 40, dtype=np.uint8)
+            cv2.rectangle(scene_a, (120, 160), (460, 420), (200, 90, 40), -1)
+            cv2.circle(scene_a, (700, 260), 75, (50, 210, 120), -1)
+            scene_a_noise = scene_a.copy()
+            scene_a_noise[10:20, 10:20] = 45
+
+            scene_b = np.full((780, 960, 3), 25, dtype=np.uint8)
+            cv2.rectangle(scene_b, (60, 80), (880, 680), (35, 130, 190), -1)
+
+            fp_a1 = eng.observe_scene(scene_a, scene_type="mission_room", mission_mode="cat_msn171", stage_rect=(0, 0, 960, 780), now=1.0)
+            fp_a2 = eng.observe_scene(scene_a_noise, scene_type="mission_room", mission_mode="cat_msn171", stage_rect=(0, 0, 960, 780), now=2.0)
+            self.assertEqual(fp_a1.cluster_id, fp_a2.cluster_id)
+
+            # Record 2 successful transitions with a heal crop -> writes templates_local/btn_grade_a_mission.png
+            heal_crop = make_distinct_patch(32, 90, (50, 160, 220), (240, 240, 240), "bars")
+            for t_idx in range(2):
+                t0 = 10.0 + t_idx * 5.0
+                fp_cur = eng.observe_scene(scene_a, scene_type="mission_room", mission_mode="cat_msn171", stage_rect=(0, 0, 960, 780), now=t0)
+                eng.record_click(
+                    fp_cur,
+                    "btn_grade_a_mission",
+                    (672, 312),
+                    stage_rect=(0, 0, 960, 780),
+                    mission_mode="cat_msn171",
+                    now=t0,
+                    heal_candidate=("btn_grade_a_mission", heal_crop) if t_idx == 0 else None,
+                )
+                eng.observe_scene(scene_b, scene_type="mission_list", mission_mode="cat_msn171", stage_rect=(0, 0, 960, 780), now=t0 + 0.4)
+
+            self.assertTrue((app_dir / "templates_local" / "btn_grade_a_mission.png").is_file())
+            self.assertIn("btn_grade_a_mission", eng.healed_templates)
+
+            # Dead-click pruning after 4 stuck clicks with zero scene transitions
+            for d_idx in range(4):
+                td = 30.0 + d_idx * 3.0
+                eng.record_click(fp_a1, "broken_btn", (100, 100), stage_rect=(0, 0, 960, 780), mission_mode="cat_msn171", now=td)
+                eng.observe_scene(scene_a, scene_type="mission_room", mission_mode="cat_msn171", stage_rect=(0, 0, 960, 780), now=td + 1.5)
+            self.assertTrue(eng.is_action_dead(fp_a1.cluster_id, "broken_btn"))
+
+            eng.observe_scene(f_seal_wide, scene_type="minigame_seal", mission_mode="cat_msn171", stage_rect=(480, 0, 960, 780), now=40.0)
+            eng.note_mission_completed("cat_msn171", blueprint_kind="minigame_quiz")
+            self.assertEqual(eng.classify_mission_archetype("cat_msn171"), "kekkai_seal")
+            self.assertEqual(eng.classify_mission_archetype("cat_msn172", blueprint_kind="minigame_quiz"), "tp_card_minigame")
+            eng.observe_scene(scene_a, scene_type="map_walk", mission_mode="fierce_cats", stage_rect=(0, 0, 960, 780), now=41.0)
+            eng.observe_scene(scene_b, scene_type="battle", mission_mode="fierce_cats", stage_rect=(0, 0, 960, 780), now=42.0)
+            self.assertEqual(eng.classify_mission_archetype("fierce_cats"), "walk_and_battle")
+            eng.flush(force=True)
+            self.assertTrue((app_dir / SCENE_GRAPH_FILENAME).is_file())
+
+            # Reload in fresh instance & project suggestion onto DIFFERENT PC resolution/offset (1920x1000, stage=(480,120,960,780))
+            eng2 = ActiveSceneEngine(app_dir)
+            wide_frame_a = np.full((1000, 1920, 3), 20, dtype=np.uint8)
+            wide_frame_a[120:900, 480:1440] = scene_a
+            fp_wide = eng2.observe_scene(
+                wide_frame_a,
+                scene_type="unknown",
+                mission_mode="cat_msn171",
+                stage_rect=(480, 120, 960, 780),
+                now=50.0,
+            )
+            rec = eng2.suggest_recovery_action(
+                fp_wide,
+                stage_rect=(480, 120, 960, 780),
+                mission_mode="cat_msn171",
+            )
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            sug, (rx, ry) = rec
+            self.assertEqual(sug.action_name, "btn_grade_a_mission")
+            self.assertAlmostEqual(rx, 480 + 672, delta=4)
+            self.assertAlmostEqual(ry, 120 + 312, delta=4)
+
 
 if __name__ == "__main__":
     unittest.main()

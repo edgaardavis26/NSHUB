@@ -290,7 +290,7 @@ def _detect_seal_level_on_parchment(
     return best_lvl if best_val > 0.12 else 3
 
 
-def detect_kekkai_seal_board(
+def _detect_kekkai_seal_board_core(
     frame_bgr: np.ndarray,
     offset_x: int = 0,
     offset_y: int = 0,
@@ -547,6 +547,25 @@ def detect_kekkai_seal_board(
         clear_center=(offset_x + clr_fx, offset_y + clr_fy),
         history_rows=tuple(history_rows),
     )
+
+
+def detect_kekkai_seal_board(
+    frame_bgr: np.ndarray,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> KekkaiSealBoard | None:
+    """Detect Seal puzzle layout on canonical, scaled, tall-uncropped, or wide-uncropped frames."""
+    board = _detect_kekkai_seal_board_core(frame_bgr, offset_x=offset_x, offset_y=offset_y)
+    if board is not None or frame_bgr is None or frame_bgr.ndim != 3:
+        return board
+    fh, fw = frame_bgr.shape[:2]
+    is_tall_uncropped = fh >= int(round(min(fw, 960) * 1.15))
+    if not is_tall_uncropped and fw >= 1040:
+        x_mid = max(0, (fw - 960) // 2)
+        sub = frame_bgr[:, x_mid : min(fw, x_mid + 960)]
+        if sub.shape[1] >= 480:
+            return _detect_kekkai_seal_board_core(sub, offset_x=offset_x + x_mid, offset_y=offset_y)
+    return None
 
 
 def _is_kekkai_open_scroll_or_board(frame_bgr: np.ndarray, sx0: int, sy0: int, sw: int, sh: int) -> bool:

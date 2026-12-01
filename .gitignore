@@ -15,6 +15,7 @@ templates/popup_wyz_joined.png
 templates/popup_emdiphi_joined.png
 templates/btn_recruit_candidate_*.png
 nshub_brain.json
+nshub_scene_graph.json
 templates_local/
 .nshub_version.json
 amf_schema_report.json

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -1436,7 +1440,25 @@ def load_config(config_path: Path) -> BotConfig:
     """Load BotConfig from JSON file, filling defaults for omitted fields."""
     raw: dict[str, Any] = {}
     if config_path.exists():
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        try:
+            parsed = json.loads(config_path.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed, dict):
+                raw = parsed
+            else:
+                raise json.JSONDecodeError("Root config harus berupa objek JSON", "", 0)
+        except json.JSONDecodeError as exc:
+            bak_path = config_path.with_name(config_path.name + ".corrupt.bak")
+            try:
+                shutil.copy2(config_path, bak_path)
+            except OSError:
+                pass
+            _logger.warning(
+                "File config rusak (%s) — di-backup ke %s dan memakai pengaturan default: %s",
+                config_path.name,
+                bak_path.name,
+                exc,
+            )
+            raw = {}
 
     default_threshold = float(raw.get("match_threshold", 0.85))
     default_brightness = float(raw.get("brightness_tolerance", 0.25))

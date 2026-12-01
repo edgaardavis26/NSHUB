@@ -472,7 +472,11 @@ class ScrollCardSequenceSolver:
         )
 
 
-def _detect_pair_grid_origin(frame_bgr: np.ndarray) -> tuple[float, float, float, bool]:
+def _detect_pair_grid_origin(
+    frame_bgr: np.ndarray,
+    *,
+    stage_rect: tuple[int, int, int, int] | None = None,
+) -> tuple[float, float, float, bool]:
     """Return (scale, gx, gy, on_cream_scroll) for MemoryPairGridSolver."""
     fh, fw = frame_bgr.shape[:2]
     b = frame_bgr[:, :, 0]
@@ -501,12 +505,26 @@ def _detect_pair_grid_origin(frame_bgr: np.ndarray) -> tuple[float, float, float
         gy = sy0 - 134.0 * scale
         return scale, gx, gy, True
 
+    if stage_rect is not None and len(stage_rect) == 4:
+        rx0, ry0, rw, rh = (int(v) for v in stage_rect)
+        if rw >= 300 and rh >= 200:
+            scale = rw / 960.0
+            return scale, float(rx0), float(ry0), False
+
     if fh >= int(round(min(fw, 960) * 1.15)):
         cw = min(fw, 960) if fw >= 960 else fw
         scale = cw / 960.0
         gx = (fw - 960.0 * scale) / 2.0
         gy = float(int(round(fh * 0.20)))
         return scale, gx, gy, False
+
+    if fw >= 1060:
+        margin = (fw - 960) // 2
+        if margin >= 45:
+            margin_std = 0.5 * (float(frame_bgr[:, :margin].std()) + float(frame_bgr[:, fw - margin :].std()))
+            center_std = float(frame_bgr[:, margin : margin + 960].std())
+            if margin_std < 28.0 and margin_std + 4.0 < center_std:
+                return 1.0, float(margin), 0.0, False
 
     scale = min(fw / 960.0, fh / 780.0) if fw >= 480 else 1.0
     gx = (fw - 960.0 * scale) / 2.0
@@ -555,11 +573,12 @@ class MemoryPairGridSolver:
         *,
         offset_x: int = 0,
         offset_y: int = 0,
+        stage_rect: tuple[int, int, int, int] | None = None,
     ) -> CardSolverAction | None:
         if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 320 or frame_bgr.shape[1] < 480:
             return None
         fh, fw = frame_bgr.shape[:2]
-        scale, gx, gy, on_cream_scroll = _detect_pair_grid_origin(frame_bgr)
+        scale, gx, gy, on_cream_scroll = _detect_pair_grid_origin(frame_bgr, stage_rect=stage_rect)
         centers = self._slot_centers(scale, gx, gy, offset_x, offset_y)
 
         sx0 = max(0, int(round(gx + PAIR_START_BOX_REL[0] * scale)))
@@ -778,11 +797,12 @@ class SpeedMatchingSolver:
         *,
         offset_x: int = 0,
         offset_y: int = 0,
+        stage_rect: tuple[int, int, int, int] | None = None,
     ) -> CardSolverAction | None:
         if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 320 or frame_bgr.shape[1] < 480:
             return None
         fh, fw = frame_bgr.shape[:2]
-        scale, gx, gy, on_cream_scroll = _detect_pair_grid_origin(frame_bgr)
+        scale, gx, gy, on_cream_scroll = _detect_pair_grid_origin(frame_bgr, stage_rect=stage_rect)
         if not on_cream_scroll:
             return None
 
