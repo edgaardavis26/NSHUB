@@ -363,6 +363,9 @@ class SelfLearningBrain:
         # 7. Persistent all-time ROI leaderboard
         self.roi_profiles: dict[str, dict[str, object]] = {}
 
+        # 8. Learned map walk encounter hotspots per mission_key -> [{"xf": float, "yf": float, "hits": float}, ...]
+        self.mission_walk_hotspots: dict[str, list[dict[str, float]]] = {}
+
         if self.base_dir is not None:
             self.load()
 
@@ -428,6 +431,23 @@ class SelfLearningBrain:
                 for k, v in raw["roi_profiles"].items()
                 if isinstance(v, dict)
             }
+        if isinstance(raw.get("mission_walk_hotspots"), dict):
+            loaded_hs: dict[str, list[dict[str, float]]] = {}
+            for k, items in raw["mission_walk_hotspots"].items():
+                if not isinstance(items, list):
+                    continue
+                clean_list = [
+                    {
+                        "xf": float(item["xf"]),
+                        "yf": float(item["yf"]),
+                        "hits": float(item.get("hits", 1.0)),
+                    }
+                    for item in items
+                    if isinstance(item, dict) and "xf" in item and "yf" in item
+                ]
+                if clean_list:
+                    loaded_hs[str(k)] = clean_list
+            self.mission_walk_hotspots = loaded_hs
 
     def save(self, *, force: bool = False) -> None:
         if not self.persist or self.brain_path is None:
@@ -448,6 +468,7 @@ class SelfLearningBrain:
             "cp_fail_samples": self._cp_fail_samples,
             "forest_offsets": self.forest_offsets,
             "roi_profiles": self.roi_profiles,
+            "mission_walk_hotspots": self.mission_walk_hotspots,
         }
         try:
             self.brain_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1059,6 +1080,43 @@ class SelfLearningBrain:
             return (0, 1, 2)
         ordered = sorted((0, 1, 2), key=lambda idx: (-int(counts.get(str(idx), 0)), idx))
         return (ordered[0], ordered[1], ordered[2])
+
+    def record_mission_walk_hotspot(self, mission_key: str, xf: float, yf: float) -> None:
+        """Record an approach/walk click fraction that directly triggered a battle encounter."""
+        key = str(mission_key or "").strip()
+        if not key:
+            return
+        cx = max(0.06, min(0.96, float(xf)))
+        cy = max(0.24, min(0.78, float(yf)))
+        entries = self.mission_walk_hotspots.setdefault(key, [])
+        merged = False
+        for entry in entries:
+            ex = float(entry.get("xf", 0.5))
+            ey = float(entry.get("yf", 0.5))
+            if ((ex - cx) ** 2 + (ey - cy) ** 2) ** 0.5 <= 0.08:
+                entry["xf"] = round(_ema(ex, cx, alpha=0.35), 4)
+                entry["yf"] = round(_ema(ey, cy, alpha=0.35), 4)
+                entry["hits"] = float(entry.get("hits", 1.0)) + 1.0
+                merged = True
+                break
+        if not merged:
+            entries.append({"xf": round(cx, 4), "yf": round(cy, 4), "hits": 1.0})
+        entries.sort(key=lambda item: float(item.get("hits", 0.0)), reverse=True)
+        if len(entries) > 4:
+            del entries[4:]
+        self._mark_dirty()
+
+    def get_mission_walk_hotspots(self, mission_key: str) -> list[tuple[float, float]]:
+        """Return learned encounter walk fractions ordered from highest hit count to lowest."""
+        key = str(mission_key or "").strip()
+        if not key:
+            return []
+        entries = sorted(
+            self.mission_walk_hotspots.get(key, ()),
+            key=lambda item: float(item.get("hits", 0.0)),
+            reverse=True,
+        )
+        return [(float(item["xf"]), float(item["yf"])) for item in entries if "xf" in item and "yf" in item]
 
     # ------------------------------------------------------------------
     # 7. Auto-Pilot Best ROI Memory & Report

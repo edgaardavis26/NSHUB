@@ -73,6 +73,7 @@ from bot.config import (
     MANUAL_ATTACK_OPTIONS,
     MISSION_MODE_LABELS,
     SLOT_ACTIONS,
+    TemplateSpec,
     normalize_eudemon_monster,
     normalize_priority_skill,
     normalize_thanksgiving_enemy,
@@ -98,7 +99,7 @@ from bot.self_learning import (
     estimate_enemy_hp_ratio,
     format_enemy_status_line,
 )
-from bot.vision import LoadedTemplate, MatchResult, TemplateMatcher, save_debug_frame
+from bot.vision import LoadedTemplate, MatchResult, TemplateMatcher, load_template_from_array, save_debug_frame
 import re
 import sys
 
@@ -423,6 +424,12 @@ class BossMissionRunner:
         self._last_marginal_match: tuple[str, np.ndarray, float] | None = None
         self._last_frame_ctx: tuple[np.ndarray, int, int] | None = None
         self._last_battle_cp_ratio: float | None = None
+        self._step_inspect_cache: dict[tuple[str, int, int], MatchResult | None] = {}
+        self._step_frame_id: int = 0
+        self._step_canvas_roi: tuple[np.ndarray, int, int] | None = None
+        self._step_minigame_active: bool | None = None
+        self._multiscale_tmpl_cache: dict[tuple[str, float], LoadedTemplate] = {}
+        self._last_walk_coord: tuple[str, float, float, float] | None = None
 
         self.stop_reason: StopReason | None = None
         if base_dir is not None:
@@ -532,6 +539,12 @@ class BossMissionRunner:
         spec = self._active_custom_mission()
         return spec is not None and spec.category in ("grade_a", "grade_b", "grade_c", "special", "tp", "daily")
 
+    def _reset_step_caches(self, frame_id: int = 0) -> None:
+        self._step_frame_id = frame_id
+        self._step_inspect_cache.clear()
+        self._step_canvas_roi = None
+        self._step_minigame_active = None
+
     def _inspect(
         self,
         name: str,
@@ -539,10 +552,111 @@ class BossMissionRunner:
         offset_x: int,
         offset_y: int,
     ) -> MatchResult | None:
+        frame_id = id(frame)
+        if frame_id != self._step_frame_id:
+            self._reset_step_caches(frame_id)
+        key = (name, offset_x, offset_y)
+        if key in self._step_inspect_cache:
+            return self._step_inspect_cache[key]
+
         tmpl = self.templates.get(name)
         if tmpl is None:
+            self._step_inspect_cache[key] = None
             return None
-        return self.matcher.inspect(frame, tmpl, offset_x=offset_x, offset_y=offset_y)
+
+        fh, fw = frame.shape[:2]
+        if (
+            fh >= int(round(min(fw, 960) * 1.15))
+            and name not in ("popup_captcha", "popup_defeat")
+        ):
+            if self._step_canvas_roi is None:
+                cx0, cy0, cw, ch = estimate_village_canvas_bounds(frame)
+                rx0 = max(0, cx0 - 28)
+                rx1 = min(fw, cx0 + cw + 28)
+                ry0 = max(0, cy0 - 80)
+                ry1 = min(fh, cy0 + ch + 120)
+                self._step_canvas_roi = (frame[ry0:ry1, rx0:rx1], rx0, ry0)
+            sub_frame, sub_ox, sub_oy = self._step_canvas_roi
+            if tmpl.width <= sub_frame.shape[1] and tmpl.height <= sub_frame.shape[0]:
+                res = self.matcher.inspect(
+                    sub_frame,
+                    tmpl,
+                    offset_x=offset_x + sub_ox,
+                    offset_y=offset_y + sub_oy,
+                )
+                self._step_inspect_cache[key] = res
+                return res
+
+        res = self.matcher.inspect(frame, tmpl, offset_x=offset_x, offset_y=offset_y)
+        self._step_inspect_cache[key] = res
+        return res
+
+    def _inspect_multiscale(
+        self,
+        name: str,
+        frame: np.ndarray,
+        offset_x: int,
+        offset_y: int,
+        scales: tuple[float, ...] = (1.0, 0.85, 1.15, 1.30),
+    ) -> MatchResult | None:
+        """Inspect a template across scale factors with per-step caching."""
+        frame_id = id(frame)
+        if frame_id != self._step_frame_id:
+            self._reset_step_caches(frame_id)
+        ms_key = (f"{name}__ms", offset_x, offset_y)
+        if ms_key in self._step_inspect_cache:
+            return self._step_inspect_cache[ms_key]
+
+        base_tmpl = self.templates.get(name)
+        if base_tmpl is None:
+            self._step_inspect_cache[ms_key] = None
+            return None
+
+        best_res: MatchResult | None = None
+        for sc in scales:
+            if abs(sc - 1.0) <= 0.02:
+                cand = self._inspect(name, frame, offset_x, offset_y)
+            else:
+                scaled_tmpl = self._multiscale_tmpl_cache.get((name, sc))
+                if scaled_tmpl is None:
+                    nw = max(12, int(round(base_tmpl.width * sc)))
+                    nh = max(12, int(round(base_tmpl.height * sc)))
+                    resized = cv2.resize(
+                        base_tmpl.bgr,
+                        (nw, nh),
+                        interpolation=cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR,
+                    )
+                    spec = TemplateSpec(
+                        name=base_tmpl.spec.name,
+                        filename=base_tmpl.spec.filename,
+                        threshold=base_tmpl.spec.threshold,
+                        brightness_tolerance=base_tmpl.spec.brightness_tolerance,
+                        check_color=base_tmpl.spec.check_color,
+                    )
+                    scaled_tmpl = load_template_from_array(spec, resized)
+                    self._multiscale_tmpl_cache[(name, sc)] = scaled_tmpl
+                fh, fw = frame.shape[:2]
+                if fh >= int(round(min(fw, 960) * 1.15)) and self._step_canvas_roi is not None:
+                    sub_frame, sub_ox, sub_oy = self._step_canvas_roi
+                    cand = self.matcher.inspect(
+                        sub_frame,
+                        scaled_tmpl,
+                        offset_x=offset_x + sub_ox,
+                        offset_y=offset_y + sub_oy,
+                    )
+                else:
+                    cand = self.matcher.inspect(frame, scaled_tmpl, offset_x=offset_x, offset_y=offset_y)
+
+            if cand is None:
+                continue
+            if best_res is None or cand.score > best_res.score:
+                best_res = cand
+            if cand.matched or self._is_visually_disabled(cand):
+                best_res = cand
+                break
+
+        self._step_inspect_cache[ms_key] = best_res
+        return best_res
 
     def _pick_click_point(self, match: MatchResult) -> tuple[int, int]:
         assert match.box is not None and match.center is not None
@@ -644,6 +758,17 @@ class BossMissionRunner:
                 npc_nm, off_idx = self._last_forest_npc_and_offset
                 self.brain.record_forest_offset_success(npc_nm, off_idx)
                 self._last_forest_npc_and_offset = None
+            if self._last_walk_coord is not None:
+                m_key, walk_xf, walk_yf, walk_at = self._last_walk_coord
+                if (now - walk_at) <= 10.0:
+                    self.brain.record_mission_walk_hotspot(m_key, walk_xf, walk_yf)
+                    logger.info(
+                        "Brain mempelajari posisi musuh %s: (%.2f, %.2f) agar run berikutnya langsung mendekat.",
+                        m_key,
+                        walk_xf,
+                        walk_yf,
+                    )
+                self._last_walk_coord = None
             self._forest_walk_attempts = 0
             self._repeat_click_name = None
             self._repeat_click_count = 0
@@ -760,6 +885,7 @@ class BossMissionRunner:
         self.last_enemy_summary = ""
         self._battle_enemy_hints.clear()
         self._enemy_hints_wave_count = 0
+        self._last_walk_coord = None
         self._reset_turn_flags()
 
     def _detect_enriched_enemies(
@@ -1175,12 +1301,17 @@ class BossMissionRunner:
                 inspected[tmpl_name] = self._inspect(tmpl_name, frame, ox, oy)
             return inspected[tmpl_name]
 
-        # Fast-check core turn bar anchors first; check remaining jutsus only if anchors absent.
+        # Fast-check core turn bar anchors first; check remaining jutsus / Stun Dodge only if anchors absent.
         core_anchors = ("btn_attack", "btn_charge", "btn_jutsu_purple", "btn_jutsu_menu", "btn_jutsu_close")
         turn_ui_visible = any(
             (res := _get(name)) is not None and res.matched
             for name in core_anchors
         )
+        dodge_res: MatchResult | None = None
+        if not turn_ui_visible:
+            dodge_res = self._inspect_multiscale("btn_dodge", frame, ox, oy)
+            if dodge_res is not None and dodge_res.matched:
+                turn_ui_visible = True
         if not turn_ui_visible and (
             self.in_battle or not any(name in self.templates for name in core_anchors)
         ):
@@ -1189,6 +1320,10 @@ class BossMissionRunner:
                 if res is not None and res.matched:
                     turn_ui_visible = True
                     break
+            if not turn_ui_visible:
+                s_chk = self._inspect_multiscale("btn_class_sensor", frame, ox, oy)
+                if s_chk is not None and s_chk.matched:
+                    turn_ui_visible = True
 
         if not turn_ui_visible:
             if self.in_battle:
@@ -1201,6 +1336,15 @@ class BossMissionRunner:
             self._turn_counted_this_turn = True
             self.battle_turn_count += 1
 
+        atk_res_now = _get("btn_attack")
+        chg_res_now = _get("btn_charge")
+        atk_ready = bool(atk_res_now and atk_res_now.matched)
+        chg_ready = bool(chg_res_now and chg_res_now.matched)
+        # Same-turn immediate attack after Sensor Class Dispel successfully removes Stun/Restriction!
+        if self.action_taken_this_turn and self.last_turn_action_kind == "class_sensor" and (atk_ready or chg_ready):
+            self.action_taken_this_turn = False
+            self.restriction_seen_this_turn = False
+
         # Check Restriction / "You cannot..." banner: immediately block all Jutsus and try Attack;
         # if Attack still fails / cannot-act banner remains, fall back to Charge.
         restriction_res = _get("banner_restriction")
@@ -1211,7 +1355,7 @@ class BossMissionRunner:
         if restriction_hit and not self.restriction_seen_this_turn:
             logger.info(
                 "Tanda Restriction terdeteksi ('You cannot use skills when afflicted by Restriction') "
-                "— semua Jutsu dilewati, coba Attack biasa."
+                "— semua Jutsu dilewati, coba Sensor Class Dispel / Attack biasa."
             )
             self.restriction_seen_this_turn = True
             self.blocked_actions_this_turn.update(JUTSU_ACTIONS)
@@ -1247,11 +1391,94 @@ class BossMissionRunner:
                 self.blocked_actions_this_turn.add(self.last_turn_action_kind)
                 if (
                     not self.restriction_seen_this_turn
-                    and self.last_turn_action_kind not in ("attack", "charge")
+                    and self.last_turn_action_kind not in ("attack", "charge", "dodge", "class_sensor")
                     and self._last_battle_cp_ratio is not None
                 ):
                     self.brain.record_cp_skill_outcome(self._last_battle_cp_ratio, succeeded=False)
             self.action_taken_this_turn = False
+
+        # Tactical Stun / Restriction Sensor Class Dispel vs Dodge
+        if not atk_ready and not chg_ready:
+            if dodge_res is None:
+                dodge_res = self._inspect_multiscale("btn_dodge", frame, ox, oy)
+            sensor_res = self._inspect_multiscale("btn_class_sensor", frame, ox, oy)
+            dodge_ready = bool(dodge_res and dodge_res.matched)
+            sensor_ready = bool(sensor_res and sensor_res.matched)
+        else:
+            sensor_res = None
+            dodge_ready = False
+            sensor_ready = False
+        if (dodge_ready or sensor_ready) and not atk_ready and not chg_ready:
+            enemies_stun = self._detect_enriched_enemies(frame, ox, oy)
+            enemy_hp_stun = enemies_stun[0].hp_ratio if enemies_stun else estimate_enemy_hp_ratio(frame)
+            player_hp_stun: float | None = None
+            hud_stun = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
+            if hud_stun is not None:
+                player_hp_stun = hud_stun.hp_ratio
+            save_cd_with_dodge = (
+                dodge_ready
+                and len(enemies_stun) == 1
+                and enemy_hp_stun is not None
+                and enemy_hp_stun <= 0.25
+                and (player_hp_stun is None or player_hp_stun >= 0.72)
+            )
+            if (
+                sensor_ready
+                and sensor_res is not None
+                and "class_sensor" not in self.blocked_actions_this_turn
+                and not save_cd_with_dodge
+            ):
+                pt = self._perform_click(
+                    sensor_res,
+                    "aktifkan Sensor Class Dispel (hapus Stun/Debuff negatif)",
+                    unhover=True,
+                )
+                self.action_taken_this_turn = True
+                self.last_turn_action_kind = "class_sensor"
+                self.last_turn_action_at = self.clock()
+                self.last_battle_activity_at = self.last_turn_action_at
+                self.inputs.sleep(min(0.18, self.config.post_action_wait_seconds * 0.6))
+                return StepOutcome(
+                    action="cast_class_sensor",
+                    clicked_template="btn_class_sensor",
+                    click_point=pt,
+                )
+            if dodge_ready and dodge_res is not None and "dodge" not in self.blocked_actions_this_turn:
+                dodge_reason = (
+                    f"hemat Cooldown Sensor (1 musuh sekarat HP {enemy_hp_stun:.0%}) -> pilih Dodge"
+                    if save_cd_with_dodge and enemy_hp_stun is not None
+                    else "sedang Stun / Sensor Class cooldown -> tekan Dodge"
+                )
+                pt = self._perform_click(dodge_res, dodge_reason, unhover=True)
+                self.action_taken_this_turn = True
+                self.last_turn_action_kind = "dodge"
+                self.last_turn_action_at = self.clock()
+                self.last_battle_activity_at = self.last_turn_action_at
+                self.inputs.sleep(self.config.post_action_wait_seconds * 0.6)
+                return StepOutcome(
+                    action="cast_dodge",
+                    clicked_template="btn_dodge",
+                    click_point=pt,
+                )
+
+        if restriction_hit and "class_sensor" not in self.blocked_actions_this_turn:
+            sensor_res = self._inspect_multiscale("btn_class_sensor", frame, ox, oy)
+            if sensor_res and sensor_res.matched:
+                pt = self._perform_click(
+                    sensor_res,
+                    "aktifkan Sensor Class Dispel (hapus Restriction)",
+                    unhover=True,
+                )
+                self.action_taken_this_turn = True
+                self.last_turn_action_kind = "class_sensor"
+                self.last_turn_action_at = self.clock()
+                self.last_battle_activity_at = self.last_turn_action_at
+                self.inputs.sleep(min(0.18, self.config.post_action_wait_seconds * 0.6))
+                return StepOutcome(
+                    action="cast_class_sensor",
+                    clicked_template="btn_class_sensor",
+                    click_point=pt,
+                )
 
         jutsu_menu = _get("btn_jutsu_menu")
         jutsu_close = _get("btn_jutsu_close")
@@ -2855,15 +3082,18 @@ class BossMissionRunner:
         if fh < 200 or fw < 320:
             return None
         for non_forest_tmpl in (
-            "btn_recruit",
             "btn_mission_room",
             "btn_grade_a_mission",
             "btn_mission_next_page",
             "btn_char_play",
+            "btn_play_character",
+            "btn_eudemon_garden",
             "btn_event_turkey",
             "btn_hunting_house",
             "btn_battle_orange",
             "btn_battle_green",
+            "btn_attack",
+            "btn_charge",
             "btn_mission_confirm_ok",
             "btn_mission_success_ok",
             "btn_mission_victory_ok",
@@ -2871,10 +3101,15 @@ class BossMissionRunner:
             chk = self._inspect(non_forest_tmpl, frame, ox, oy)
             if chk and chk.matched:
                 return None
+        sx0, sy0, sw, sh = estimate_kekkai_stage_bounds(frame)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
-        gray_mean = float(gray.mean())
-        gray_std = float(gray.std())
+        stage_gray = gray[sy0 : sy0 + sh, sx0 : sx0 + sw]
+        gray_mean = float(stage_gray.mean()) if stage_gray.size > 0 else float(gray.mean())
+        gray_std = float(stage_gray.std()) if stage_gray.size > 0 else float(gray.std())
         if gray_mean < 12.0:
+            return None
+        rec_chk = self._inspect("btn_recruit", frame, ox, oy)
+        if rec_chk and rec_chk.matched and (gray_mean < 24.0 or gray_std < 12.0):
             return None
         if (
             self.last_nav_click_name in (
@@ -2890,14 +3125,20 @@ class BossMissionRunner:
             return None
         nav_nm = self.last_nav_click_name or ""
         confirmed_in_mission = self.left_main_menu and (
-            nav_nm in ("btn_mission_confirm_ok", "banner_click_continue", "btn_mission_victory_ok", "generic_forest_walk")
+            nav_nm in (
+                "btn_mission_confirm_ok",
+                "banner_click_continue",
+                "btn_mission_victory_ok",
+                "btn_level_up_ok",
+                "generic_forest_walk",
+            )
             or nav_nm.startswith("select_")
             or nav_nm.startswith("seal_")
             or nav_nm.startswith("kekkai_walk")
         )
         manual_in_mission = (
             not self.left_main_menu
-            and self.last_nav_click_name in (None, "btn_mission_victory_ok", "banner_click_continue", "generic_forest_walk")
+            and self.last_nav_click_name in (None, "btn_mission_victory_ok", "btn_level_up_ok", "banner_click_continue", "generic_forest_walk")
             and self.unknown_since is not None
             and (now - self.unknown_since) >= 1.2
             and gray_mean >= 24.0
@@ -2905,18 +3146,30 @@ class BossMissionRunner:
         )
         if not (confirmed_in_mission or manual_in_mission):
             return None
-        if self.last_nav_click_name == "generic_forest_walk" and (now - self.last_nav_click_at) < 0.35:
+        if self.last_nav_click_name == "generic_forest_walk" and (now - self.last_nav_click_at) < 0.45:
             self.inputs.sleep(self.config.poll_interval_seconds)
             return StepOutcome(action="debounce_nav")
-        x_fracs = (0.80, 0.38, 0.94, 0.66, 0.56, 0.24)
-        y_fracs = (0.50, 0.48, 0.48, 0.50, 0.52, 0.48)
-        attempt = self._forest_walk_attempts % len(x_fracs)
+        mission_key = self._current_tp_routine_key() or str(self.config.mission_mode or "")
+        default_waypoints: tuple[tuple[float, float], ...] = (
+            (0.84, 0.56),
+            (0.84, 0.68),
+            (0.95, 0.30),
+            (0.58, 0.64),
+            (0.28, 0.54),
+            (0.10, 0.34),
+        )
+        learned_hotspots = self.brain.get_mission_walk_hotspots(mission_key)
+        waypoints: list[tuple[float, float]] = list(learned_hotspots)
+        for dx, dy in default_waypoints:
+            if not any(((lx - dx) ** 2 + (ly - dy) ** 2) ** 0.5 <= 0.06 for lx, ly in learned_hotspots):
+                waypoints.append((dx, dy))
+
+        attempt = self._forest_walk_attempts % len(waypoints)
         self._forest_walk_attempts += 1
-        xf = x_fracs[attempt]
-        yf = y_fracs[attempt]
-        sx0, sy0, sw, sh = estimate_kekkai_stage_bounds(frame)
+        xf, yf = waypoints[attempt]
         wx = ox + sx0 + int(round(sw * xf))
         wy = oy + sy0 + int(round(sh * yf))
+        self._last_walk_coord = (mission_key, float(xf), float(yf), now)
         target = MatchResult(
             name="generic_forest_walk",
             matched=True,
@@ -2980,11 +3233,10 @@ class BossMissionRunner:
         )
         if not kekkai_context:
             return None
-        if self._is_non_kekkai_menu_visible(frame, ox, oy):
-            return None
-
         popup_ok = detect_kekkai_popup_ok(frame, offset_x=ox, offset_y=oy)
         if popup_ok is None:
+            return None
+        if self._is_non_kekkai_menu_visible(frame, ox, oy):
             return None
         if self.last_nav_click_name == "kekkai_popup_ok" and (now - self.last_nav_click_at) < 0.45:
             self.inputs.sleep(self.config.poll_interval_seconds)
@@ -3029,10 +3281,9 @@ class BossMissionRunner:
         """Navigate Kekkai Seal forest maps: walk onto visible floor seal or follow wooden signpost."""
         if self.in_battle:
             return None
-        if self._is_non_kekkai_menu_visible(frame, ox, oy):
-            return None
-
         if not is_kekkai_seals_hud_visible(frame):
+            return None
+        if self._is_non_kekkai_menu_visible(frame, ox, oy):
             return None
 
         floor_seal = detect_kekkai_floor_seal(frame, offset_x=ox, offset_y=oy)
@@ -3286,13 +3537,20 @@ class BossMissionRunner:
 
     def _is_active_minigame_or_kekkai_screen(self, frame: np.ndarray) -> bool:
         """Return True if frame displays a card/recipe scroll minigame or Kekkai Seal puzzle/map."""
-        if _detect_pair_grid_origin(frame)[3] or detect_scroll_card_board(frame) is not None:
-            return True
-        return (
-            detect_kekkai_seal_board(frame) is not None
+        frame_id = id(frame)
+        if frame_id != self._step_frame_id:
+            self._reset_step_caches(frame_id)
+        if self._step_minigame_active is not None:
+            return self._step_minigame_active
+        active = bool(
+            _detect_pair_grid_origin(frame)[3]
+            or detect_scroll_card_board(frame) is not None
+            or detect_kekkai_seal_board(frame) is not None
             or detect_kekkai_popup_ok(frame) is not None
             or is_kekkai_seals_hud_visible(frame)
         )
+        self._step_minigame_active = active
+        return active
 
     def _handle_post_mission_share_close(
         self,
@@ -3672,6 +3930,7 @@ class BossMissionRunner:
 
         frame, ox, oy = self.screen.grab(self.config.game_region)
         self._last_frame_ctx = (frame, ox, oy)
+        self._reset_step_caches(id(frame))
 
         # 0. Periodic HUD Level/XP scan + Auto-Switch Mission + Auto-Stop at Target Level
         self.progress.mission_mode = self.config.mission_mode
@@ -3840,6 +4099,33 @@ class BossMissionRunner:
             self.stop_reason = StopReason.DEFEAT_DETECTED
             return StepOutcome(action="stop", stop_reason=self.stop_reason)
 
+        # 1-combat-fast. In-battle fast-path: handle combat turns right away before scanning out-of-battle menus/popups
+        battle_ref = (
+            self.last_battle_activity_at
+            if self.last_battle_activity_at is not None
+            else self.battle_started_at
+        )
+        if (
+            self.in_battle
+            and self.config.max_battle_seconds is not None
+            and battle_ref is not None
+            and (now - battle_ref) > self.config.max_battle_seconds
+        ):
+            logger.error(
+                "Pertarungan tidak ada progres selama %.0fs. Menghentikan bot.",
+                self.config.max_battle_seconds,
+            )
+            self._maybe_save_debug(frame, ox, oy, "debug_battle_timeout.png")
+            self.stop_reason = StopReason.BATTLE_TIMEOUT
+            return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+        checked_combat_early = False
+        if self.in_battle:
+            checked_combat_early = True
+            combat_outcome = self._handle_combat_turn(now, frame, ox, oy)
+            if combat_outcome is not None:
+                return combat_outcome
+
         # 1-fast. Ultra-fast consecutive story cutscene path: skip heavy popup/victory scans while advancing cutscenes
         checked_story_early = False
         is_grade_a_flow = self._is_grade_a_flow()
@@ -3912,25 +4198,6 @@ class BossMissionRunner:
                 frame=frame,
             ):
                 return StepOutcome(action="auto_recover_reload")
-
-        battle_ref = (
-            self.last_battle_activity_at
-            if self.last_battle_activity_at is not None
-            else self.battle_started_at
-        )
-        if (
-            self.in_battle
-            and self.config.max_battle_seconds is not None
-            and battle_ref is not None
-            and (now - battle_ref) > self.config.max_battle_seconds
-        ):
-            logger.error(
-                "Pertarungan tidak ada progres selama %.0fs. Menghentikan bot.",
-                self.config.max_battle_seconds,
-            )
-            self._maybe_save_debug(frame, ox, oy, "debug_battle_timeout.png")
-            self.stop_reason = StopReason.BATTLE_TIMEOUT
-            return StepOutcome(action="stop", stop_reason=self.stop_reason)
 
         # 1b. Dismiss 'You cannot recruit new teammate...' popup immediately if visible
         if not self.in_battle:
@@ -4120,9 +4387,10 @@ class BossMissionRunner:
                 )
 
         # 3. Combat turn handling (Steps 6, 7, 8)
-        combat_outcome = self._handle_combat_turn(now, frame, ox, oy)
-        if combat_outcome is not None:
-            return combat_outcome
+        if not checked_combat_early:
+            combat_outcome = self._handle_combat_turn(now, frame, ox, oy)
+            if combat_outcome is not None:
+                return combat_outcome
 
         # 4 & 5. Mission-specific pre-battle navigation
         custom_spec = self._active_custom_mission()

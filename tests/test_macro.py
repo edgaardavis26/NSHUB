@@ -5544,6 +5544,44 @@ class CombatScriptEngineTests(unittest.TestCase):
             self.assertLess(ow.click_point[1], int(780 * 0.58))
             clk.advance(0.5)
 
+        # 5) Live uncropped 1064x1791 Approach/Walk mission (cat_msn216) WITH permanent Friend Bar btn_recruit at y=1073
+        approach_browser = np.full((1791, 1064, 3), 24, dtype=np.uint8)
+        rng_bg = np.random.default_rng(7)
+        desert_stage = np.full((550, 960, 3), (115, 132, 148), dtype=np.uint8)
+        cv2.rectangle(desert_stage, (0, 0), (960, 140), (135, 165, 185), -1)
+        desert_stage[160:520, 60:900] = np.clip(
+            desert_stage[160:520, 60:900].astype(np.int16) + rng_bg.integers(-35, 36, size=(360, 840, 3)),
+            0,
+            255,
+        ).astype(np.uint8)
+        approach_browser[358 : 358 + 550, 52 : 52 + 960] = desert_stage
+        approach_browser[1073:1091, 463:523] = rec_patch
+        cfg_216 = BotConfig(
+            mission_mode="cat_msn216",
+            mission_name="[Grade A] Lv 64 · The Dessert Ronins (Hal 4·B3)",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        inp5 = FakeInputBackend(clk)
+        r_216 = BossMissionRunner(cfg_216, loaded, FakeScreenBackend([approach_browser] * 6), inp5, clock=clk, base_dir=PROJECT_DIR)
+        r_216.left_main_menu = True
+        r_216.last_nav_click_name = "banner_click_continue"
+        pts_216: list[tuple[int, int]] = []
+        for _ in range(6):
+            ow = r_216.step()
+            self.assertEqual(ow.action, "generic_forest_walk")
+            assert ow.click_point is not None
+            self.assertGreaterEqual(ow.click_point[1], 358)
+            self.assertLessEqual(ow.click_point[1], 880)
+            pts_216.append(ow.click_point)
+            clk.advance(0.55)
+        self.assertTrue(any(px > 930 and py < 560 for px, py in pts_216))
+        self.assertTrue(any(px > 800 and py > 700 for px, py in pts_216))
+        self.assertTrue(any(px < 350 for px, py in pts_216))
+
     def test_mission_room_other_tab_tp_special_daily_offsets_and_post_wave_walk(self) -> None:
         from bot.game_catalog import list_catalog_missions
 
@@ -7264,6 +7302,180 @@ class CombatScriptEngineTests(unittest.TestCase):
         self.assertIsNotNone(act_last)
         assert act_last is not None
         self.assertEqual(act_last.kind, "click_card")
+
+    def test_sensor_class_dispel_dodge_multiscale_and_learned_walk_hotspots(self) -> None:
+        from bot.self_learning import SelfLearningBrain
+
+        # Load seeded real templates including new btn_class_sensor and btn_dodge
+        real_cfg = BotConfig(templates_dir="templates", templates=default_templates_dict())
+        tmpls = load_templates(real_cfg, PROJECT_DIR)
+        self.assertIn("btn_class_sensor", tmpls)
+        self.assertIn("btn_dodge", tmpls)
+        self.assertIn("btn_attack", tmpls)
+        self.assertIn("btn_charge", tmpls)
+
+        sensor_t = tmpls["btn_class_sensor"]
+        dodge_t = tmpls["btn_dodge"]
+        atk_t = tmpls["btn_attack"]
+        chg_t = tmpls["btn_charge"]
+
+        # 1) No cross-confusion and matches across 1.0x, 1.15x, and 1.30x scales
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        runner_ms = BossMissionRunner(real_cfg, tmpls, FakeScreenBackend([]), inp, clock=clk, base_dir=PROJECT_DIR)
+        for scale_f in (1.0, 1.15, 1.30):
+            scene = np.full((780, 960, 3), 42, dtype=np.uint8)
+            sw = int(round(sensor_t.width * scale_f))
+            sh = int(round(sensor_t.height * scale_f))
+            dw = int(round(dodge_t.width * scale_f))
+            dh = int(round(dodge_t.height * scale_f))
+            scene[480 : 480 + sh, 180 : 180 + sw] = cv2.resize(sensor_t.bgr, (sw, sh))
+            scene[480 : 480 + dh, 320 : 320 + dw] = cv2.resize(dodge_t.bgr, (dw, dh))
+            ms_s = runner_ms._inspect_multiscale("btn_class_sensor", scene, 0, 0)
+            ms_d = runner_ms._inspect_multiscale("btn_dodge", scene, 0, 0)
+            self.assertIsNotNone(ms_s)
+            self.assertIsNotNone(ms_d)
+            assert ms_s is not None and ms_d is not None
+            self.assertTrue(ms_s.matched, f"Sensor failed at scale {scale_f}: {ms_s.reason}")
+            self.assertTrue(ms_d.matched, f"Dodge failed at scale {scale_f}: {ms_d.reason}")
+            assert ms_s.center is not None and ms_d.center is not None
+            self.assertLess(abs(ms_s.center[0] - (180 + sw // 2)), 8)
+            self.assertLess(abs(ms_d.center[0] - (320 + dw // 2)), 8)
+
+        # 2) Stunned turn decisions in full runner.step()
+        def _battle_scene(*, with_sensor: bool, with_atk: bool, enemy_hp: float, enemy_count: int = 1) -> np.ndarray:
+            f = np.full((780, 960, 3), 38, dtype=np.uint8)
+            # Player full green HP bar at top-left (around x=90..260, y=38..48)
+            cv2.rectangle(f, (90, 36), (260, 44), (20, 40, 210), -1)
+            for idx_e in range(enemy_count):
+                ey = 190 + idx_e * 95
+                fill_w = max(8, int(round(100 * enemy_hp)))
+                cv2.rectangle(f, (660, ey), (660 + fill_w, ey + 7), (20, 30, 220), -1)
+                if fill_w < 100:
+                    cv2.rectangle(f, (660 + fill_w, ey), (760, ey + 7), (25, 25, 25), -1)
+            if with_atk:
+                f[480 : 480 + atk_t.height, 420 : 420 + atk_t.width] = atk_t.bgr
+            else:
+                f[480 : 480 + dodge_t.height, 420 : 420 + dodge_t.width] = dodge_t.bgr
+            if with_sensor:
+                f[480 : 480 + sensor_t.height, 300 : 300 + sensor_t.width] = sensor_t.bgr
+            else:
+                # Dimmed sensor on cooldown
+                f[480 : 480 + sensor_t.height, 300 : 300 + sensor_t.width] = (sensor_t.bgr * 0.35).astype(np.uint8)
+            return f
+
+        f_stun_healthy = _battle_scene(with_sensor=True, with_atk=False, enemy_hp=0.90, enemy_count=1)
+        f_dispelled_atk = _battle_scene(with_sensor=False, with_atk=True, enemy_hp=0.90, enemy_count=1)
+        f_stun_low_enemy = _battle_scene(with_sensor=True, with_atk=False, enemy_hp=0.16, enemy_count=1)
+        f_stun_cd = _battle_scene(with_sensor=False, with_atk=False, enemy_hp=0.80, enemy_count=1)
+
+        cfg_b = BotConfig(
+            mission_mode="cat_msn216",
+            mission_name="[Grade A] Lv 64 · The Dessert Ronins",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+            turn_action_retry_seconds=1.5,
+        )
+        r_stun = BossMissionRunner(
+            cfg_b,
+            {"btn_class_sensor": sensor_t, "btn_dodge": dodge_t, "btn_attack": atk_t, "btn_charge": chg_t},
+            FakeScreenBackend([f_stun_healthy, f_dispelled_atk]),
+            inp,
+            clock=clk,
+            base_dir=None,
+            dry_run=True,
+        )
+        out1 = r_stun.step()
+        self.assertEqual(out1.action, "cast_class_sensor")
+        # Same turn immediate attack right after Sensor removes Stun (no retry timeout wait!)
+        clk.advance(0.15)
+        out2 = r_stun.step()
+        self.assertIn(out2.action, ("cast_attack", "script_attack", "smart_ai_attack"))
+
+        # Healthy player vs 1 dying enemy (16% HP) -> saves Sensor cooldown and clicks Dodge
+        r_save = BossMissionRunner(
+            cfg_b,
+            {"btn_class_sensor": sensor_t, "btn_dodge": dodge_t, "btn_attack": atk_t, "btn_charge": chg_t},
+            FakeScreenBackend([f_stun_low_enemy]),
+            inp,
+            clock=clk,
+            base_dir=None,
+            dry_run=True,
+        )
+        out_save = r_save.step()
+        self.assertEqual(out_save.action, "cast_dodge")
+
+        # Sensor dimmed on cooldown -> clicks Dodge
+        r_cd = BossMissionRunner(
+            cfg_b,
+            {"btn_class_sensor": sensor_t, "btn_dodge": dodge_t, "btn_attack": atk_t, "btn_charge": chg_t},
+            FakeScreenBackend([f_stun_cd]),
+            inp,
+            clock=clk,
+            base_dir=None,
+            dry_run=True,
+        )
+        out_cd = r_cd.step()
+        self.assertEqual(out_cd.action, "cast_dodge")
+
+        # Sensor visible even if btn_dodge misses while in_battle=True -> still triggers Sensor Dispel
+        f_sensor_only = np.full((780, 960, 3), 38, dtype=np.uint8)
+        f_sensor_only[480 : 480 + sensor_t.height, 300 : 300 + sensor_t.width] = sensor_t.bgr
+        r_sensor_only = BossMissionRunner(
+            cfg_b,
+            {"btn_class_sensor": sensor_t, "btn_dodge": dodge_t, "btn_attack": atk_t, "btn_charge": chg_t},
+            FakeScreenBackend([f_sensor_only]),
+            inp,
+            clock=clk,
+            base_dir=None,
+            dry_run=True,
+        )
+        r_sensor_only.in_battle = True
+        out_sensor_only = r_sensor_only.step()
+        self.assertEqual(out_sensor_only.action, "cast_class_sensor")
+
+        # 3) SelfLearningBrain mission walk hotspot persistence & reuse
+        from bot.config import DAILY_TP_ROUTINE_KEYS
+
+        tp_key0 = DAILY_TP_ROUTINE_KEYS[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            brain = SelfLearningBrain(tmp_dir, persist=True)
+            brain.record_mission_walk_hotspot(tp_key0, 0.22, 0.72)
+            brain.save(force=True)
+
+            brain_reloaded = SelfLearningBrain(tmp_dir, persist=True)
+            self.assertEqual(brain_reloaded.get_mission_walk_hotspots(tp_key0), [(0.22, 0.72)])
+
+            cfg_hs = BotConfig(
+                mission_mode="daily_tp_routine",
+                mission_name="Daily TP Routine",
+                auto_recruit_friends=False,
+                auto_login_enabled=False,
+                poll_interval_seconds=0.01,
+                click_delay_range=(0.0, 0.0),
+                post_action_wait_seconds=0.01,
+            )
+            plain_stage = np.full((550, 960, 3), 120, dtype=np.uint8)
+            r_hs = BossMissionRunner(
+                cfg_hs,
+                {"btn_attack": atk_t},
+                FakeScreenBackend([plain_stage]),
+                inp,
+                clock=clk,
+                base_dir=tmp_dir,
+            )
+            r_hs.left_main_menu = True
+            r_hs.last_nav_click_name = "banner_click_continue"
+            out_hs = r_hs.step()
+            self.assertEqual(out_hs.action, "generic_forest_walk")
+            assert out_hs.click_point is not None
+            # Learned (0.22, 0.72) -> x ~ 211, y ~ 396 (instead of default 0.84 right!)
+            self.assertLess(out_hs.click_point[0], 260)
+            self.assertGreater(out_hs.click_point[1], 360)
 
 
 if __name__ == "__main__":
