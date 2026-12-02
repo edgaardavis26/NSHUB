@@ -10719,6 +10719,332 @@ class V21UpgradeTests(unittest.TestCase):
         # Must NOT propose (0, 1) again!
         self.assertNotEqual((loop_solver.pending_first_idx, loop_solver.pending_pair_second), (0, 1))
 
+    def test_christmas_purple_santa_whack_solver_stage_clear_and_no_red_santa_hit(self) -> None:
+        from bot.shadow_teacher import ShadowTeacher
+        from bot.target_minigame import (
+            TargetMinigameSolver,
+            detect_purple_santa_targets,
+            detect_target_mission_success_scroll,
+            detect_wolf_stage_clear_ok,
+            is_christmas_santa_arena,
+        )
+
+        def _make_xmas_arena(*, purple_at: tuple[int, int] | None = None, red_at: tuple[int, int] | None = None) -> np.ndarray:
+            img = np.full((780, 960, 3), 245, dtype=np.uint8)
+            # Dark green pine trees on left/right upper edges
+            cv2.rectangle(img, (0, 10), (140, 420), (32, 96, 28), -1)
+            cv2.rectangle(img, (800, 10), (960, 420), (32, 96, 28), -1)
+            # Wooden cabin top-right
+            cv2.rectangle(img, (540, 50), (720, 260), (42, 85, 148), -1)
+            # Snowfield lower 70%
+            cv2.rectangle(img, (0, 180), (960, 780), (250, 248, 242), -1)
+            # Top-left blue [Buy] HUD box
+            cv2.rectangle(img, (185, 35), (305, 125), (165, 95, 35), -1)
+            # Static pink gift box (must be ignored by Purple Santa detector)
+            cv2.rectangle(img, (680, 560), (735, 610), (175, 45, 215), -1)
+            if red_at is not None:
+                rx, ry = red_at
+                # Good Red Santa (HSV red hat & coat)
+                cv2.ellipse(img, (rx, ry), (38, 46), 0, 0, 360, (32, 32, 225), -1)
+                cv2.circle(img, (rx, ry - 10), 16, (165, 195, 240), -1)
+            if purple_at is not None:
+                px, py = purple_at
+                # Evil Purple Santa (BGR purple hat & coat: R~165, G~95, B~210 -> HSV H~140)
+                cv2.ellipse(img, (px, py), (42, 48), 0, 0, 360, (210, 95, 165), -1)
+                cv2.circle(img, (px, py - 8), 16, (215, 175, 195), -1)
+            return img
+
+        f_red_only = _make_xmas_arena(purple_at=None, red_at=(710, 400))
+        f_purple = _make_xmas_arena(purple_at=(440, 320), red_at=(710, 500))
+        self.assertTrue(is_christmas_santa_arena(f_red_only))
+        self.assertTrue(is_christmas_santa_arena(f_purple))
+        self.assertFalse(is_christmas_santa_arena(np.full((780, 960, 3), 240, dtype=np.uint8)))
+
+        # Only Purple Santa is targeted (Red Santa + pink gift box are completely ignored)
+        self.assertEqual(detect_purple_santa_targets(f_red_only), [])
+        targets = detect_purple_santa_targets(f_purple)
+        self.assertEqual(len(targets), 1)
+        self.assertAlmostEqual(targets[0][0], 440, delta=25)
+        self.assertAlmostEqual(targets[0][1], 320, delta=25)
+
+        # ShadowTeacher classifies Christmas snow arena as christmas_santa -> archetype target_shooter
+        st = ShadowTeacher()
+        self.assertEqual(st._detect_minigame_kind(f_purple, (0, 0, 960, 780)), "christmas_santa")
+        st._detected_minigame = st._detect_minigame_kind(f_purple, (0, 0, 960, 780))
+        self.assertEqual(st.classify_archetype(), "target_shooter")
+
+        # TargetMinigameSolver flow: wait_wave (Red only) -> whack_santa -> Stage Clear OK -> Mission Success scroll
+        solver = TargetMinigameSolver()
+        a_wait = solver.step(f_red_only, 10.0, stage_rect=(0, 0, 960, 780))
+        self.assertIsNotNone(a_wait)
+        assert a_wait is not None
+        self.assertEqual(a_wait.kind, "wait_wave")
+        self.assertEqual(solver.active_mode, "christmas_santa")
+
+        a_hit = solver.step(f_purple, 10.2, stage_rect=(0, 0, 960, 780))
+        self.assertIsNotNone(a_hit)
+        assert a_hit is not None
+        self.assertEqual(a_hit.kind, "whack_santa")
+        assert a_hit.click_point is not None
+        self.assertAlmostEqual(a_hit.click_point[0], 440, delta=25)
+
+        # Stage Clear popup
+        f_clear = np.full((780, 960, 3), 55, dtype=np.uint8)
+        cv2.rectangle(f_clear, (210, 260), (750, 500), (140, 175, 205), -1)
+        cv2.rectangle(f_clear, (395, 400), (575, 475), (20, 175, 35), -1)
+        cv2.circle(f_clear, (250, 260), 65, (235, 235, 235), -1)
+        cv2.circle(f_clear, (250, 260), 48, (30, 30, 210), 22)
+        self.assertIsNotNone(detect_wolf_stage_clear_ok(f_clear, stage_rect=(0, 0, 960, 780)))
+        a_clr = solver.step(f_clear, 11.0, stage_rect=(0, 0, 960, 780))
+        self.assertIsNotNone(a_clr)
+        assert a_clr is not None
+        self.assertEqual(a_clr.kind, "click_stage_clear_ok")
+
+        # Post-minigame dimmed 'Mission Success!' scroll
+        f_ms = np.full((780, 960, 3), 48, dtype=np.uint8)
+        cv2.rectangle(f_ms, (155, 160), (805, 570), (145, 185, 195), -1)
+        cv2.circle(f_ms, (480, 305), 85, (35, 40, 185), 14)
+        cv2.rectangle(f_ms, (275, 455), (685, 520), (35, 165, 45), -1)
+        self.assertIsNotNone(detect_target_mission_success_scroll(f_ms, stage_rect=(0, 0, 960, 780)))
+        a_ms = solver.step(f_ms, 12.0, stage_rect=(0, 0, 960, 780))
+        self.assertIsNotNone(a_ms)
+        assert a_ms is not None
+        self.assertEqual(a_ms.kind, "click_mission_success")
+
+        # Runner does NOT trigger auto_recover_reload after 25 consecutive target_whack_santa hits over 50s!
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        cfg = BotConfig(
+            mission_mode="cat_msn170",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            auto_recover_stuck_seconds=40.0,
+            post_action_wait_seconds=0.01,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            templates=default_templates_dict(),
+        )
+        r_xmas = BossMissionRunner(cfg, {}, FakeScreenBackend([f_purple]), inp, clock=clk, base_dir=PROJECT_DIR)
+        r_xmas.left_main_menu = True
+        for i in range(25):
+            clk.advance(2.1)
+            pos_x = 240 + (i % 4) * 140
+            f_next = _make_xmas_arena(purple_at=(pos_x, 340), red_at=(710, 500))
+            out_w = r_xmas._handle_target_minigame(clk(), f_next, 0, 0)
+            self.assertIsNotNone(out_w)
+            assert out_w is not None
+            self.assertEqual(out_w.action, "target_whack_santa")
+        # Trigger stuck evaluator via step() on arena frame — must hit Purple Santa, NOT reload!
+        r_xmas.screen = FakeScreenBackend([f_purple])
+        clk.advance(2.1)
+        out_step = r_xmas.step()
+        self.assertEqual(out_step.action, "target_whack_santa")
+
+    def test_turkey_and_christmas_minigame_fixes_and_fast_burst(self) -> None:
+        from bot.custom_missions import CustomMissionSpec, save_custom_mission
+        from bot.target_minigame import (
+            TargetMinigameSolver,
+            detect_christmas_package_back,
+            detect_target_mission_fail_ok,
+            detect_target_rewards_get_ok,
+            detect_turkey_lobby_enter,
+            detect_wolf_stage_clear_ok,
+        )
+
+        # 1) Turkey Lobby Enter (-1 Bullet): True when golden bullets > 0, None when bullets empty
+        f_enter = np.full((720, 920, 3), 85, dtype=np.uint8)
+        # Orange shooter box (x=0.64..0.83, y=0.23..0.47)
+        cv2.rectangle(f_enter, (int(920 * 0.64), int(720 * 0.23)), (int(920 * 0.83), int(720 * 0.47)), (10, 165, 245), -1)
+        # Rewards warm box (x=0.52..0.94, y=0.50..0.72)
+        cv2.rectangle(f_enter, (int(920 * 0.52), int(720 * 0.50)), (int(920 * 0.94), int(720 * 0.72)), (95, 165, 215), -1)
+        # Green Enter button (x=0.60..0.90, y=0.74..0.84)
+        cv2.rectangle(f_enter, (int(920 * 0.60), int(720 * 0.74)), (int(920 * 0.90), int(720 * 0.84)), (15, 175, 25), -1)
+        # No bullets yet -> None
+        self.assertIsNone(detect_turkey_lobby_enter(f_enter, stage_rect=(0, 0, 920, 720)))
+        # Golden bullets in top bar (x=0.14..0.44, y=0.10..0.20) -> Returns Enter center
+        f_enter_bul = f_enter.copy()
+        cv2.rectangle(f_enter_bul, (int(920 * 0.16), int(720 * 0.11)), (int(920 * 0.40), int(720 * 0.18)), (55, 195, 225), -1)
+        ent_pt = detect_turkey_lobby_enter(f_enter_bul, stage_rect=(0, 0, 920, 720))
+        self.assertIsNotNone(ent_pt)
+        assert ent_pt is not None
+        self.assertTrue(560 <= ent_pt[0] <= 830 and 525 <= ent_pt[1] <= 610)
+
+        # 2) Stage Clear modal (even slightly off-center / navbar offset AND even without last_arena_seen_at)
+        f_sc = np.full((908, 989, 3), 45, dtype=np.uint8)
+        cv2.rectangle(f_sc, (int(989 * 0.11), int(908 * 0.18)), (int(989 * 0.37), int(908 * 0.49)), (35, 35, 195), -1)
+        cv2.circle(f_sc, (int(989 * 0.24), int(908 * 0.33)), 58, (240, 240, 240), -1)
+        cv2.rectangle(f_sc, (int(989 * 0.42), int(908 * 0.50)), (int(989 * 0.59), int(908 * 0.56)), (25, 175, 35), -1)
+        sc_pt = detect_wolf_stage_clear_ok(f_sc, stage_rect=(0, 0, 989, 908))
+        self.assertIsNotNone(sc_pt)
+        cold_solver = TargetMinigameSolver()
+        a_sc = cold_solver.step(f_sc, 50.0, stage_rect=(0, 0, 989, 908))
+        self.assertIsNotNone(a_sc)
+        assert a_sc is not None
+        self.assertEqual(a_sc.kind, "click_stage_clear_ok")
+
+        # 3) Mission Fail modal -> detect_target_mission_fail_ok -> click_mission_fail_ok without counting a win
+        f_fail = np.full((778, 947, 3), 38, dtype=np.uint8)
+        cv2.circle(f_fail, (245, 340), 75, (145, 95, 55), 18)
+        cv2.circle(f_fail, (245, 340), 42, (240, 240, 240), -1)
+        cv2.rectangle(f_fail, (285, 390), (805, 515), (90, 125, 165), -1)
+        cv2.rectangle(f_fail, (415, 495), (595, 570), (20, 45, 185), -1)
+        fail_pt = detect_target_mission_fail_ok(f_fail, stage_rect=(0, 0, 947, 778))
+        self.assertIsNotNone(fail_pt)
+        a_fail = cold_solver.step(f_fail, 51.0, stage_rect=(0, 0, 947, 778))
+        self.assertIsNotNone(a_fail)
+        assert a_fail is not None
+        self.assertEqual(a_fail.kind, "click_mission_fail_ok")
+
+        # 4) Christmas Package accidental modal -> detect_christmas_package_back (Back button, NOT Buy!)
+        f_pkg = np.full((906, 992, 3), 65, dtype=np.uint8)
+        cv2.rectangle(f_pkg, (110, 220), (470, 720), (235, 185, 115), -1)  # left blue card
+        cv2.rectangle(f_pkg, (535, 220), (895, 720), (75, 165, 215), -1)   # right gold card
+        cv2.circle(f_pkg, (925, 118), 32, (125, 35, 195), -1)              # top-right pink Back
+        pkg_pt = detect_christmas_package_back(f_pkg, stage_rect=(0, 0, 992, 906))
+        self.assertIsNotNone(pkg_pt)
+        assert pkg_pt is not None
+        self.assertTrue(pkg_pt[0] >= 870 and pkg_pt[1] <= 180)
+        a_pkg = cold_solver.step(f_pkg, 52.0, stage_rect=(0, 0, 992, 906))
+        self.assertIsNotNone(a_pkg)
+        assert a_pkg is not None
+        self.assertEqual(a_pkg.kind, "click_xmas_package_back")
+
+        # 5) Predictive lead-aim + multi-wolf burst + fast_capture_mode + fast-path + Mission Fail reset + NO Kekkai hijack
+        arena = np.full((780, 960, 3), 30, dtype=np.uint8)
+        arena[8:115, 0:960] = (210, 170, 90)
+        arena[350:720, 0:260] = (60, 145, 70)
+        arena[350:720, 700:960] = (60, 145, 70)
+        arena[200:720, 260:700] = (115, 165, 205)
+        cv2.rectangle(arena, (380, 210), (432, 325), (75, 78, 82), -1)
+        cv2.rectangle(arena, (580, 380), (642, 520), (65, 68, 72), -1)
+        burst_solver = TargetMinigameSolver()
+        a_burst = burst_solver.step(arena, 10.0, stage_rect=(0, 0, 960, 780))
+        self.assertIsNotNone(a_burst)
+        assert a_burst is not None
+        self.assertEqual(a_burst.kind, "shoot_wolf")
+        self.assertEqual(a_burst.wait_seconds, 0.0)
+        self.assertGreaterEqual(len(a_burst.extra_click_points), 2)
+        self.assertGreater(a_burst.extra_click_points[0][1], a_burst.click_point[1])
+
+        class FastTrackScreen(FakeScreenBackend):
+            def __init__(self, frames: list[np.ndarray]) -> None:
+                super().__init__(frames)
+                self.fast_modes: list[bool] = []
+
+            def set_fast_capture_mode(self, enabled: bool) -> None:
+                self.fast_modes.append(bool(enabled))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            save_custom_mission(
+                app_dir,
+                CustomMissionSpec(
+                    key="custom_event_turkery_minigame",
+                    label="[Belajar] Event Turkery - Minigame",
+                    category="event",
+                ),
+            )
+            clk = FakeClock()
+            inp = FakeInputBackend(clk)
+            f_fake_kekkai = np.full((720, 920, 3), 130, dtype=np.uint8)
+            f_fake_kekkai[420:700, 50:900] = (140, 175, 195)
+            cv2.circle(f_fake_kekkai, (770, 560), 42, (25, 25, 215), -1)
+
+            scr = FastTrackScreen([f_enter_bul, arena, arena, f_fail])
+            cfg = BotConfig(
+                mission_mode="custom_event_turkery_minigame",
+                auto_recruit_friends=False,
+                auto_login_enabled=False,
+                poll_interval_seconds=0.01,
+                post_action_wait_seconds=0.01,
+                click_delay_range=(0.0, 0.0),
+                templates=default_templates_dict(),
+            )
+            runner = BossMissionRunner(cfg, {}, scr, inp, clock=clk, base_dir=app_dir)
+            runner.left_main_menu = True
+
+            # Verify Kekkai NEVER hijacks custom event lobby
+            self.assertIsNone(runner._handle_card_minigame(clk(), f_fake_kekkai, 0, 0))
+            self.assertIsNone(runner._handle_kekkai_map_navigation(clk(), f_fake_kekkai, 0, 0))
+
+            # Frame 1: clicks Turkey Enter
+            out_ent = runner.step()
+            self.assertEqual(out_ent.action, "target_click_turkey_enter")
+
+            # Frame 2 & 3: enters arena -> fires multi-shot burst + enables fast capture + fast-path
+            clk.advance(0.2)
+            clicks_before = len(inp.clicks)
+            out_w1 = runner.step()
+            self.assertEqual(out_w1.action, "target_shoot_wolf")
+            self.assertGreaterEqual(len(inp.clicks) - clicks_before, 3)
+            self.assertIn(True, scr.fast_modes)
+
+            clk.advance(0.1)
+            out_w2 = runner.step()
+            self.assertEqual(out_w2.action, "target_shoot_wolf")
+
+            # Frame 4: Mission Fail OK -> clicks OK, resets solver, disables fast capture, does NOT count win!
+            clk.advance(0.5)
+            out_f = runner.step()
+            self.assertEqual(out_f.action, "target_click_mission_fail_ok")
+            self.assertEqual(runner.runs_completed, 0)
+            self.assertFalse(scr.fast_modes[-1])
+
+        # 6) Rewards Get [OK] starburst popup on BOTH Turkey & Christmas custom event modes (closes OK BEFORE background menu)
+        f_rg = np.full((780, 960, 3), 135, dtype=np.uint8)
+        # Cream starburst modal center (x=210..750, y=195..585)
+        cv2.rectangle(f_rg, (210, 195), (750, 585), (145, 225, 245), -1)
+        # Rich golden border/clouds around corners
+        cv2.rectangle(f_rg, (215, 200), (315, 275), (10, 195, 235), -1)
+        cv2.rectangle(f_rg, (645, 200), (745, 275), (10, 195, 235), -1)
+        cv2.rectangle(f_rg, (215, 495), (315, 580), (10, 195, 235), -1)
+        cv2.rectangle(f_rg, (645, 495), (745, 580), (10, 195, 235), -1)
+        # Blue-bordered reward icon box directly above OK
+        cv2.rectangle(f_rg, (425, 295), (535, 395), (175, 115, 45), -1)
+        cv2.rectangle(f_rg, (438, 308), (522, 382), (210, 210, 210), -1)
+        # Bright green [ OK ] pill button + crisp white 'OK' lettering inside
+        cv2.rectangle(f_rg, (392, 480), (568, 518), (15, 175, 25), -1)
+        cv2.putText(f_rg, "OK", (462, 508), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (250, 250, 250), 2)
+
+        rg_pt = detect_target_rewards_get_ok(f_rg, stage_rect=(0, 0, 960, 780))
+        self.assertIsNotNone(rg_pt)
+        assert rg_pt is not None
+        self.assertTrue(395 <= rg_pt[0] <= 565 and 480 <= rg_pt[1] <= 518)
+
+        for ev_key in ("custom_event_turkery_minigame", "custom_event_natal_minigame"):
+            with tempfile.TemporaryDirectory() as tmp:
+                app_dir = Path(tmp)
+                save_custom_mission(
+                    app_dir,
+                    CustomMissionSpec(
+                        key=ev_key,
+                        label=f"[Belajar] {ev_key}",
+                        category="event",
+                    ),
+                )
+                clk2 = FakeClock()
+                inp2 = FakeInputBackend(clk2)
+                cfg2 = BotConfig(
+                    mission_mode=ev_key,
+                    auto_recruit_friends=False,
+                    auto_login_enabled=False,
+                    poll_interval_seconds=0.01,
+                    post_action_wait_seconds=0.01,
+                    click_delay_range=(0.0, 0.0),
+                    templates=default_templates_dict(),
+                )
+                r_ev = BossMissionRunner(cfg2, {}, FakeScreenBackend([f_rg]), inp2, clock=clk2, base_dir=app_dir)
+                r_ev.left_main_menu = True
+                r_ev._event_was_outside_village = True
+                r_ev._last_playbook_step_idx = 4
+                r_ev.runs_completed = 2
+                out_rg = r_ev.step()
+                self.assertEqual(out_rg.action, "target_click_rewards_get_ok")
+                self.assertEqual(r_ev._last_playbook_step_idx, 0)
+                self.assertFalse(r_ev.left_main_menu)
+                self.assertFalse(r_ev._event_was_outside_village)
+                self.assertEqual(r_ev.runs_completed, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

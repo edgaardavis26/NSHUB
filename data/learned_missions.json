@@ -1,7 +1,131 @@
 {
   "version": 1,
-  "updated_at": "2026-12-02 10:33:57",
+  "updated_at": "2026-12-02 14:55:31",
   "profiles": {
+    "custom_event_natal_bos_medium": {
+      "mission_mode": "custom_event_natal_bos_medium",
+      "label": "[Belajar] Event Natal - Bos Medium",
+      "archetype": "direct_battle",
+      "has_battle": true,
+      "has_forest_walk": false,
+      "has_cutscene": false,
+      "detected_minigame": "",
+      "walk_hotspots": [],
+      "playbook_steps": [
+        {
+          "step_idx": 1,
+          "scene_id": "village#a9298d",
+          "dhash": "a9298d0c91eb1ac1ebe5ae19",
+          "scene_type": "village",
+          "fx": 103,
+          "fy": 708,
+          "xf": 0.0531,
+          "yf": 0.4851,
+          "patch_file": "data/learned_patches/custom_event_natal_bos_medium_step_001.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 2,
+          "scene_id": "event_menu#ab4564",
+          "dhash": "ab4564ea0caaad2aa8e783c0",
+          "scene_type": "event_menu",
+          "fx": 174,
+          "fy": 704,
+          "xf": 0.1271,
+          "yf": 0.4803,
+          "patch_file": "data/learned_patches/custom_event_natal_bos_medium_step_002.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 3,
+          "scene_id": "event_menu#0d5649",
+          "dhash": "0d54494f6086cced249bb83c",
+          "scene_type": "event_menu",
+          "fx": 461,
+          "fy": 694,
+          "xf": 0.426,
+          "yf": 0.4684,
+          "patch_file": "data/learned_patches/custom_event_natal_bos_medium_step_003.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 4,
+          "scene_id": "event_menu#ad4dd4",
+          "dhash": "ad4dd4db6924d369244ac03c",
+          "scene_type": "event_menu",
+          "fx": 547,
+          "fy": 1080,
+          "xf": 0.5156,
+          "yf": 0.9285,
+          "patch_file": "data/learned_patches/custom_event_natal_bos_medium_step_004.png",
+          "is_walk": false
+        }
+      ],
+      "clicks_recorded": 4,
+      "updated_at": "2026-12-02 14:10:06"
+    },
+    "custom_event_natal_bos_normal": {
+      "mission_mode": "custom_event_natal_bos_normal",
+      "label": "[Belajar] Event Natal - Bos Normal",
+      "archetype": "cutscene_and_battle",
+      "has_battle": true,
+      "has_forest_walk": false,
+      "has_cutscene": true,
+      "detected_minigame": "",
+      "walk_hotspots": [],
+      "playbook_steps": [
+        {
+          "step_idx": 1,
+          "scene_id": "village#a9298d",
+          "dhash": "a9298d0c91eb1ac1ebe5ae19",
+          "scene_type": "village",
+          "fx": 95,
+          "fy": 711,
+          "xf": 0.0448,
+          "yf": 0.4887,
+          "patch_file": "data/learned_patches/custom_event_natal_bos_normal_step_001.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 2,
+          "scene_id": "event_menu#ab4564",
+          "dhash": "ab4564ea0caaad2aa8e783c0",
+          "scene_type": "event_menu",
+          "fx": 191,
+          "fy": 723,
+          "xf": 0.1448,
+          "yf": 0.503,
+          "patch_file": "data/learned_patches/custom_event_natal_bos_normal_step_002.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 3,
+          "scene_id": "event_menu#0d5649",
+          "dhash": "0d56494f60c6cced249bb83c",
+          "scene_type": "event_menu",
+          "fx": 627,
+          "fy": 697,
+          "xf": 0.599,
+          "yf": 0.472,
+          "patch_file": "data/learned_patches/custom_event_natal_bos_normal_step_003.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 4,
+          "scene_id": "event_menu#ad47d9",
+          "dhash": "ad47d93b2322fb0f30aaae30",
+          "scene_type": "event_menu",
+          "fx": 534,
+          "fy": 1075,
+          "xf": 0.5021,
+          "yf": 0.9225,
+          "patch_file": "data/learned_patches/custom_event_natal_bos_normal_step_004.png",
+          "is_walk": false
+        }
+      ],
+      "clicks_recorded": 4,
+      "updated_at": "2026-12-02 14:09:21"
+    },
     "custom_event_natal_medium": {
       "mission_mode": "custom_event_natal_medium",
       "label": "[Belajar] Event Natal - Medium",
@@ -63,6 +187,80 @@
       ],
       "clicks_recorded": 4,
       "updated_at": "2026-12-02 08:27:46"
+    },
+    "custom_event_natal_minigame": {
+      "mission_mode": "custom_event_natal_minigame",
+      "label": "[Belajar] Event Natal - Minigame",
+      "archetype": "target_shooter",
+      "has_battle": false,
+      "has_forest_walk": false,
+      "has_cutscene": false,
+      "detected_minigame": "christmas_santa",
+      "walk_hotspots": [],
+      "playbook_steps": [
+        {
+          "step_idx": 1,
+          "scene_id": "village#a9298d",
+          "dhash": "a9698d0c99eb1ac1ebe5ae19",
+          "scene_type": "village",
+          "fx": 105,
+          "fy": 704,
+          "xf": 0.0552,
+          "yf": 0.4803,
+          "patch_file": "data/learned_patches/custom_event_natal_minigame_step_001.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 2,
+          "scene_id": "event_menu#ab4564",
+          "dhash": "ab4564ea0caaad2aa8e783c0",
+          "scene_type": "event_menu",
+          "fx": 355,
+          "fy": 733,
+          "xf": 0.3156,
+          "yf": 0.5149,
+          "patch_file": "data/learned_patches/custom_event_natal_minigame_step_002.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 3,
+          "scene_id": "event_menu#a94a32",
+          "dhash": "a94a72942d26932b66c62800",
+          "scene_type": "event_menu",
+          "fx": 782,
+          "fy": 882,
+          "xf": 0.7604,
+          "yf": 0.6925,
+          "patch_file": "data/learned_patches/custom_event_natal_minigame_step_003.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 4,
+          "scene_id": "event_menu#aa5eea",
+          "dhash": "aa5eea9badd9ac4ecec13404",
+          "scene_type": "event_menu",
+          "fx": 878,
+          "fy": 973,
+          "xf": 0.8604,
+          "yf": 0.801,
+          "patch_file": "data/learned_patches/custom_event_natal_minigame_step_004.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 5,
+          "scene_id": "event_menu#aa4ce8",
+          "dhash": "aa4ce880e821aa4c4ec13400",
+          "scene_type": "event_menu",
+          "fx": 482,
+          "fy": 723,
+          "xf": 0.4479,
+          "yf": 0.503,
+          "patch_file": "data/learned_patches/custom_event_natal_minigame_step_005.png",
+          "is_walk": false
+        }
+      ],
+      "clicks_recorded": 20,
+      "updated_at": "2026-12-02 14:12:46"
     },
     "custom_event_natal_mystery": {
       "mission_mode": "custom_event_natal_mystery",
@@ -331,6 +529,104 @@
       ],
       "clicks_recorded": 4,
       "updated_at": "2026-12-02 08:25:53"
+    },
+    "custom_event_turkery_minigame": {
+      "mission_mode": "custom_event_turkery_minigame",
+      "label": "[Belajar] Event Turkery - Minigame",
+      "archetype": "target_shooter",
+      "has_battle": false,
+      "has_forest_walk": false,
+      "has_cutscene": false,
+      "detected_minigame": "wolf_defense",
+      "walk_hotspots": [],
+      "playbook_steps": [
+        {
+          "step_idx": 1,
+          "scene_id": "village#a9298d",
+          "dhash": "a9298d4c98eb1ac1ebe5ae19",
+          "scene_type": "village",
+          "fx": 97,
+          "fy": 788,
+          "xf": 0.0469,
+          "yf": 0.5805,
+          "patch_file": "data/learned_patches/custom_event_turkery_minigame_step_001.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 2,
+          "scene_id": "event_menu#3b674b",
+          "dhash": "3b674ba30a70c90cc08e0fec",
+          "scene_type": "event_menu",
+          "fx": 837,
+          "fy": 788,
+          "xf": 0.8177,
+          "yf": 0.5805,
+          "patch_file": "data/learned_patches/custom_event_turkery_minigame_step_002.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 3,
+          "scene_id": "event_menu#ba6228",
+          "dhash": "ba6228800800800c03e5ae19",
+          "scene_type": "event_menu",
+          "fx": 772,
+          "fy": 936,
+          "xf": 0.75,
+          "yf": 0.7569,
+          "patch_file": "data/learned_patches/custom_event_turkery_minigame_step_003.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 4,
+          "scene_id": "event_menu#ab65f0",
+          "dhash": "ab65f0ae2a92a32b32a16f10",
+          "scene_type": "event_menu",
+          "fx": 819,
+          "fy": 994,
+          "xf": 0.799,
+          "yf": 0.826,
+          "patch_file": "data/learned_patches/custom_event_turkery_minigame_step_004.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 5,
+          "scene_id": "event_menu#ab65f0",
+          "dhash": "8b65f08f2a92a32b32a16f10",
+          "scene_type": "event_menu",
+          "fx": 484,
+          "fy": 728,
+          "xf": 0.45,
+          "yf": 0.5089,
+          "patch_file": "data/learned_patches/custom_event_turkery_minigame_step_005.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 6,
+          "scene_id": "event_menu#ab6ba1",
+          "dhash": "a96ba53313333301cbe1ae19",
+          "scene_type": "event_menu",
+          "fx": 526,
+          "fy": 741,
+          "xf": 0.4938,
+          "yf": 0.5244,
+          "patch_file": "data/learned_patches/custom_event_turkery_minigame_step_006.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 7,
+          "scene_id": "event_menu#ab65f0_1",
+          "dhash": "ab65f081ea20aa2a32816f10",
+          "scene_type": "event_menu",
+          "fx": 482,
+          "fy": 725,
+          "xf": 0.4479,
+          "yf": 0.5054,
+          "patch_file": "data/learned_patches/custom_event_turkery_minigame_step_007.png",
+          "is_walk": false
+        }
+      ],
+      "clicks_recorded": 10,
+      "updated_at": "2026-12-02 14:55:31"
     },
     "custom_event_turkey_minigame": {
       "mission_mode": "custom_event_turkey_minigame",

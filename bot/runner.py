@@ -38,7 +38,10 @@ from bot.seal_minigame import (
 )
 from bot.target_minigame import (
     TargetMinigameSolver,
+    detect_turkey_lobby_enter,
     detect_wolf_stage_clear_ok,
+    is_christmas_santa_arena,
+    is_target_minigame_arena,
     is_wolf_defense_arena,
 )
 from bot.village_popups import (
@@ -710,12 +713,21 @@ class BossMissionRunner:
         specs = load_custom_missions(self.base_dir)
         self.custom_missions = {s.key: s for s in specs}
 
+    def _set_target_fast_capture(self, enabled: bool) -> None:
+        set_fast = getattr(self.screen, "set_fast_capture_mode", None)
+        if callable(set_fast):
+            try:
+                set_fast(bool(enabled))
+            except Exception:
+                pass
+
     def _reset_minigame_solvers(self) -> None:
         self.scroll_card_solver.reset()
         self.pair_card_solver.reset()
         self.speed_match_solver.reset()
         self.seal_solver.reset()
         self.target_solver.reset()
+        self._set_target_fast_capture(False)
         self._kekkai_signpost_attempts = 0
         self._kekkai_last_signpost_side = None
         self._kekkai_last_floor_seal_at = 0.0
@@ -918,6 +930,22 @@ class BossMissionRunner:
                     combat_script_file=spec.combat_script_file,
                 )
         return spec
+
+    def _is_non_card_event_mission(self) -> bool:
+        """Return True for custom Event missions whose minigame is NOT a card/kekkai board."""
+        custom_spec = self._active_custom_mission()
+        if custom_spec is None or custom_spec.category != "event":
+            return False
+        learned_prof = self.shadow_teacher.get_profile(custom_spec.key)
+        if learned_prof is not None and learned_prof.detected_minigame in (
+            "card_matching",
+            "pair_cards",
+            "scroll_cards",
+            "speed_match",
+            "kekkai_seal",
+        ):
+            return False
+        return True
 
     def _is_grade_a_flow(self) -> bool:
         eff_mode = self._effective_mission_mode()
@@ -3513,6 +3541,7 @@ class BossMissionRunner:
         stage_rect = self._get_stage_rect(frame)
         if (
             is_wolf_defense_arena(frame, stage_rect=stage_rect)
+            or is_christmas_santa_arena(frame, stage_rect=stage_rect)
             or detect_wolf_stage_clear_ok(frame, stage_rect=stage_rect) is not None
         ):
             return False
@@ -4868,7 +4897,7 @@ class BossMissionRunner:
         oy: int,
     ) -> StepOutcome | None:
         """Dismiss centered wooden Kekkai modal alerts (e.g. 'You break the seal!' or 'You can only select ...')."""
-        if self.in_battle:
+        if self.in_battle or self._is_non_card_event_mission():
             return None
         kekkai_context = (
             self.left_main_menu
@@ -4931,7 +4960,7 @@ class BossMissionRunner:
         oy: int,
     ) -> StepOutcome | None:
         """Navigate Kekkai Seal forest maps: walk onto visible floor seal or follow wooden signpost."""
-        if self.in_battle:
+        if self.in_battle or self._is_non_card_event_mission():
             return None
         if is_pair_card_board_visible(frame):
             return None
@@ -4939,8 +4968,7 @@ class BossMissionRunner:
         floor_seal: tuple[int, int, tuple[int, int, int, int]] | None = None
         if not has_kekkai_hud:
             in_kekkai_context = (
-                self.left_main_menu
-                or self._effective_mission_mode() in ("cat_msn171", "daily_tp_routine")
+                self._effective_mission_mode() in ("cat_msn171", "daily_tp_routine")
                 or self._current_tp_routine_key() == "cat_msn171"
                 or self.seal_solver.last_board_seen_at > 0.0
             )
@@ -5113,6 +5141,128 @@ class BossMissionRunner:
             return sub, ox + sx0, oy + sy0, (0, 0, sw, sh)
         return frame, ox, oy, stage_rect
 
+    def _handle_target_minigame(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+        *,
+        fast_burst: bool = False,
+    ) -> StepOutcome | None:
+        """Auto-solve visible Turkey Wolf-Defense and Christmas Purple-Santa minigames."""
+        if self.in_battle:
+            return None
+        stage_rect = self._get_stage_rect(frame)
+        target_act = self.target_solver.step(
+            frame,
+            now,
+            offset_x=ox,
+            offset_y=oy,
+            stage_rect=stage_rect,
+        )
+        if target_act is None:
+            self._set_target_fast_capture(False)
+            return None
+        self._set_target_fast_capture(target_act.kind in ("shoot_wolf", "whack_santa", "wait_wave"))
+        self._step_minigame_active = True
+        self.unknown_since = None
+        self.last_real_progress_at = now
+        self.left_main_menu = True
+        self._event_was_outside_village = True
+
+        if target_act.click_point is not None:
+            tx, ty = target_act.click_point
+            if target_act.kind in ("shoot_wolf", "whack_santa"):
+                # Ultra-fast direct burst delivery (bypasses random click delay & scene clustering)
+                burst_pts = [(tx, ty), *target_act.extra_click_points]
+                if not self.dry_run:
+                    for idx, (bx, by) in enumerate(burst_pts):
+                        if idx > 0:
+                            self.inputs.sleep(0.018)
+                        self.inputs.click(bx, by)
+                now_c = self.clock()
+                self._consecutive_idle_steps = 0
+                self.last_activity_at = now_c
+                self.last_real_progress_at = now_c
+                self.last_discord_alert_at = 0.0
+                burst_tag = f" [burst x{len(burst_pts)}]" if len(burst_pts) > 1 else ""
+                act_desc = f"{target_act.description}{burst_tag}"
+                self.last_activity_desc = f"target_{target_act.kind} ({act_desc})"
+                self.last_nav_click_name = f"target_{target_act.kind}"
+                self.last_nav_click_at = now_c
+                prefix = "[DRY-RUN] Akan klik" if self.dry_run else "Klik"
+                logger.info("%s target_%s (%s) di (%d, %d) fast=%s", prefix, target_act.kind, act_desc, tx, ty, fast_burst)
+                if target_act.wait_seconds > 0.0:
+                    self.inputs.sleep(target_act.wait_seconds)
+                return StepOutcome(
+                    action=f"target_{target_act.kind}",
+                    clicked_template=f"target_{target_act.kind}",
+                    click_point=(tx, ty),
+                )
+
+            tgt = MatchResult(
+                name=f"target_{target_act.kind}",
+                matched=True,
+                score=1.0,
+                box=(tx - 14, ty - 14, 28, 28),
+                center=(tx, ty),
+                reason="target_minigame_solver",
+            )
+            pt = self._perform_click(
+                tgt,
+                target_act.description,
+                unhover=False,
+                allow_self_heal=False,
+            )
+            self.last_nav_click_name = f"target_{target_act.kind}"
+            self.last_nav_click_at = self.clock()
+            stop_reason: StopReason | None = None
+            if target_act.kind == "click_mission_success":
+                self._last_playbook_step_idx = 0
+                self._recent_playbook_steps.clear()
+                self.target_solver.reset()
+                if not self.dry_run and not self.run_counted_this_cycle:
+                    self.runs_completed += 1
+                    self.run_counted_this_cycle = True
+                    dur = (now - self.current_run_started_at) if self.current_run_started_at is not None else None
+                    self.current_run_started_at = None
+                    self._on_mission_cycle_completed(dur)
+                    self._last_hud_scan_at = 0.0
+                    logger.info("Minigame Event #%d selesai (%s).", self.runs_completed, self.config.mission_name)
+                    if self.config.max_runs is not None and self.runs_completed >= self.config.max_runs:
+                        self.stop_reason = StopReason.MAX_RUNS_REACHED
+                        stop_reason = self.stop_reason
+            elif target_act.kind == "click_mission_fail_ok":
+                self._last_playbook_step_idx = 0
+                self._recent_playbook_steps.clear()
+                self.current_run_started_at = None
+                self.target_solver.reset()
+                logger.info("Minigame Event gagal (Mission Fail) — klik OK untuk ulang.")
+            elif target_act.kind == "click_xmas_package_back":
+                self._last_playbook_step_idx = 0
+                self._recent_playbook_steps.clear()
+                logger.warning("Popup Christmas Package terdeteksi — tutup lewat tombol Back agar aman.")
+            elif target_act.kind == "click_rewards_get_ok":
+                self._last_playbook_step_idx = 0
+                self._recent_playbook_steps.clear()
+                self._event_was_outside_village = False
+                self.left_main_menu = False
+                self.target_solver.reset()
+                logger.info("Popup Rewards Get hadiah minigame ditutup (klik OK).")
+            if target_act.wait_seconds > 0.0:
+                self.inputs.sleep(target_act.wait_seconds)
+            return StepOutcome(
+                action=f"target_{target_act.kind}",
+                clicked_template=f"target_{target_act.kind}",
+                click_point=pt,
+                stop_reason=stop_reason,
+            )
+
+        if target_act.wait_seconds > 0.0:
+            self.inputs.sleep(target_act.wait_seconds)
+        return StepOutcome(action=f"target_{target_act.kind}")
+
     def _handle_card_minigame(
         self,
         now: float,
@@ -5121,10 +5271,12 @@ class BossMissionRunner:
         oy: int,
     ) -> StepOutcome | None:
         """Auto-solve visible Kekkai Seal and scroll/memory card minigames using pure computer vision."""
-        if self.in_battle:
+        if self.in_battle or self._is_non_card_event_mission():
             return None
 
         st_frame, st_ox, st_oy, st_rect = self._slice_stage_frame(frame, ox, oy)
+        if is_target_minigame_arena(st_frame, stage_rect=st_rect):
+            return None
         act = self.scroll_card_solver.step(st_frame, now, offset_x=st_ox, offset_y=st_oy)
         if act is None:
             kekkai_popup_out = self._handle_kekkai_popup(now, st_frame, st_ox, st_oy)
@@ -5653,7 +5805,7 @@ class BossMissionRunner:
             if h_res and h_res.matched:
                 return "hunting_menu"
         stage_rect = self._get_stage_rect(frame)
-        if is_wolf_defense_arena(frame, stage_rect=stage_rect):
+        if is_wolf_defense_arena(frame, stage_rect=stage_rect) or is_christmas_santa_arena(frame, stage_rect=stage_rect):
             return "minigame_target"
         if detect_wolf_stage_clear_ok(frame, stage_rect=stage_rect) is not None:
             return "event_menu"
@@ -5847,6 +5999,14 @@ class BossMissionRunner:
         frame, ox, oy = self.screen.grab(self.config.game_region)
         self.perf_watchdog.record_capture_ms((time.monotonic() - t_grab0) * 1000.0)
         self._last_frame_ctx = (frame, ox, oy)
+        self._reset_step_caches(id(frame))
+
+        # 0-target-fast. Ultra-fast active Target Minigame loop (skips debug JPEG encoding, scene clustering, HUD & menu scans)
+        if not self.in_battle and self.target_solver.is_in_active_arena(now, window_seconds=8.0):
+            target_fast_out = self._handle_target_minigame(now, frame, ox, oy, fast_burst=True)
+            if target_fast_out is not None:
+                return target_fast_out
+
         if not self.dry_run and (now - self._last_debug_frame_at) >= 3.0:
             self._last_debug_frame_at = now
             try:
@@ -5855,7 +6015,6 @@ class BossMissionRunner:
                     self._recent_debug_frames.append(("capture.jpg", jpg_buf.tobytes()))
             except Exception:
                 pass
-        self._reset_step_caches(id(frame))
         self._observe_current_scene(now, frame)
 
         # 0. Periodic HUD Level/XP scan + Auto-Switch Mission + Auto-Stop at Target Level
@@ -6085,6 +6244,7 @@ class BossMissionRunner:
             not self.in_battle
             and self._repeat_click_name is not None
             and self._repeat_click_name != "banner_click_continue"
+            and not str(self._repeat_click_name).startswith("target_")
             and self._repeat_click_count >= 20
             and (now - self._repeat_click_since) >= min(45.0, self.config.auto_recover_stuck_seconds)
         )
@@ -6098,7 +6258,7 @@ class BossMissionRunner:
             non_story_recent = [
                 (ts, nm)
                 for ts, nm in self._recent_click_history
-                if nm != "banner_click_continue"
+                if nm != "banner_click_continue" and not str(nm).startswith("target_")
             ]
             if len(non_story_recent) >= 12:
                 uniq_names = sorted({nm for _, nm in non_story_recent})
@@ -6237,6 +6397,12 @@ class BossMissionRunner:
                         clicked_template=ok_name,
                         click_point=pt,
                     )
+
+        # 1c-1b. Fast early dispatch for active Target-Shooter / Whack-a-Santa event minigames
+        if not self.in_battle:
+            target_early_out = self._handle_target_minigame(now, frame, ox, oy)
+            if target_early_out is not None:
+                return target_early_out
 
         # 1c-2. Dismiss post-mission 'Share with teammates' / reward popup cleanly via red 'X'
         if not self.in_battle:
@@ -6466,43 +6632,50 @@ class BossMissionRunner:
             else:
                 self._event_was_outside_village = True
                 self.left_main_menu = True
-                stage_rect = self._get_stage_rect(frame)
-                target_act = self.target_solver.step(
-                    frame,
-                    now,
-                    offset_x=ox,
-                    offset_y=oy,
-                    stage_rect=stage_rect,
+                target_out = self._handle_target_minigame(now, frame, ox, oy)
+                if target_out is not None:
+                    return target_out
+                learned_ev_prof = self.shadow_teacher.get_profile(custom_spec.key)
+                is_wolf_event = "turk" in custom_spec.key.lower() or (
+                    learned_ev_prof is not None and learned_ev_prof.detected_minigame == "wolf_defense"
                 )
-                if target_act is not None:
-                    self._step_minigame_active = True
-                    self.unknown_since = None
-                    if target_act.click_point is not None:
-                        tx, ty = target_act.click_point
-                        tgt = MatchResult(
-                            name=f"target_{target_act.kind}",
+                if is_wolf_event and (
+                    self.last_nav_click_name != "target_click_turkey_enter"
+                    or (now - self.last_nav_click_at) >= 0.80
+                ):
+                    enter_pt = detect_turkey_lobby_enter(
+                        frame,
+                        stage_rect=self._get_stage_rect(frame),
+                        offset_x=ox,
+                        offset_y=oy,
+                    )
+                    if enter_pt is not None:
+                        ex, ey = enter_pt
+                        self.unknown_since = None
+                        self._last_playbook_step_idx = max(self._last_playbook_step_idx, 3)
+                        self._last_playbook_click_at = now
+                        enter_tgt = MatchResult(
+                            name="target_click_turkey_enter",
                             matched=True,
                             score=1.0,
-                            box=(tx - 14, ty - 14, 28, 28),
-                            center=(tx, ty),
-                            reason="target_minigame_solver",
+                            box=(ex - 16, ey - 12, 32, 24),
+                            center=(ex, ey),
+                            reason="turkey_lobby_enter_vision",
                         )
                         pt = self._perform_click(
-                            tgt,
-                            target_act.description,
-                            unhover=False,
+                            enter_tgt,
+                            "klik tombol Enter (-1 Bullet) lobby Thanksgiving Mini Game",
+                            unhover=True,
                             allow_self_heal=False,
                         )
-                        self.last_nav_click_name = f"target_{target_act.kind}"
+                        self.last_nav_click_name = "target_click_turkey_enter"
                         self.last_nav_click_at = self.clock()
-                        self.inputs.sleep(target_act.wait_seconds)
+                        self.inputs.sleep(self.config.post_action_wait_seconds)
                         return StepOutcome(
-                            action=f"target_{target_act.kind}",
-                            clicked_template=f"target_{target_act.kind}",
+                            action="target_click_turkey_enter",
+                            clicked_template="target_click_turkey_enter",
                             click_point=pt,
                         )
-                    self.inputs.sleep(target_act.wait_seconds)
-                    return StepOutcome(action=f"target_{target_act.kind}")
                 if self._has_active_battle_enemy_hud(frame, ox, oy):
                     self._mark_in_battle(now)
                     self.inputs.sleep(self.config.poll_interval_seconds)

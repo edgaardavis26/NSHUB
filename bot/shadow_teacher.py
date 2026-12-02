@@ -16,7 +16,7 @@ import numpy as np
 from bot.card_minigame import detect_scroll_card_board, is_pair_card_board_visible
 from bot.scene_engine import compute_scene_fingerprint
 from bot.seal_minigame import detect_kekkai_seal_board, is_kekkai_seals_hud_visible
-from bot.target_minigame import is_wolf_defense_arena
+from bot.target_minigame import is_christmas_santa_arena, is_wolf_defense_arena
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +195,8 @@ class ShadowTeacher:
     def _detect_minigame_kind(self, frame_bgr: np.ndarray, stage_rect: tuple[int, int, int, int] | None) -> str:
         if is_wolf_defense_arena(frame_bgr, stage_rect=stage_rect):
             return "wolf_defense"
+        if is_christmas_santa_arena(frame_bgr, stage_rect=stage_rect):
+            return "christmas_santa"
         if is_kekkai_seals_hud_visible(frame_bgr) or detect_kekkai_seal_board(frame_bgr) is not None:
             return "kekkai_seal"
         if detect_scroll_card_board(frame_bgr) is not None:
@@ -216,8 +218,9 @@ class ShadowTeacher:
             self._consecutive_map_walk_ticks = 0
             if st == "cutscene":
                 self._seen_cutscene = True
-            elif st in ("minigame_target", "wolf_defense", "target_shooter") and not self._detected_minigame:
-                self._detected_minigame = "wolf_defense"
+            elif st in ("minigame_target", "wolf_defense", "christmas_santa", "target_shooter") and not self._detected_minigame:
+                mg_det = self._detect_minigame_kind(frame_bgr, stage_rect)
+                self._detected_minigame = mg_det if mg_det in ("wolf_defense", "christmas_santa") else "wolf_defense"
             elif st in ("kekkai", "kekkai_seal") and not self._detected_minigame:
                 self._detected_minigame = "kekkai_seal"
             elif st in ("card_matching", "scroll_cards", "pair_cards") and not self._detected_minigame:
@@ -450,7 +453,7 @@ class ShadowTeacher:
 
     def classify_archetype(self) -> str:
         """Infer the best matching NSHUB mission engine archetype from observed signals."""
-        if self._detected_minigame == "wolf_defense":
+        if self._detected_minigame in ("wolf_defense", "christmas_santa"):
             return "target_shooter"
         if self._detected_minigame == "kekkai_seal":
             return "kekkai_seal"
@@ -488,7 +491,7 @@ class ShadowTeacher:
             merged_playbook = merged_playbook[:24]
             merged_minigame = self._detected_minigame or existing.detected_minigame
             merged_arch = new_arch
-            if merged_minigame == "wolf_defense":
+            if merged_minigame in ("wolf_defense", "christmas_santa"):
                 merged_arch = "target_shooter"
             elif new_arch == "custom_guided" and existing.archetype != "custom_guided":
                 merged_arch = existing.archetype
@@ -662,7 +665,7 @@ class ShadowTeacher:
             "cutscene_and_battle": "Skip Cerita / Cutscene + Auto Battle",
             "kekkai_seal": "Navigasi Peta & Segel Kekkai Otomatis",
             "card_matching": f"Solver Kartu Otomatis ({prof.detected_minigame or 'card_matching'})",
-            "target_shooter": "Penembak Target / Minigame Serigala Otomatis",
+            "target_shooter": "Penembak Target / Minigame Event Otomatis (Turkey / Christmas)",
             "custom_guided": "Replay Langkah Visual + Auto Battle Fallback",
         }
         logic_desc = logic_names.get(prof.archetype, prof.archetype)

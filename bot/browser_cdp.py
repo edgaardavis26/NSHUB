@@ -427,6 +427,7 @@ class CdpBrowserSession:
         self._cached_crop_stage_rel: tuple[int, int, int, int] | None = None
         self._crop_probe_at: float = 0.0
         self._reloaded_at: float = 0.0
+        self._fast_capture_mode: bool = False
         self._launched_proc: subprocess.Popen[bytes] | None = None
         self._owns_port: bool = False
         self._auto_scrolled_startup: bool = False
@@ -1759,8 +1760,13 @@ class CdpBrowserSession:
             logger.debug("Pengecekan auto-login DOM dilewati: %s", exc)
             return "none"
 
+    def set_fast_capture_mode(self, enabled: bool) -> None:
+        """Toggle lower-latency JPEG compression for twitch event minigames without changing scale."""
+        self._fast_capture_mode = bool(enabled)
+
     def capture_frame_with_offset(self) -> tuple[np.ndarray, int, int]:
         """Capture game canvas crop (when enabled) or full tab viewport as BGR + pixel offset."""
+        jpeg_quality = 45 if self._fast_capture_mode else 88
         crop = self._detect_game_crop_css()
         if crop is not None:
             cx, cy, cw, ch = crop
@@ -1769,7 +1775,7 @@ class CdpBrowserSession:
                 "Page.captureScreenshot",
                 {
                     "format": "jpeg",
-                    "quality": 88,
+                    "quality": jpeg_quality,
                     "fromSurface": True,
                     "clip": {"x": cx + scroll_x, "y": cy + scroll_y, "width": cw, "height": ch, "scale": 1},
                 },
@@ -1811,7 +1817,7 @@ class CdpBrowserSession:
                 int(round(cy * self._scale_y)),
             )
 
-        shot = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 88, "fromSurface": True})
+        shot = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": jpeg_quality, "fromSurface": True})
         raw = base64.b64decode(shot["data"])
         arr = np.frombuffer(raw, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -1988,6 +1994,9 @@ class CdpScreenBackend:
 
     def force_recalibrate(self) -> None:
         self.session.force_recalibrate()
+
+    def set_fast_capture_mode(self, enabled: bool) -> None:
+        self.session.set_fast_capture_mode(enabled)
 
     def reload(self) -> bool:
         return self.session.reload()
