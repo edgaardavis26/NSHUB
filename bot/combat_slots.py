@@ -1791,20 +1791,25 @@ def detect_character_play_button(
     offset_y: int = 0,
 ) -> MatchResult | None:
     """Locate the green 'Play' button below the 6 character slots."""
-    t_play = templates.get("btn_play_character")
-    if t_play is not None:
-        res = matcher.inspect(frame_bgr, t_play, offset_x=offset_x, offset_y=offset_y)
-        if res.matched and res.box is not None:
-            return res
+    for play_name in ("btn_play_character", "btn_char_play"):
+        t_play = templates.get(play_name)
+        if t_play is not None:
+            res = matcher.inspect(frame_bgr, t_play, offset_x=offset_x, offset_y=offset_y)
+            if res.matched and res.box is not None:
+                return res
 
     if header_box is None:
-        hdr = locate_select_character_banner(frame_bgr, matcher, templates, offset_x=0, offset_y=0)
+        hdr = locate_select_character_banner(
+            frame_bgr, matcher, templates, offset_x=offset_x, offset_y=offset_y
+        )
         header_box = hdr.box if hdr is not None else None
     if header_box is not None:
         hx, hy, _, _ = header_box
         fh, fw = frame_bgr.shape[:2]
-        px = hx + CHAR_PLAY_FALLBACK_REL[0]
-        py = hy + CHAR_PLAY_FALLBACK_REL[1]
+        local_hx = hx - offset_x if (offset_x > 0 and hx >= offset_x) else hx
+        local_hy = hy - offset_y if (offset_y > 0 and hy >= offset_y) else hy
+        px = local_hx + CHAR_PLAY_FALLBACK_REL[0]
+        py = local_hy + CHAR_PLAY_FALLBACK_REL[1]
         pw, ph = CHAR_PLAY_FALLBACK_REL[2], CHAR_PLAY_FALLBACK_REL[3]
         if 0 <= px and px + pw <= fw and 0 <= py and py + ph <= fh:
             abs_box = (px + offset_x, py + offset_y, pw, ph)

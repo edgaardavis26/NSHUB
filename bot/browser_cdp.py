@@ -423,6 +423,8 @@ class CdpBrowserSession:
         self._stage_probe_at: float = 0.0
         self._cached_crop_css: tuple[int, int, int, int] | None = None
         self._cached_crop_viewport: tuple[int, int] | None = None
+        self._cached_crop_scroll: tuple[int, int] = (0, 0)
+        self._cached_crop_stage_rel: tuple[int, int, int, int] | None = None
         self._crop_probe_at: float = 0.0
         self._reloaded_at: float = 0.0
         self._launched_proc: subprocess.Popen[bytes] | None = None
@@ -645,8 +647,7 @@ class CdpBrowserSession:
         self._stage_probe_at = 0.0
         self._norm_x = 1.0
         self._norm_y = 1.0
-        self._cached_crop_css = None
-        self._cached_crop_viewport = None
+        self._invalidate_crop_cache()
         logger.info(
             "Jendela browser dipindahkan ke layar %dx%d di (%d, %d) [maximized=%s].",
             mon.width,
@@ -703,6 +704,7 @@ class CdpBrowserSession:
             val = res.get("result", {}).get("value") or {}
             if isinstance(val, dict) and val.get("scrolled") and val.get("ready") == "complete":
                 self._auto_scrolled_startup = True
+                self._invalidate_crop_cache()
                 logger.info("Browser otomatis scroll ke bawah agar area game terlihat penuh.")
                 if self.low_resource_browser_mode:
                     self.apply_browser_anti_lag(True)
@@ -725,11 +727,13 @@ class CdpBrowserSession:
                     if isinstance(val, dict) and val.get("ready") == "complete":
                         if val.get("scrolled"):
                             self._auto_scrolled_startup = True
+                            self._invalidate_crop_cache()
                             if self.low_resource_browser_mode:
                                 self.apply_browser_anti_lag(True)
                             return
                         if int(val.get("maxScroll") or 0) > 0:
                             self._auto_scrolled_startup = True
+                            self._invalidate_crop_cache()
                             if self.low_resource_browser_mode:
                                 self.apply_browser_anti_lag(True)
                             return
@@ -749,7 +753,10 @@ class CdpBrowserSession:
                 },
             )
             val = res.get("result", {}).get("value") or {}
-            return bool(isinstance(val, dict) and val.get("scrolled"))
+            scrolled = bool(isinstance(val, dict) and val.get("scrolled"))
+            if scrolled:
+                self._invalidate_crop_cache()
+            return scrolled
         except Exception as exc:
             logger.debug("Scroll game viewport dilewati: %s", exc)
             return False
@@ -1068,17 +1075,24 @@ class CdpBrowserSession:
             res = self.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
             val = res.get("result", {}).get("value")
             if isinstance(val, dict):
+                if val.get("ok") and int(val.get("hidden") or 0) > 0:
+                    self._invalidate_crop_cache()
                 return val
         except Exception as exc:
             logger.debug("Browser anti-lag dilewati: %s", exc)
         return {"ok": False, "enabled": bool(enabled)}
 
-    def force_recalibrate(self) -> None:
-        """Reset cached viewport/stage scale and crop bounds for immediate recalibration."""
+    def _invalidate_crop_cache(self) -> None:
         self._cached_crop_css = None
         self._cached_crop_viewport = None
+        self._cached_crop_scroll = (0, 0)
+        self._cached_crop_stage_rel = None
         self._crop_probe_at = 0.0
         self._last_shot_shape = None
+
+    def force_recalibrate(self) -> None:
+        """Reset cached viewport/stage scale and crop bounds for immediate recalibration."""
+        self._invalidate_crop_cache()
         self._raw_shot_shape = None
         self._stage_css_width = 0.0
         self._stage_rect_frame = None
@@ -1522,11 +1536,8 @@ class CdpBrowserSession:
 
     def reload(self, *, ignore_cache: bool = False) -> bool:
         """Reload the current browser tab cleanly via CDP Page.reload."""
-        self._cached_crop_css = None
-        self._cached_crop_viewport = None
-        self._crop_probe_at = 0.0
+        self._invalidate_crop_cache()
         self._reloaded_at = time.monotonic()
-        self._last_shot_shape = None
         self._raw_shot_shape = None
         self._stage_css_width = 0.0
         self._stage_probe_at = 0.0
@@ -1550,30 +1561,42 @@ class CdpBrowserSession:
         if self._reloaded_at > 0.0 and (now_t - self._reloaded_at) < 4.0:
             return None
         if self._cached_crop_css is not None:
-            if (now_t - self._crop_probe_at) >= 10.0 and self._cached_crop_viewport is not None:
+            if (now_t - self._crop_probe_at) >= 2.0 and self._cached_crop_viewport is not None:
                 self._crop_probe_at = now_t
                 try:
                     vres = self.call(
                         "Runtime.evaluate",
-                        {"expression": "[window.innerWidth || 0, window.innerHeight || 0]", "returnByValue": True},
+                        {
+                            "expression": "[window.innerWidth || 0, window.innerHeight || 0, Math.round(window.scrollX || window.pageXOffset || 0), Math.round(window.scrollY || window.pageYOffset || 0)]",
+                            "returnByValue": True,
+                        },
                     )
                     vvals = vres.get("result", {}).get("value")
-                    if isinstance(vvals, list) and len(vvals) == 2 and (int(vvals[0]), int(vvals[1])) != self._cached_crop_viewport:
-                        logger.info("Viewport browser berubah %s -> %s; reset cache crop.", self._cached_crop_viewport, tuple(vvals))
-                        self._cached_crop_css = None
-                        self._cached_crop_viewport = None
-                        self._last_shot_shape = None
+                    if isinstance(vvals, list) and len(vvals) >= 4:
+                        cur_vp = (int(vvals[0]), int(vvals[1]))
+                        cur_scroll = (int(vvals[2]), int(vvals[3]))
+                        if cur_vp != self._cached_crop_viewport or cur_scroll != self._cached_crop_scroll:
+                            logger.info(
+                                "Viewport/scroll browser berubah %s scroll=%s -> %s scroll=%s; reset cache crop.",
+                                self._cached_crop_viewport,
+                                self._cached_crop_scroll,
+                                cur_vp,
+                                cur_scroll,
+                            )
+                            self._invalidate_crop_cache()
                 except Exception:
                     pass
             if self._cached_crop_css is not None:
                 return self._cached_crop_css
-        if self._crop_probe_at > 0.0 and (now_t - self._crop_probe_at) < 20.0:
+        if self._crop_probe_at > 0.0 and (now_t - self._crop_probe_at) < 2.0:
             return None
         self._crop_probe_at = now_t
         js = (
             "(() => {"
             " if (document.readyState !== 'complete') return null;"
             " const vw = window.innerWidth || 0, vh = window.innerHeight || 0;"
+            " const sx = window.scrollX || window.pageXOffset || 0;"
+            " const sy = window.scrollY || window.pageYOffset || 0;"
             " const els = document.querySelectorAll('canvas, ruffle-player, embed, object, iframe');"
             " let best = null, bestArea = 0;"
             " for (const el of els) {"
@@ -1583,14 +1606,16 @@ class CdpBrowserSession:
             "   if (a > bestArea) { bestArea = a; best = r; }"
             "  }"
             " }"
-            " return best ? [vw, vh, best.left, best.top, best.width, best.height] : null;"
+            " return best ? [vw, vh, best.left, best.top, best.width, best.height, sx, sy] : null;"
             "})()"
         )
         try:
             res = self.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
             vals = res.get("result", {}).get("value")
-            if isinstance(vals, list) and len(vals) == 6:
-                vw, vh, rx, ry, rw, rh = (float(v) for v in vals)
+            if isinstance(vals, list) and len(vals) >= 6:
+                vw, vh, rx, ry, rw, rh = (float(v) for v in vals[:6])
+                sx = float(vals[6]) if len(vals) >= 7 else 0.0
+                sy = float(vals[7]) if len(vals) >= 8 else 0.0
                 if vw > 0 and vh > 0 and rw >= 400 and rh >= 300:
                     pad_x = 16
                     pad_top = 16
@@ -1604,14 +1629,23 @@ class CdpBrowserSession:
                     if cw >= 400 and ch >= 300 and (cw < int(vw) - 80 or ch < int(vh) - 120):
                         self._cached_crop_css = (cx, cy, cw, ch)
                         self._cached_crop_viewport = (int(vw), int(vh))
+                        self._cached_crop_scroll = (int(round(sx)), int(round(sy)))
+                        self._cached_crop_stage_rel = (
+                            max(0, int(round(rx)) - cx),
+                            max(0, int(round(ry)) - cy),
+                            max(1, int(round(rw))),
+                            max(1, int(round(rh))),
+                        )
                         logger.info(
-                            "Auto-Crop area game CDP aktif: (%d, %d) %dx%d dari viewport %dx%d",
+                            "Auto-Crop area game CDP aktif: (%d, %d) %dx%d dari viewport %dx%d (scroll=%d,%d)",
                             cx,
                             cy,
                             cw,
                             ch,
                             int(vw),
                             int(vh),
+                            self._cached_crop_scroll[0],
+                            self._cached_crop_scroll[1],
                         )
                         return self._cached_crop_css
         except Exception as exc:
@@ -1690,13 +1724,14 @@ class CdpBrowserSession:
         crop = self._detect_game_crop_css()
         if crop is not None:
             cx, cy, cw, ch = crop
+            scroll_x, scroll_y = self._cached_crop_scroll
             shot = self.call(
                 "Page.captureScreenshot",
                 {
                     "format": "jpeg",
                     "quality": 70,
                     "fromSurface": True,
-                    "clip": {"x": cx, "y": cy, "width": cw, "height": ch, "scale": 1},
+                    "clip": {"x": cx + scroll_x, "y": cy + scroll_y, "width": cw, "height": ch, "scale": 1},
                 },
             )
             raw = base64.b64decode(shot["data"])
@@ -1721,7 +1756,15 @@ class CdpBrowserSession:
             frame = self._normalize_frame_scale(frame)
             nh, nw = frame.shape[:2]
             self._last_shot_shape = (nw, nh)
-            self._stage_rect_frame = (0, 0, nw, nh)
+            rel = self._cached_crop_stage_rel
+            if rel is not None:
+                rx0 = max(0, min(nw - 1, int(round(rel[0] * self._scale_x))))
+                ry0 = max(0, min(nh - 1, int(round(rel[1] * self._scale_y))))
+                rw_px = max(1, min(nw - rx0, int(round(rel[2] * self._scale_x))))
+                rh_px = max(1, min(nh - ry0, int(round(rel[3] * self._scale_y))))
+                self._stage_rect_frame = (rx0, ry0, rw_px, rh_px)
+            else:
+                self._stage_rect_frame = (0, 0, nw, nh)
             return (
                 np.ascontiguousarray(frame),
                 int(round(cx * self._scale_x)),
@@ -1770,6 +1813,116 @@ class CdpBrowserSession:
             params["clickCount"] = click_count
         self.call("Input.dispatchMouseEvent", params)
 
+    def install_manual_click_observer(self) -> bool:
+        """Install idempotent passive pointerdown observer on top window and same-origin game iframes."""
+        js = (
+            "(() => {"
+            " window.__nshubManualClicks = window.__nshubManualClicks || [];"
+            " const pushClick = (cx, cy, btn) => {"
+            "  try {"
+            "   const arr = window.__nshubManualClicks;"
+            "   arr.push({"
+            "    x: Number(cx || 0),"
+            "    y: Number(cy || 0),"
+            "    t: Date.now(),"
+            "    vw: window.innerWidth || 0,"
+            "    vh: window.innerHeight || 0,"
+            "    sx: window.scrollX || window.pageXOffset || 0,"
+            "    sy: window.scrollY || window.pageYOffset || 0,"
+            "    button: Number(btn || 0)"
+            "   });"
+            "   if (arr.length > 64) arr.splice(0, arr.length - 64);"
+            "  } catch (_) {}"
+            " };"
+            " if (!window.__nshubManualObserverInstalled) {"
+            "  window.__nshubManualObserverInstalled = true;"
+            "  window.addEventListener('pointerdown', (e) => {"
+            "   if (!e.isTrusted) return;"
+            "   pushClick(e.clientX, e.clientY, e.button);"
+            "  }, { capture: true, passive: true });"
+            " }"
+            " let hookedCount = 1;"
+            " for (const f of document.querySelectorAll('iframe')) {"
+            "  try {"
+            "   const fw = f.contentWindow;"
+            "   if (!fw) continue;"
+            "   hookedCount += 1;"
+            "   if (fw.__nshubIframeClickHooked) continue;"
+            "   fw.__nshubIframeClickHooked = true;"
+            "   fw.addEventListener('pointerdown', (e) => {"
+            "    if (!e.isTrusted) return;"
+            "    const r = f.getBoundingClientRect();"
+            "    pushClick(Number(e.clientX || 0) + Number(r.left || 0), Number(e.clientY || 0) + Number(r.top || 0), e.button);"
+            "   }, { capture: true, passive: true });"
+            "  } catch (_) {}"
+            " }"
+            " return hookedCount > 0;"
+            "})()"
+        )
+        try:
+            res = self.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            return bool(res.get("result", {}).get("value"))
+        except Exception:
+            return False
+
+    def drain_manual_clicks(self) -> list[dict[str, Any]]:
+        """Atomically read and clear recorded trusted user clicks from the page DOM."""
+        js = (
+            "(() => {"
+            " const arr = window.__nshubManualClicks;"
+            " if (!Array.isArray(arr) || arr.length === 0) return [];"
+            " return arr.splice(0, arr.length);"
+            "})()"
+        )
+        try:
+            res = self.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            vals = res.get("result", {}).get("value")
+            return [dict(v) for v in vals if isinstance(v, dict)] if isinstance(vals, list) else []
+        except Exception:
+            return []
+
+    def get_diagnostics_snapshot(self) -> dict[str, Any]:
+        """Return non-sensitive runtime browser calibration & crop diagnostics."""
+        return {
+            "port": int(self.port),
+            "viewport": self._cached_crop_viewport,
+            "crop_css": self._cached_crop_css,
+            "crop_scroll": self._cached_crop_scroll,
+            "stage_rect_frame": self._stage_rect_frame,
+            "stage_css_width": float(self._stage_css_width),
+            "scale_x": round(float(self._scale_x), 4),
+            "scale_y": round(float(self._scale_y), 4),
+            "norm_x": round(float(self._norm_x), 4),
+            "norm_y": round(float(self._norm_y), 4),
+            "last_shot_shape": self._last_shot_shape,
+            "auto_crop_game_area": bool(self.auto_crop_game_area),
+            "low_resource_browser_mode": bool(self.low_resource_browser_mode),
+        }
+
+    def reconnect_if_needed(self) -> bool:
+        """Verify live CDP WebSocket and transparently reconnect if Chrome tab crashed/reloaded."""
+        try:
+            if self._ws is not None:
+                res = self.call("Runtime.evaluate", {"expression": "1", "returnByValue": True}, timeout=2.5)
+                if res.get("result", {}).get("value") == 1:
+                    return True
+        except Exception:
+            pass
+        with self._lock:
+            if self._ws is not None:
+                try:
+                    self._ws.close()
+                except Exception:
+                    pass
+                self._ws = None
+        try:
+            self.ensure_connected()
+            self.force_recalibrate()
+            return True
+        except Exception as exc:
+            logger.debug("Reconnect CDP gagal: %s", exc)
+            return False
+
     def close(self) -> None:
         """Close the WebSocket connection cleanly (keeps browser tab open so login persists)."""
         self._amf_stop_event.set()
@@ -1792,6 +1945,9 @@ class CdpScreenBackend:
 
     def get_stage_rect_in_frame(self) -> tuple[int, int, int, int] | None:
         return self.session.get_stage_rect_in_frame()
+
+    def force_recalibrate(self) -> None:
+        self.session.force_recalibrate()
 
     def reload(self) -> bool:
         return self.session.reload()

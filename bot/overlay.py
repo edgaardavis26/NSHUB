@@ -49,6 +49,13 @@ from bot.game_catalog import (
     list_catalog_missions,
 )
 from bot.git_sync import GitSyncResult, UpdateCheckResult
+from bot.changelog import (
+    format_release_note_text,
+    get_latest_release_note,
+    load_release_notes,
+    mark_release_seen,
+    should_show_release_popup,
+)
 from bot.progress import (
     FriendCard,
     ProgressSnapshot,
@@ -160,6 +167,15 @@ class MacroToggleHUD:
         on_git_upload: Callable[[str], GitSyncResult] | None = None,
         on_check_update: Callable[[], UpdateCheckResult] | None = None,
         on_restart_app: Callable[[], None] | None = None,
+        career_autopilot_enabled: bool = False,
+        fleet_char_slots: tuple[int, ...] = (),
+        on_toggle_autopilot: Callable[[bool], None] | None = None,
+        on_change_fleet: Callable[[tuple[int, ...]], None] | None = None,
+        on_sync_hive: Callable[[], dict[str, int]] | None = None,
+        shadow_teach_enabled: bool = False,
+        on_toggle_shadow_teach: Callable[..., str] | None = None,
+        on_export_debug_bundle: Callable[[], Path | str] | None = None,
+        on_show_calibration: Callable[[], tuple[Any, str] | None] | None = None,
         require_friend_selection: bool = False,
         position: str = "+24+120",
     ) -> None:
@@ -284,6 +300,15 @@ class MacroToggleHUD:
         self.on_git_upload = on_git_upload
         self.on_check_update = on_check_update
         self.on_restart_app = on_restart_app
+        self.career_autopilot_enabled = bool(career_autopilot_enabled)
+        self.fleet_char_slots: tuple[int, ...] = tuple(int(s) for s in fleet_char_slots if 1 <= int(s) <= 6)
+        self.on_toggle_autopilot = on_toggle_autopilot
+        self.on_change_fleet = on_change_fleet
+        self.on_sync_hive = on_sync_hive
+        self.shadow_teach_enabled = bool(shadow_teach_enabled)
+        self.on_toggle_shadow_teach = on_toggle_shadow_teach
+        self.on_export_debug_bundle = on_export_debug_bundle
+        self.on_show_calibration = on_show_calibration
         self._git_busy: bool = False
         self._update_available: bool = False
         self._update_behind_count: int = 0
@@ -440,6 +465,22 @@ class MacroToggleHUD:
             pady=2,
         )
         self.git_update_btn.pack(side=tk.RIGHT, padx=(0, 5))
+
+        self.info_changelog_btn = tk.Button(
+            bottom,
+            text="📋 Info",
+            command=lambda: self.show_release_notes_popup(only_if_unseen=False),
+            bg="#334155",
+            activebackground="#475569",
+            fg="#e2e8f0",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=6,
+            pady=2,
+        )
+        self.info_changelog_btn.pack(side=tk.RIGHT, padx=(0, 5))
 
         log_frame = tk.Frame(self.root, bg=_BG_ROOT)
         log_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 4))
@@ -609,6 +650,22 @@ class MacroToggleHUD:
         )
         self.mission_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.mission_combo.bind("<<ComboboxSelected>>", self._on_mission_selected)
+
+        # 1a-teach. Record & Learn button (no Antigravity required)
+        row_teach = tk.Frame(tab_main, bg=_BG_CARD)
+        row_teach.pack(fill=tk.X, pady=(0, 4))
+        self.shadow_teach_btn = tk.Button(
+            row_teach,
+            text="",
+            command=self._on_shadow_teach_clicked,
+            font=("Segoe UI", 8, "bold"),
+            fg="#ffffff",
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=6,
+            pady=2,
+        )
+        self.shadow_teach_btn.pack(fill=tk.X)
 
         # 1b. Contextual Sub-Target (Thanksgiving 5 bosses OR Eudemon 10 monsters)
         self.row_subtarget = tk.Frame(tab_main, bg=_BG_CARD)
@@ -1255,6 +1312,84 @@ class MacroToggleHUD:
             width=18,
         )
         self.shutdown_btn.pack(side=tk.RIGHT, fill=tk.X, expand=True)
+
+        # Career Auto-Pilot, Multi-Char Fleet Slots & Hive-Mind Sync
+        row_ein = tk.Frame(tab_auto, bg=_BG_CARD)
+        row_ein.pack(fill=tk.X, pady=(4, 0))
+        self.autopilot_btn = tk.Button(
+            row_ein,
+            text="",
+            command=self._on_toggle_autopilot_clicked,
+            font=("Segoe UI", 8, "bold"),
+            fg="#ffffff",
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=5,
+            pady=2,
+            width=12,
+        )
+        self.autopilot_btn.pack(side=tk.LEFT, padx=(0, 4))
+        tk.Label(row_ein, text="Fleet:", bg=_BG_CARD, fg=_FG_PRIMARY, font=("Segoe UI", 8)).pack(side=tk.LEFT)
+        self.fleet_var = tk.StringVar(value=",".join(str(s) for s in self.fleet_char_slots))
+        self.fleet_entry = ttk.Entry(row_ein, textvariable=self.fleet_var, width=8)
+        self.fleet_entry.pack(side=tk.LEFT, padx=(2, 3))
+        self.fleet_entry.bind("<Return>", self._on_fleet_saved)
+        tk.Button(
+            row_ein,
+            text="Set",
+            command=self._on_fleet_saved,
+            bg="#0284c7",
+            activebackground="#0369a1",
+            fg="#ffffff",
+            font=("Segoe UI", 7, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=5,
+            pady=2,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        tk.Button(
+            row_ein,
+            text="🧠 Sync Hive",
+            command=self._on_sync_hive_clicked,
+            bg="#7c3aed",
+            activebackground="#6d28d9",
+            fg="#ffffff",
+            font=("Segoe UI", 7, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=6,
+            pady=2,
+        ).pack(side=tk.RIGHT)
+
+        # One-click Debug Bundle & Visual Calibration Check
+        row_ein2 = tk.Frame(tab_auto, bg=_BG_CARD)
+        row_ein2.pack(fill=tk.X, pady=(4, 0))
+        tk.Button(
+            row_ein2,
+            text="📦 Debug Zip (Tanpa Password)",
+            command=self._on_export_debug_clicked,
+            bg="#0369a1",
+            activebackground="#075985",
+            fg="#ffffff",
+            font=("Segoe UI", 7, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=6,
+            pady=2,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        tk.Button(
+            row_ein2,
+            text="📐 Cek Kalibrasi Layar",
+            command=self._on_show_calibration_clicked,
+            bg="#0f766e",
+            activebackground="#115e59",
+            fg="#ffffff",
+            font=("Segoe UI", 7, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=6,
+            pady=2,
+        ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
         # ==================== TAB 3: DISCORD ====================
         row_wh = tk.Frame(tab_discord, bg=_BG_CARD)
@@ -2358,9 +2493,11 @@ class MacroToggleHUD:
                     self._apply_update_status(UpdateCheckResult(available=False))
                     self._error_msg = f"Update selesai ({res.commit_line or 'baru'}). Restart untuk menerapkan."
                     self._refresh_ui()
+                    latest_note = get_latest_release_note(self.base_dir)
+                    note_hint = f"\n\nApa yang Baru:\n{latest_note.title}" if latest_note is not None else ""
                     ask = messagebox.askyesno(
                         "Update Berhasil",
-                        f"{res.message}\nCommit: {res.commit_line}\n\nRestart aplikasi sekarang agar perubahan aktif?",
+                        f"{res.message}\nCommit: {res.commit_line}{note_hint}\n\nRestart aplikasi sekarang agar perubahan aktif?",
                         parent=self.root,
                     )
                     if ask and self.on_restart_app is not None:
@@ -2521,6 +2658,225 @@ class MacroToggleHUD:
         """Toggle pending shutdown banner/abort state in HUD safely from worker thread."""
         self._shutdown_pending = bool(pending)
         self._schedule_refresh()
+
+    def _on_toggle_autopilot_clicked(self) -> None:
+        self.career_autopilot_enabled = not self.career_autopilot_enabled
+        if self.on_toggle_autopilot is not None:
+            self.on_toggle_autopilot(self.career_autopilot_enabled)
+        self._refresh_ui()
+
+    def _on_fleet_saved(self, _event=None) -> None:
+        from bot.autopilot import parse_fleet_slots
+
+        parsed = parse_fleet_slots(self.fleet_var.get())
+        self.fleet_char_slots = parsed
+        self.fleet_var.set(",".join(str(s) for s in parsed))
+        if self.on_change_fleet is not None:
+            self.on_change_fleet(parsed)
+        self._refresh_ui()
+
+    def _on_sync_hive_clicked(self) -> None:
+        if self.on_sync_hive is None:
+            return
+        try:
+            res = self.on_sync_hive() or {}
+            msg = (
+                "Sinkronisasi Hive-Mind selesai (data/community_brain.json, tanpa info pribadi)!\n\n"
+                f"Skill digabung: {res.get('skills', 0)} | Misi: {res.get('missions', 0)} | "
+                f"Scene: {res.get('scenes', 0)} | Transisi: {res.get('transitions', 0)}\n\n"
+                "Klik '⬆ Upload' di HUD untuk membagikan ilmu komunitas ke temanmu."
+            )
+            messagebox.showinfo("Hive-Mind Sync", msg, parent=self.root)
+        except Exception as exc:
+            messagebox.showerror("Hive-Mind Sync Gagal", str(exc), parent=self.root)
+
+    def _on_shadow_teach_clicked(self) -> None:
+        if not self.shadow_teach_enabled:
+            self._open_record_mission_dialog()
+            return
+
+        self.shadow_teach_enabled = False
+        summary_msg = "Sesi belajar manual disimpan."
+        if self.on_toggle_shadow_teach is not None:
+            try:
+                summary_msg = str(self.on_toggle_shadow_teach(False) or summary_msg)
+            except Exception as exc:
+                messagebox.showerror("Simpan Pembelajaran Gagal", str(exc), parent=self.root)
+        self._refresh_ui()
+        messagebox.showinfo("Belajar Misi Selesai", summary_msg, parent=self.root)
+
+    def _open_record_mission_dialog(self) -> None:
+        """Ask whether to record a brand-new Mission/Event Boss entry or refine the selected mission."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Rekam & Pelajari Misi / Event Baru")
+        dlg.configure(bg=_BG_ROOT)
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.grab_set()
+
+        frm = tk.Frame(dlg, bg=_BG_CARD, padx=12, pady=10, highlightthickness=1, highlightbackground=_BORDER_CARD)
+        frm.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        tk.Label(
+            frm,
+            text="Pilih Target Pembelajaran Manual:",
+            bg=_BG_CARD,
+            fg=_FG_GOLD,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor=tk.W, pady=(0, 6))
+
+        cur_lbl = self.mission_var.get() or self.mission_mode
+        mode_var = tk.StringVar(value="append" if cur_lbl.startswith("[Belajar]") else "new")
+        new_name_var = tk.StringVar(value="Event Natal - Bos 1")
+
+        tk.Radiobutton(
+            frm,
+            text=f"➕ Tambah Langkah ke Misi Aktif ({cur_lbl[:30]}) — mis. Claim Reward / OK",
+            variable=mode_var,
+            value="append",
+            bg=_BG_CARD,
+            fg=_FG_PRIMARY,
+            selectcolor=_BG_SUB,
+            activebackground=_BG_CARD,
+            activeforeground=_FG_PRIMARY,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(anchor=tk.W, pady=(0, 4))
+
+        tk.Radiobutton(
+            frm,
+            text="🆕 Buat Misi / Bos Baru di Dropdown (Event / Bos Baru)",
+            variable=mode_var,
+            value="new",
+            bg=_BG_CARD,
+            fg=_FG_PRIMARY,
+            selectcolor=_BG_SUB,
+            activebackground=_BG_CARD,
+            activeforeground=_FG_PRIMARY,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(anchor=tk.W)
+
+        row_name = tk.Frame(frm, bg=_BG_CARD)
+        row_name.pack(fill=tk.X, padx=(18, 0), pady=(2, 6))
+        tk.Label(row_name, text="Nama:", bg=_BG_CARD, fg=_FG_CYAN, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        name_entry = ttk.Entry(row_name, textvariable=new_name_var, width=28)
+        name_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        name_entry.focus_set()
+        name_entry.selection_range(0, tk.END)
+
+        tk.Radiobutton(
+            frm,
+            text=f"🔄 Rekam Ulang dari Awal (Timpa: {cur_lbl[:30]})",
+            variable=mode_var,
+            value="overwrite",
+            bg=_BG_CARD,
+            fg=_FG_MUTED,
+            selectcolor=_BG_SUB,
+            activebackground=_BG_CARD,
+            activeforeground=_FG_PRIMARY,
+            font=("Segoe UI", 8),
+        ).pack(anchor=tk.W, pady=(0, 8))
+
+        def _start_now(_event=None) -> None:
+            choice = mode_var.get()
+            if choice == "new":
+                raw_name = new_name_var.get().strip()
+                if not raw_name:
+                    messagebox.showwarning("Nama Kosong", "Isi nama misi atau bos baru (mis: Event Natal - Bos 1).", parent=dlg)
+                    return
+                label = raw_name if raw_name.startswith("[Belajar]") else f"[Belajar] {raw_name}"
+                spec = CustomMissionSpec(
+                    key=make_custom_mission_key(raw_name),
+                    label=label,
+                    category="event",
+                    page=1,
+                    row=1,
+                    has_forest_walk=False,
+                    combat_script_file="",
+                )
+                self._custom_missions = [s for s in self._custom_missions if s.key != spec.key] + [spec]
+                self._mode_label_to_key[spec.label] = spec.key
+                self._mode_key_to_label[spec.key] = spec.label
+                self.mission_category_var.set(self._cat_key_to_label.get("all", "Semua Misi"))
+                self.mission_combo.configure(values=self._build_mission_dropdown_values("all"))
+                self.mission_mode = spec.key
+                self.mission_var.set(spec.label)
+                if self.on_create_custom_mission is not None:
+                    self.on_create_custom_mission(spec)
+            if self.controller.is_active:
+                self.controller.set_active(False, "shadow_teach_record")
+            self.shadow_teach_enabled = True
+            if self.on_toggle_shadow_teach is not None:
+                try:
+                    try:
+                        self.on_toggle_shadow_teach(True, append=(choice == "append"))
+                    except TypeError:
+                        self.on_toggle_shadow_teach(True)
+                except Exception as exc:
+                    messagebox.showerror("Belajar Manual Gagal", str(exc), parent=dlg)
+                    self.shadow_teach_enabled = False
+            dlg.destroy()
+            self._refresh_ui()
+
+        name_entry.bind("<Return>", _start_now)
+        btns = tk.Frame(frm, bg=_BG_CARD)
+        btns.pack(fill=tk.X)
+        tk.Button(btns, text="Mulai Rekam Sekarang", command=_start_now, bg="#0d9488", fg="#ffffff", font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.LEFT)
+        tk.Button(btns, text="Batal", command=dlg.destroy, bg="#334155", fg="#e2e8f0", font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.RIGHT)
+
+    def _on_export_debug_clicked(self) -> None:
+        if self.on_export_debug_bundle is None:
+            return
+        try:
+            out_path = self.on_export_debug_bundle()
+            messagebox.showinfo(
+                "Debug Bundle Siap",
+                f"File debug aman (tanpa password/token/config pribadi) tersimpan di:\n{out_path}\n\n"
+                "File ZIP ini bisa langsung dikirim ke pembuat/teman untuk cek error di PC mana pun.",
+                parent=self.root,
+            )
+        except Exception as exc:
+            messagebox.showerror("Export Debug Gagal", str(exc), parent=self.root)
+
+    def _on_show_calibration_clicked(self) -> None:
+        if self.on_show_calibration is None:
+            return
+        try:
+            res = self.on_show_calibration()
+            if not res:
+                messagebox.showwarning("Kalibrasi", "Belum bisa mengambil frame browser CDP.", parent=self.root)
+                return
+            frame_bgr, info_txt = res
+            from PIL import Image, ImageTk
+            import cv2
+
+            rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            h, w = rgb.shape[:2]
+            scale = min(1.0, 680.0 / float(max(1, w)))
+            if scale < 0.99:
+                rgb = cv2.resize(rgb, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+            pil_img = Image.fromarray(rgb)
+            photo = ImageTk.PhotoImage(pil_img)
+            win = tk.Toplevel(self.root)
+            win.title("Cek Kalibrasi Area Game NSHUB")
+            win.configure(bg=_BG_ROOT)
+            win.attributes("-topmost", True)
+            lbl = tk.Label(win, image=photo, bg=_BG_ROOT)
+            lbl.image = photo  # type: ignore[attr-defined]
+            lbl.pack(padx=8, pady=(8, 4))
+            tk.Label(win, text=info_txt, bg=_BG_ROOT, fg=_FG_CYAN, font=("Segoe UI", 9, "bold")).pack(pady=(0, 6))
+            tk.Button(
+                win,
+                text="Tutup",
+                command=win.destroy,
+                bg="#0284c7",
+                fg="#ffffff",
+                font=("Segoe UI", 8, "bold"),
+                relief=tk.FLAT,
+                padx=14,
+                pady=4,
+            ).pack(pady=(0, 8))
+        except Exception as exc:
+            messagebox.showerror("Cek Kalibrasi Gagal", str(exc), parent=self.root)
 
     def _on_shutdown_btn_clicked(self) -> None:
         if self._shutdown_pending:
@@ -2697,6 +3053,24 @@ class MacroToggleHUD:
         else:
             self.login_btn.configure(text="Login: OFF", bg="#475569", activebackground="#334155")
 
+        if self.career_autopilot_enabled:
+            self.autopilot_btn.configure(text="Auto-Pilot: ON", bg="#16a34a", activebackground="#15803d")
+        else:
+            self.autopilot_btn.configure(text="Auto-Pilot: OFF", bg="#475569", activebackground="#334155")
+
+        if self.shadow_teach_enabled:
+            self.shadow_teach_btn.configure(
+                text="⏹ Selesai & Simpan Misi (Sedang Merekam Klik Manual...)",
+                bg="#dc2626",
+                activebackground="#b91c1c",
+            )
+        else:
+            self.shadow_teach_btn.configure(
+                text="🎓 Rekam & Pelajari Misi (Mainkan Manual 1x)",
+                bg="#0d9488",
+                activebackground="#0f766e",
+            )
+
         p = self._progress
         last_t = format_duration_short(p.last_run_seconds)
         avg_t = format_duration_short(p.avg_run_seconds)
@@ -2789,8 +3163,98 @@ class MacroToggleHUD:
         self._refresh_ui()
         self.root.after(200, self._poll_loop)
 
+    def show_release_notes_popup(self, *, only_if_unseen: bool = False) -> bool:
+        """Show update changelog & usage guide popup (automatically once per new version)."""
+        if only_if_unseen:
+            unseen = should_show_release_popup(self.base_dir)
+            if unseen is None:
+                return False
+            notes = load_release_notes(self.base_dir) or [unseen]
+            latest_ver = unseen.version
+        else:
+            notes = load_release_notes(self.base_dir)
+            if not notes:
+                messagebox.showinfo("Info Update NSHUB", "Belum ada catatan versi tersimpan.", parent=self.root)
+                return False
+            latest_ver = notes[0].version
+
+        body_txt = format_release_note_text(notes).strip()
+        if not body_txt:
+            return False
+
+        try:
+            existing = getattr(self, "_release_popup_win", None)
+            if existing is not None and existing.winfo_exists():
+                existing.lift()
+                return True
+        except tk.TclError:
+            pass
+
+        win = tk.Toplevel(self.root)
+        self._release_popup_win = win
+        win.title(f"NSHUB V{latest_ver} — Catatan Update & Cara Pakai")
+        win.configure(bg=_BG_ROOT)
+        win.geometry("560x480")
+        win.attributes("-topmost", True)
+
+        hdr = tk.Frame(win, bg=_BG_CARD, padx=12, pady=8)
+        hdr.pack(fill=tk.X)
+        tk.Label(
+            hdr,
+            text=f"✨ {notes[0].title}",
+            bg=_BG_CARD,
+            fg=_FG_GOLD,
+            font=("Segoe UI", 10, "bold"),
+            anchor=tk.W,
+        ).pack(fill=tk.X)
+
+        txt_wrap = tk.Frame(win, bg=_BG_ROOT, padx=10, pady=8)
+        txt_wrap.pack(fill=tk.BOTH, expand=True)
+        txt = tk.Text(
+            txt_wrap,
+            bg="#060b16",
+            fg="#e2e8f0",
+            font=("Segoe UI", 9),
+            wrap=tk.WORD,
+            relief=tk.FLAT,
+            padx=10,
+            pady=8,
+        )
+        sb = ttk.Scrollbar(txt_wrap, orient=tk.VERTICAL, command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        txt.insert("1.0", body_txt)
+        txt.configure(state=tk.DISABLED)
+
+        def _dismiss() -> None:
+            mark_release_seen(self.base_dir, latest_ver)
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _dismiss)
+        ft = tk.Frame(win, bg=_BG_ROOT, padx=10, pady=8)
+        ft.pack(fill=tk.X)
+        tk.Button(
+            ft,
+            text="Mengerti / Tutup",
+            command=_dismiss,
+            bg="#16a34a",
+            activebackground="#15803d",
+            fg="#ffffff",
+            font=("Segoe UI", 9, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=14,
+            pady=4,
+        ).pack(side=tk.RIGHT)
+        return True
+
     def run(self) -> None:
         self.root.after(200, self._poll_loop)
+        self.root.after(700, lambda: self.show_release_notes_popup(only_if_unseen=True))
         if self.on_check_update is not None:
             self.root.after(2000, self._schedule_periodic_update_check)
         self.root.mainloop()

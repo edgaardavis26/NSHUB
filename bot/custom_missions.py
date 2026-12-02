@@ -16,6 +16,7 @@ VALID_CUSTOM_CATEGORIES: tuple[str, ...] = (
     "tp",
     "daily",
     "hunting_house",
+    "event",
 )
 
 

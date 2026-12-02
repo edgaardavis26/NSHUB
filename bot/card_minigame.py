@@ -61,7 +61,8 @@ def _is_cream_scroll_mask(frame_bgr: np.ndarray) -> np.ndarray:
     b = frame_bgr[:, :, 0]
     g = frame_bgr[:, :, 1]
     r = frame_bgr[:, :, 2]
-    return (r >= 240) & (g >= 240) & (b >= 180) & (b <= 232)
+    warm_diff = (r.astype(np.int16) - b.astype(np.int16)) >= 12
+    return (r >= 230) & (g >= 225) & (b >= 145) & (b <= 235) & warm_diff
 
 
 def _find_contiguous_runs(indices: np.ndarray, max_gap: int = 8) -> list[tuple[int, int]]:
@@ -531,11 +532,48 @@ def _detect_pair_grid_origin(
     return scale, gx, 0.0, False
 
 
+def is_pair_card_board_visible(
+    frame_bgr: np.ndarray,
+    *,
+    stage_rect: tuple[int, int, int, int] | None = None,
+) -> bool:
+    """Return True only when a cream scroll AND either the 5x4 Start button or active card grid are present."""
+    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.shape[0] < 320 or frame_bgr.shape[1] < 480:
+        return False
+    scale, gx, gy, on_cream_scroll = _detect_pair_grid_origin(frame_bgr, stage_rect=stage_rect)
+    if not on_cream_scroll:
+        return False
+    fh, fw = frame_bgr.shape[:2]
+
+    sx0 = max(0, int(round(gx + PAIR_START_BOX_REL[0] * scale)))
+    sy0 = max(0, int(round(gy + PAIR_START_BOX_REL[1] * scale)))
+    sx1 = min(fw, int(round(gx + PAIR_START_BOX_REL[2] * scale)))
+    sy1 = min(fh, int(round(gy + PAIR_START_BOX_REL[3] * scale)))
+    if sx1 > sx0 + 20 and sy1 > sy0 + 16:
+        s_roi = frame_bgr[sy0:sy1, sx0:sx1]
+        red_btn = (s_roi[:, :, 2] >= 100) & (s_roi[:, :, 1] <= 48) & (s_roi[:, :, 0] <= 42)
+        if float(red_btn.mean()) >= 0.22:
+            return True
+
+    half_w = max(8, int(round(CARD_CROP_HALF_W_REF * scale)))
+    half_h = max(10, int(round(CARD_CROP_HALF_H_REF * scale)))
+    active_tiles = 0
+    for ry in PAIR_GRID_YS_REL:
+        for rx in PAIR_GRID_XS_REL:
+            lx = int(round(gx + rx * scale))
+            ly = int(round(gy + ry * scale))
+            st = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
+            if st is not None and st[0] < 0.55 and st[1] >= 24.0:
+                active_tiles += 1
+    return active_tiles >= 6
+
+
 @dataclass
 class MemoryPairGridSolver:
     """Pure-vision solver for TP Missions msn170, msn173 & Daily msn225 (5x4 memory pair grid)."""
 
     known_faces: dict[int, np.ndarray] = field(default_factory=dict)
+    known_face_sharpness: dict[int, float] = field(default_factory=dict)
     card_back_ref: np.ndarray | None = None
     solved: set[int] = field(default_factory=set)
     paired_until: dict[int, float] = field(default_factory=dict)
@@ -545,6 +583,7 @@ class MemoryPairGridSolver:
 
     def reset(self) -> None:
         self.known_faces.clear()
+        self.known_face_sharpness.clear()
         self.solved.clear()
         self.paired_until.clear()
         self.card_back_ref = None
@@ -660,7 +699,7 @@ class MemoryPairGridSolver:
                 peers = sum(
                     1
                     for other_idx in cand_pool
-                    if other_idx != cand_idx and card_similarity(cand_crop, crops[other_idx]) >= 0.86
+                    if other_idx != cand_idx and card_similarity(cand_crop, crops[other_idx]) >= 0.80
                 )
                 if peers > best_peers:
                     best_peers = peers
@@ -678,12 +717,16 @@ class MemoryPairGridSolver:
                 self.solved.add(idx)
                 continue
             if self.card_back_ref is not None:
-                is_back = card_similarity(crop, self.card_back_ref) >= 0.78
+                is_back = card_similarity(crop, self.card_back_ref) >= 0.74
             else:
                 is_back = _is_card_back_like(crop)
             if not is_back:
                 face_up_indices.append(idx)
-                self.known_faces[idx] = crop
+                sharp = float(crop.std())
+                prev_sharp = self.known_face_sharpness.get(idx, 0.0)
+                if idx not in self.known_faces or sharp >= prev_sharp * 0.92:
+                    self.known_faces[idx] = crop
+                    self.known_face_sharpness[idx] = sharp
 
         if on_cream_scroll and len(face_up_indices) >= 2 and (now - self.last_click_at) < 0.95:
             return CardSolverAction(
@@ -718,7 +761,7 @@ class MemoryPairGridSolver:
         if self.pending_first_idx is not None and self.pending_first_idx in self.known_faces:
             first_crop = self.known_faces[self.pending_first_idx]
             best_idx: int | None = None
-            best_sim = 0.84
+            best_sim = 0.78
             for k_idx, k_crop in self.known_faces.items():
                 if k_idx == self.pending_first_idx or _is_unavailable(k_idx):
                     continue
@@ -743,7 +786,7 @@ class MemoryPairGridSolver:
         known_unsolved = [i for i in sorted(self.known_faces) if not _is_unavailable(i) and i not in face_up_indices]
         for i_pos, idx_a in enumerate(known_unsolved):
             for idx_b in known_unsolved[i_pos + 1 :]:
-                if card_similarity(self.known_faces[idx_a], self.known_faces[idx_b]) >= 0.84:
+                if card_similarity(self.known_faces[idx_a], self.known_faces[idx_b]) >= 0.78:
                     self.pending_first_idx = idx_a
                     self.pending_pair_second = idx_b
                     self.last_click_at = now

@@ -1035,6 +1035,16 @@
       "click_targets": [],
       "named_objects": [],
       "notes": "Map jalan + battle"
+    },
+    "msn9": {
+      "msn_id": "msn9",
+      "kind": "direct_battle",
+      "has_walk_area": false,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [],
+      "notes": "Dialog langsung battle"
     }
   }
 }

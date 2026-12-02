@@ -966,6 +966,7 @@ MISSION_MODES: tuple[str, ...] = (
     "eudemon_garden",
     "hunting_house",
     "daily_tp_routine",
+    "full_daily_chain",
     "assassins_plot",
     "blacksmith_trouble",
     "rock_village",
@@ -977,6 +978,7 @@ MISSION_MODE_LABELS: dict[str, str] = {
     "eudemon_garden": "Hunting House - Eudemon Garden",
     "hunting_house": "Hunting House (Auto-Sweep)",
     "daily_tp_routine": "Daily TP Routine (Semua 5 Misi TP)",
+    "full_daily_chain": "Full Daily Chain (Hunting → Eudemon → Daily TP → Auto-Farm)",
     "assassins_plot": "Grade A (Lv 54) - The Assassins' Plot",
     "blacksmith_trouble": "Grade A (Lv 52) - Blacksmith's Trouble",
     "rock_village": "Grade A (Lv 44) - Request from the Rock Village",
@@ -1273,6 +1275,12 @@ class BotConfig:
     character_slot: int = 1
     combat_scripts_dir: str = "combat_scripts"
     combat_script_file: str = "default.md"
+    career_autopilot_enabled: bool = False
+    fleet_char_slots: tuple[int, ...] = ()
+    passive_shadow_learn: bool = True
+    proactive_antilag_refresh: bool = True
+    afk_keep_awake: bool = True
+    shadow_teach_enabled: bool = False
     templates: dict[str, TemplateSpec] = field(default_factory=dict)
 
     def resolve_templates_dir(self, base_dir: Path) -> Path:
@@ -1641,6 +1649,16 @@ def load_config(config_path: Path) -> BotConfig:
         character_slot=min(6, max(1, int(raw.get("character_slot", 1)))),
         combat_scripts_dir=str(raw.get("combat_scripts_dir", "combat_scripts")).strip() or "combat_scripts",
         combat_script_file=str(raw.get("combat_script_file", "default.md")).strip(),
+        career_autopilot_enabled=bool(raw.get("career_autopilot_enabled", False)),
+        fleet_char_slots=tuple(
+            int(s)
+            for s in (raw.get("fleet_char_slots") or ())
+            if str(s).strip().isdigit() and 1 <= int(s) <= 6
+        ),
+        passive_shadow_learn=bool(raw.get("passive_shadow_learn", True)),
+        proactive_antilag_refresh=bool(raw.get("proactive_antilag_refresh", True)),
+        afk_keep_awake=bool(raw.get("afk_keep_awake", True)),
+        shadow_teach_enabled=bool(raw.get("shadow_teach_enabled", False)),
         templates=templates,
     )
 
@@ -1724,6 +1742,12 @@ def save_config(config: BotConfig, config_path: Path) -> None:
         "character_slot": min(6, max(1, int(config.character_slot))),
         "combat_scripts_dir": config.combat_scripts_dir,
         "combat_script_file": config.combat_script_file,
+        "career_autopilot_enabled": config.career_autopilot_enabled,
+        "fleet_char_slots": list(config.fleet_char_slots),
+        "passive_shadow_learn": config.passive_shadow_learn,
+        "proactive_antilag_refresh": config.proactive_antilag_refresh,
+        "afk_keep_awake": config.afk_keep_awake,
+        "shadow_teach_enabled": config.shadow_teach_enabled,
         "templates": {
             name: {
                 "filename": spec.filename,

@@ -6,6 +6,7 @@ import gc
 import logging
 import random
 import time
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -34,12 +35,23 @@ from bot.seal_minigame import (
     estimate_kekkai_stage_bounds,
     is_kekkai_seals_hud_visible,
 )
+from bot.target_minigame import (
+    TargetMinigameSolver,
+    detect_wolf_stage_clear_ok,
+    is_wolf_defense_arena,
+)
 from bot.village_popups import (
     VillagePopupHandler,
     detect_village_popup_close_x,
     estimate_village_canvas_bounds,
 )
+from bot.afk_guard import WindowsKeepAwake, build_overnight_digest
+from bot.autopilot import CareerAutopilot, DailyChainScheduler, FleetScheduler
+from bot.debug_bundle import export_debug_bundle as build_debug_zip_bundle
+from bot.hive_sync import merge_community_hive_brain
+from bot.performance_engine import PerformanceWatchdog
 from bot.scene_engine import ActiveSceneEngine, SceneFingerprint
+from bot.shadow_teacher import ShadowTeacher
 from bot.custom_missions import CustomMissionSpec, load_custom_missions
 from bot.game_catalog import (
     get_catalog_mission_by_key,
@@ -449,6 +461,7 @@ class BossMissionRunner:
         self._repeat_click_name: str | None = None
         self._repeat_click_count: int = 0
         self._repeat_click_since: float = self.clock()
+        self._recent_click_history: deque[tuple[float, str]] = deque(maxlen=64)
         self.last_real_progress_at: float = self.clock()
         self._last_login_check_at: float = 0.0
         self._warned_missing_login_creds_at: float = 0.0
@@ -456,6 +469,9 @@ class BossMissionRunner:
         self._disabled_battle_since: float | None = None
         self._char_slot_clicked_at: float | None = None
         self._char_slot_clicked_num: int | None = None
+        self._char_select_since: float | None = None
+        self._char_select_attempts: int = 0
+        self._char_select_recalibrated_at: float = 0.0
         self._last_universal_kind: str | None = None
         self._team_count_before_recruit: int | None = None
         self._cannot_recruit_dismiss_count: int = 0
@@ -481,6 +497,7 @@ class BossMissionRunner:
         self.pair_card_solver = MemoryPairGridSolver()
         self.speed_match_solver = SpeedMatchingSolver()
         self.seal_solver = KekkaiSealSolver()
+        self.target_solver = TargetMinigameSolver()
         self._kekkai_signpost_attempts: int = 0
         self._kekkai_last_signpost_side: str | None = None
         self._kekkai_last_floor_seal_at: float = 0.0
@@ -510,9 +527,32 @@ class BossMissionRunner:
         self._last_scale_probe_at: float = -10.0
         self._last_scale_matched: dict[str, tuple[float, np.ndarray]] = {}
         self.scene_engine = ActiveSceneEngine(self.base_dir)
+        self.perf_watchdog = PerformanceWatchdog()
+        self.autopilot = CareerAutopilot()
+        self.daily_chain = DailyChainScheduler()
+        self.fleet_scheduler = FleetScheduler()
+        self.fleet_scheduler.configure(self.config.fleet_char_slots, current_slot=self.config.character_slot)
+        self.shadow_teacher = ShadowTeacher(self.base_dir, scene_engine=self.scene_engine, brain=self.brain)
+        if self.config.shadow_teach_enabled:
+            self.shadow_teacher.start_session(self.config.mission_mode, self.config.mission_name)
+        self.keep_awake = WindowsKeepAwake()
+        self._recent_debug_frames: deque[tuple[str, bytes]] = deque(maxlen=5)
+        self._last_debug_frame_at: float = 0.0
+        self._current_run_opener_slot: str | None = None
+        self._recent_run_durations: deque[float] = deque(maxlen=30)
+        self._last_playbook_click_at: float = 0.0
+        self._last_playbook_step_idx: int = 0
+        self._recent_playbook_steps: dict[int, float] = {}
+        self._event_was_outside_village: bool = False
+        self._cdp_reconnect_failures: int = 0
         self._current_scene_fp: SceneFingerprint | None = None
         self._last_scene_observe_at: float = 0.0
         self._last_scene_recovery_at: float = 0.0
+        self._last_passive_observe_at: float = 0.0
+        try:
+            merge_community_hive_brain(self.base_dir, self.brain, self.scene_engine)
+        except Exception:
+            pass
         self._last_walk_coord: tuple[str, float, float, float] | None = None
         self._sticky_forest_npc: tuple[str, int, int, float] | None = None
         self._sticky_generic_walk: tuple[float, float, float, int] | None = None
@@ -572,7 +612,13 @@ class BossMissionRunner:
             return "map_walk" if self.left_main_menu else "confirm_modal"
         return "village" if not self.left_main_menu else "unknown"
 
-    def _observe_current_scene(self, now: float, frame: np.ndarray) -> None:
+    def _observe_current_scene(
+        self,
+        now: float,
+        frame: np.ndarray,
+        *,
+        scene_type_override: str | None = None,
+    ) -> None:
         """Record active screen cluster, classify mission archetype & hot-reload confirmed healed templates."""
         has_pending = self.scene_engine._pending_click is not None
         if not has_pending and self.in_battle and (now - self._last_scene_observe_at) < 0.25:
@@ -585,9 +631,14 @@ class BossMissionRunner:
             bp_obj = get_mission_blueprint(self.base_dir, cat_m.msn_id)
             if bp_obj is not None:
                 bp_kind = bp_obj.kind
+        scene_type = (
+            str(scene_type_override)
+            if scene_type_override is not None
+            else self._infer_current_scene_type()
+        )
         self._current_scene_fp = self.scene_engine.observe_scene(
             frame,
-            scene_type=self._infer_current_scene_type(),
+            scene_type=scene_type,
             mission_mode=self.config.mission_mode,
             stage_rect=stage_rect,
             now=now,
@@ -620,14 +671,67 @@ class BossMissionRunner:
         self.pair_card_solver.reset()
         self.speed_match_solver.reset()
         self.seal_solver.reset()
+        self.target_solver.reset()
         self._kekkai_signpost_attempts = 0
         self._kekkai_last_signpost_side = None
         self._kekkai_last_floor_seal_at = 0.0
         self._kekkai_last_floor_seal_pos = None
         self._kekkai_no_seal_since = None
 
+    def _effective_mission_mode(self) -> str:
+        mode = str(self.config.mission_mode or "")
+        if mode == "full_daily_chain":
+            return self.daily_chain.current_stage()
+        return mode
+
+    def _advance_full_daily_chain(self, stage_reason: str) -> bool:
+        """Advance Full Daily Chain cleanly between Hunting House -> Eudemon -> Daily TP -> Auto-Farm."""
+        if str(self.config.mission_mode or "") != "full_daily_chain":
+            return False
+        nxt = self.daily_chain.advance_stage(stage_reason)
+        self._reset_battle_state()
+        self._reset_recruit_state()
+        self._reset_minigame_solvers()
+        self.monster_selected_this_round = False
+        self._disabled_battle_since = None
+        logger.info("[Full Daily Chain] Tahap '%s' selesai -> lanjut: %s", stage_reason, nxt or "selesai")
+        if nxt == "auto_farm":
+            choice = self.autopilot.choose_optimal_mission(
+                self.progress.current_level,
+                self.config.target_level,
+                self.base_dir,
+                self.brain,
+                daily_tp_done_today=True,
+            )
+            if choice is not None:
+                new_mode, r_txt = choice
+                new_cat = get_catalog_mission_by_key(self.base_dir, new_mode)
+                new_name = (
+                    new_cat.dropdown_label
+                    if new_cat is not None
+                    else MISSION_MODE_LABELS.get(new_mode, new_mode)
+                )
+                self.config.mission_mode = new_mode
+                self.config.mission_name = new_name
+                self.progress.mission_mode = new_mode
+                logger.info("[Full Daily Chain -> Auto-Farm] %s (%s)", new_name, r_txt)
+                if self.on_mission_switched is not None:
+                    try:
+                        self.on_mission_switched(new_mode, new_name)
+                    except Exception:
+                        pass
+                return True
+        if nxt is not None:
+            self._trigger_browser_reload(
+                self.clock(),
+                reason=f"Full Daily Chain pindah tahap -> {nxt}",
+                is_recovery=False,
+            )
+            return True
+        return False
+
     def _current_tp_routine_key(self) -> str | None:
-        if self.config.mission_mode != "daily_tp_routine":
+        if self._effective_mission_mode() != "daily_tp_routine":
             return None
         if 0 <= self._tp_routine_index < len(DAILY_TP_ROUTINE_KEYS):
             return DAILY_TP_ROUTINE_KEYS[self._tp_routine_index]
@@ -635,7 +739,7 @@ class BossMissionRunner:
 
     def _advance_daily_tp_routine(self, reason: str = "completed") -> bool:
         """Advance Daily TP Routine queue to the next TP mission; return True if all 5 are finished."""
-        if self.config.mission_mode != "daily_tp_routine":
+        if self._effective_mission_mode() != "daily_tp_routine":
             return False
         cur_key = self._current_tp_routine_key()
         prev_m = get_catalog_mission_by_key(self.base_dir, cur_key) if cur_key else None
@@ -651,6 +755,51 @@ class BossMissionRunner:
             self._last_grade_a_box = None
         self._reset_minigame_solvers()
         if self._tp_routine_index >= len(DAILY_TP_ROUTINE_KEYS):
+            self.autopilot.mark_daily_tp_done()
+            if self.fleet_scheduler.is_enabled():
+                next_slot = self.fleet_scheduler.advance_to_next_slot(self.config.character_slot)
+                if next_slot is not None:
+                    self.config.character_slot = next_slot
+                    self._tp_routine_index = 0
+                    self._tp_routine_completed.clear()
+                    logger.info(
+                        "Fleet Mode: Daily TP selesai -> pindah ke Slot Char #%d dan reload ke Select Character.",
+                        next_slot,
+                    )
+                    self._trigger_browser_reload(
+                        self.clock(),
+                        reason=f"Fleet Mode: ganti karakter ke Slot #{next_slot}",
+                        is_recovery=False,
+                    )
+                    return False
+            if self.config.career_autopilot_enabled:
+                choice = self.autopilot.choose_optimal_mission(
+                    self.progress.current_level,
+                    self.config.target_level,
+                    self.base_dir,
+                    self.brain,
+                    daily_tp_done_today=True,
+                )
+                if choice is not None:
+                    new_mode, reason_txt = choice
+                    new_cat = get_catalog_mission_by_key(self.base_dir, new_mode)
+                    new_name = (
+                        new_cat.dropdown_label
+                        if new_cat is not None
+                        else MISSION_MODE_LABELS.get(new_mode, new_mode)
+                    )
+                    self.config.mission_mode = new_mode
+                    self.config.mission_name = new_name
+                    self.progress.mission_mode = new_mode
+                    logger.info("[Career Auto-Pilot] %s -> %s", reason_txt, new_name)
+                    if self.on_mission_switched is not None:
+                        try:
+                            self.on_mission_switched(new_mode, new_name)
+                        except Exception:
+                            pass
+                    return False
+            if self._advance_full_daily_chain("daily_tp_done"):
+                return False
             logger.info(
                 "Daily TP Routine selesai (%d/%d misi TP harian)! Bot berhenti otomatis.",
                 len(self._tp_routine_completed),
@@ -671,7 +820,8 @@ class BossMissionRunner:
         return False
 
     def _active_custom_mission(self) -> CustomMissionSpec | None:
-        if self.config.mission_mode == "daily_tp_routine":
+        eff_mode = self._effective_mission_mode()
+        if eff_mode == "daily_tp_routine":
             if 0 <= self._tp_routine_index < len(DAILY_TP_ROUTINE_KEYS):
                 idx = self._tp_routine_index + 1
                 return CustomMissionSpec(
@@ -683,21 +833,25 @@ class BossMissionRunner:
                     has_forest_walk=True,
                 )
             return None
-        mode = str(self.config.mission_mode or "")
+        mode = eff_mode
         if mode.startswith("cat_"):
             cat_m = get_catalog_mission_by_key(self.base_dir, mode)
             if cat_m is None:
                 return None
             spec = cat_m.to_custom_mission_spec()
             bp = get_mission_blueprint(self.base_dir, cat_m.msn_id)
-            if bp is not None:
+            learned_prof = self.shadow_teacher.get_profile(mode)
+            has_walk = (bp.kind != "minigame_quiz") if bp is not None else True
+            if learned_prof is not None and learned_prof.has_forest_walk:
+                has_walk = True
+            if bp is not None or learned_prof is not None:
                 spec = CustomMissionSpec(
                     key=spec.key,
                     label=spec.label,
                     category=spec.category,
                     page=spec.page,
                     row=spec.row,
-                    has_forest_walk=(bp.kind != "minigame_quiz"),
+                    has_forest_walk=has_walk,
                     combat_script_file=spec.combat_script_file,
                 )
             return spec
@@ -707,10 +861,23 @@ class BossMissionRunner:
         if spec is None:
             self.reload_custom_missions()
             spec = self.custom_missions.get(mode)
+        if spec is not None:
+            learned_prof = self.shadow_teacher.get_profile(mode)
+            if learned_prof is not None and learned_prof.has_forest_walk and not spec.has_forest_walk:
+                spec = CustomMissionSpec(
+                    key=spec.key,
+                    label=spec.label,
+                    category=spec.category,
+                    page=spec.page,
+                    row=spec.row,
+                    has_forest_walk=True,
+                    combat_script_file=spec.combat_script_file,
+                )
         return spec
 
     def _is_grade_a_flow(self) -> bool:
-        if self.config.mission_mode in GRADE_A_MISSION_MODES or self.config.mission_mode == "daily_tp_routine":
+        eff_mode = self._effective_mission_mode()
+        if eff_mode in GRADE_A_MISSION_MODES or eff_mode == "daily_tp_routine":
             return True
         spec = self._active_custom_mission()
         return spec is not None and spec.category in ("grade_a", "grade_b", "grade_c", "special", "tp", "daily")
@@ -1036,13 +1203,35 @@ class BossMissionRunner:
                 now=now_clicked,
                 heal_candidate=heal_cand,
             )
+        self._recent_click_history.append((now_clicked, match.name))
+        while self._recent_click_history and (now_clicked - self._recent_click_history[0][0]) > 90.0:
+            self._recent_click_history.popleft()
+        non_story_recent = [
+            (ts, nm)
+            for ts, nm in self._recent_click_history
+            if nm != "banner_click_continue"
+        ]
+        recent_uniq = {nm for _, nm in non_story_recent}
+        is_pingpong_cycle = (
+            len(non_story_recent) >= 6
+            and len(recent_uniq) <= 2
+            and match.name in recent_uniq
+        )
+        is_repeated_char_select = (
+            self._char_select_attempts > 1
+            and (
+                match.name.startswith("character_slot_")
+                or match.name in ("char_edgaar", "char_slot_level", "btn_char_play", "btn_play_character")
+            )
+        )
         if match.name == self._repeat_click_name:
             self._repeat_click_count += 1
         else:
             self._repeat_click_name = match.name
             self._repeat_click_count = 1
             self._repeat_click_since = now_clicked
-            self.last_real_progress_at = now_clicked
+            if not is_pingpong_cycle and not is_repeated_char_select:
+                self.last_real_progress_at = now_clicked
         logger.info("Klik %s (%s) di (%d, %d) skor=%.2f", match.name, description, px, py, match.score)
         return (px, py)
 
@@ -1082,6 +1271,11 @@ class BossMissionRunner:
             self._exhausted_walk_spots.clear()
             self._repeat_click_name = None
             self._repeat_click_count = 0
+            self._recent_click_history.clear()
+            self._char_select_since = None
+            self._char_select_attempts = 0
+            self._last_playbook_step_idx = 0
+            self._recent_playbook_steps.clear()
             self.last_real_progress_at = now
             if self.current_run_started_at is None:
                 self.current_run_started_at = now
@@ -1156,6 +1350,16 @@ class BossMissionRunner:
             xp_gain=eff_xp,
             gold_gain=eff_gold,
         )
+        self.perf_watchdog.record_mission_duration(self.config.mission_mode, dur)
+        if dur is not None and dur > 0.5:
+            self._recent_run_durations.append(round(float(dur), 2))
+            if self._current_run_opener_slot is not None:
+                self.brain.record_mission_opener(
+                    self._effective_mission_mode(),
+                    self._current_run_opener_slot,
+                    dur,
+                )
+        self._current_run_opener_slot = None
         summary = self.brain.get_live_learning_summary(self.config.mission_mode)
         bp_kind = ""
         cat_m = get_catalog_mission_by_key(self.base_dir, str(self.config.mission_mode or ""))
@@ -1165,10 +1369,41 @@ class BossMissionRunner:
                 bp_kind = bp_obj.kind
         self.scene_engine.note_mission_completed(self.config.mission_mode, blueprint_kind=bp_kind)
         scene_sum = self.scene_engine.format_scene_summary(self.config.mission_mode)
-        combined_summary = f"{summary} · {scene_sum}" if summary else scene_sum
+        perf_badge = self.perf_watchdog.format_perf_badge()
+        extra_sum = f"{scene_sum} · {perf_badge}" if perf_badge != "PC: --" else scene_sum
+        combined_summary = f"{summary} · {extra_sum}" if summary else extra_sum
         if combined_summary:
             self._last_learning_summary = combined_summary
             logger.info("[Auto-Learn] %s", combined_summary)
+        if (
+            not self.dry_run
+            and self.config.career_autopilot_enabled
+            and self.config.mission_mode != "daily_tp_routine"
+            and self.runs_completed >= 2
+        ):
+            choice = self.autopilot.choose_optimal_mission(
+                self.progress.current_level,
+                self.config.target_level,
+                self.base_dir,
+                self.brain,
+            )
+            if choice is not None and choice[0] != self.config.mission_mode:
+                new_mode, reason_txt = choice
+                new_cat = get_catalog_mission_by_key(self.base_dir, new_mode)
+                new_name = (
+                    new_cat.dropdown_label
+                    if new_cat is not None
+                    else MISSION_MODE_LABELS.get(new_mode, new_mode)
+                )
+                self.config.mission_mode = new_mode
+                self.config.mission_name = new_name
+                self.progress.mission_mode = new_mode
+                logger.info("[Career Auto-Pilot] %s -> %s", reason_txt, new_name)
+                if self.on_mission_switched is not None:
+                    try:
+                        self.on_mission_switched(new_mode, new_name)
+                    except Exception:
+                        pass
         self._run_walk_seconds = 0.0
         self._run_walk_started_at = None
         self._run_combat_seconds = 0.0
@@ -1183,6 +1418,64 @@ class BossMissionRunner:
         if self.runs_completed % 5 == 0:
             gc.collect()
 
+    def start_mission_recording(self, mission_mode: str = "", label: str = "", *, append: bool = False) -> str:
+        """Start Record & Learn demonstration mode for teaching NSHUB a mission manually."""
+        m_key = str(mission_mode or self._effective_mission_mode() or "custom_mission")
+        m_lbl = str(label or self.config.mission_name or m_key)
+        sess = getattr(self.screen, "session", None)
+        if sess is not None and hasattr(sess, "drain_manual_clicks"):
+            try:
+                sess.drain_manual_clicks()
+            except Exception:
+                pass
+        self.config.shadow_teach_enabled = True
+        return self.shadow_teacher.start_session(m_key, m_lbl, append=append)
+
+    def stop_and_learn_mission(self):
+        """Stop Record & Learn session, compile mission logic/playbook, and save to disk."""
+        self.config.shadow_teach_enabled = False
+        return self.shadow_teacher.stop_and_compile()
+
+    def export_debug_bundle(self) -> Path:
+        """Export privacy-safe debug ZIP containing logs, diagnostics, and recent captures."""
+        root = Path(self.base_dir) if self.base_dir is not None else Path.cwd()
+        diag: dict[str, object] = {
+            "mission_mode": self.config.mission_mode,
+            "effective_mode": self._effective_mission_mode(),
+            "runs_completed": self.runs_completed,
+            "in_battle": self.in_battle,
+            "last_activity": self.last_activity_desc,
+        }
+        sess = getattr(self.screen, "session", None)
+        if sess is not None and hasattr(sess, "get_diagnostics_snapshot"):
+            try:
+                diag["cdp"] = sess.get_diagnostics_snapshot()
+            except Exception:
+                pass
+        return build_debug_zip_bundle(
+            root,
+            frames=list(self._recent_debug_frames),
+            diagnostics=diag,
+            scene_summary=self.scene_engine.format_scene_report(),
+        )
+
+    def get_analytics_snapshot(self) -> dict[str, object]:
+        """Return compact metrics payload for cloud/mobile web dashboard."""
+        snap = self.progress.snapshot()
+        best_dur = min(self._recent_run_durations) if self._recent_run_durations else snap.last_run_seconds
+        return {
+            "mission_name": self.config.mission_name,
+            "current_level": snap.current_level,
+            "xp_per_hour": snap.xp_per_hour,
+            "avg_duration": snap.avg_run_seconds,
+            "best_duration": best_dur,
+            "recent_durations": list(self._recent_run_durations),
+            "shadow_active": bool(self.shadow_teacher.enabled),
+            "shadow_clicks": int(self.shadow_teacher.total_clicks_learned),
+            "shadow_missions": len(self.shadow_teacher.learned_profiles),
+            "keep_awake": bool(self.keep_awake.active),
+        }
+
     def notify_external_reload(self) -> None:
         """Reset refresh/stuck state after an external reload (e.g. Discord !refresh)."""
         now = self.clock()
@@ -1190,6 +1483,7 @@ class BossMissionRunner:
         self._reset_recruit_state()
         self.in_assassins_boss_wave = False
         self.left_main_menu = False
+        self._event_was_outside_village = False
         self.unknown_since = None
         self.last_nav_click_name = None
         self.last_nav_click_at = 0.0
@@ -1219,6 +1513,12 @@ class BossMissionRunner:
         self._repeat_click_name = None
         self._repeat_click_count = 0
         self._repeat_click_since = now
+        self._recent_click_history.clear()
+        self._char_slot_clicked_at = None
+        self._char_select_since = None
+        self._char_select_attempts = 0
+        self._last_playbook_step_idx = 0
+        self._recent_playbook_steps.clear()
         self.last_browser_refresh_at = now
         self.last_activity_at = now
         self.last_real_progress_at = now
@@ -1847,6 +2147,11 @@ class BossMissionRunner:
 
         # Auto Remainder -> delegate remaining unset/cooldown slots to Smart AI!
         if hud is not None:
+            exact_hps = (
+                [int(e.est_cur_hp) for e in enemies if e.est_cur_hp is not None]
+                if enemies and all(e.est_cur_hp is not None for e in enemies)
+                else None
+            )
             decision, skill_eff, ai_reason = self.brain.choose_smart_ai_decision(
                 hud,
                 equipped_skill_ids=equipped_skill_ids,
@@ -1860,8 +2165,12 @@ class BossMissionRunner:
                 low_cp_threshold=self.config.low_cp_threshold,
                 low_hp_threshold=self.config.low_hp_threshold,
                 base_dir=self.base_dir,
+                mission_mode=self._effective_mission_mode(),
+                exact_enemy_hp=exact_hps,
             )
             if decision is not None:
+                if turn_idx == 1 and self._current_run_opener_slot is None:
+                    self._current_run_opener_slot = decision.action_key
                 chosen_enemy: DetectedEnemyTarget | None = None
                 is_self_only = (
                     decision.action_key == "charge"
@@ -2182,6 +2491,11 @@ class BossMissionRunner:
             and not early_attack_only
         ):
             if hud is not None:
+                exact_hps = (
+                    [int(e.est_cur_hp) for e in enemies if e.est_cur_hp is not None]
+                    if enemies and all(e.est_cur_hp is not None for e in enemies)
+                    else None
+                )
                 decision, skill_eff, ai_reason = self.brain.choose_smart_ai_decision(
                     hud,
                     equipped_skill_ids=equipped_skill_ids,
@@ -2195,8 +2509,12 @@ class BossMissionRunner:
                     low_cp_threshold=self.config.low_cp_threshold,
                     low_hp_threshold=self.config.low_hp_threshold,
                     base_dir=self.base_dir,
+                    mission_mode=self._effective_mission_mode(),
+                    exact_enemy_hp=exact_hps,
                 )
                 if decision is not None:
+                    if self.battle_turn_count <= 1 and self._current_run_opener_slot is None:
+                        self._current_run_opener_slot = decision.action_key
                     chosen_enemy: DetectedEnemyTarget | None = None
                     is_self_only = (
                         decision.action_key == "charge"
@@ -2992,6 +3310,39 @@ class BossMissionRunner:
             )
         return None
 
+    def _has_active_battle_enemy_hud(self, frame: np.ndarray, ox: int, oy: int) -> bool:
+        """Return True when real enemy HP bars (+ optional CP/HUD) confirm battle started."""
+        mroom = self._inspect("btn_mission_room", frame, ox, oy)
+        if mroom and mroom.matched:
+            return False
+        stage_rect = self._get_stage_rect(frame)
+        if (
+            is_wolf_defense_arena(frame, stage_rect=stage_rect)
+            or detect_wolf_stage_clear_ok(frame, stage_rect=stage_rect) is not None
+        ):
+            return False
+        enemies = detect_battle_enemies_with_hp(frame, offset_x=ox, offset_y=oy)
+        if not enemies:
+            return False
+        if "hud_cp_icon" in self.templates:
+            cp_hud = self._inspect("hud_cp_icon", frame, ox, oy)
+            if not (cp_hud and cp_hud.matched):
+                return inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None
+        sx0, _sy0, sw, _sh = stage_rect
+        for e in enemies:
+            _bx, _by, bw, bh = e.bar_box
+            rel_bx = float(_bx - ox - sx0) / float(max(1, sw))
+            if rel_bx >= 0.90:
+                continue
+            aspect = float(bw) / float(max(1, bh))
+            if bh > 12 or aspect < 6.5:
+                continue
+            if e.cp_ratio is not None:
+                return True
+            if frame.shape[1] >= 600 and bw >= 75 and aspect >= 10.0:
+                return True
+        return inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None
+
     def _handle_forest_walk_right(
         self,
         now: float,
@@ -3004,6 +3355,9 @@ class BossMissionRunner:
     ) -> StepOutcome | None:
         """Click directly onto the detected forest NPC smoothly without zig-zagging."""
         if self.in_battle:
+            return None
+        if self._has_active_battle_enemy_hud(frame, ox, oy):
+            self._mark_in_battle(now)
             return None
         npc = self._inspect(tmpl_name, frame, ox, oy)
         if not (npc and npc.matched):
@@ -3095,15 +3449,39 @@ class BossMissionRunner:
             frame, self.matcher, self.templates, offset_x=ox, offset_y=oy
         )
         if char_hdr is None or char_hdr.box is None:
+            self._char_select_since = None
+            self._char_select_attempts = 0
             return None
         if self.in_battle:
             self._reset_battle_state()
         self.unknown_since = None
+        if self._char_select_since is None:
+            self._char_select_since = now
+
+        if (
+            not self.dry_run
+            and self._char_select_attempts >= 8
+            and (now - self._char_select_since) >= 60.0
+            and (self.last_recovery_at == 0.0 or (now - self.last_recovery_at) >= 120.0)
+        ):
+            self.last_recovery_at = now
+            reason_txt = (
+                f"Auto-Recovery stuck di Select Character "
+                f"({self._char_select_attempts}x percobaan, {int(now - self._char_select_since)} detik)"
+            )
+            if self._trigger_browser_reload(
+                now,
+                reason=reason_txt,
+                is_recovery=True,
+                frame=frame,
+            ):
+                return StepOutcome(action="auto_recover_reload")
+
         slot = min(6, max(1, int(self.config.character_slot)))
         if (
             self._char_slot_clicked_at is None
             or self._char_slot_clicked_num != slot
-            or (now - self._char_slot_clicked_at) > 6.0
+            or (now - self._char_slot_clicked_at) > 3.0
         ):
             slot_box = compute_character_slot_box(char_hdr.box, slot)
             slot_match = MatchResult(
@@ -3114,6 +3492,16 @@ class BossMissionRunner:
                 center=(slot_box[0] + slot_box[2] // 2, slot_box[1] + slot_box[3] // 2),
                 reason="select_character_grid",
             )
+            self._char_select_attempts += 1
+            if self._char_select_attempts >= 3 and (now - self._char_select_recalibrated_at) >= 15.0:
+                recal = getattr(self.screen, "force_recalibrate", None)
+                if callable(recal):
+                    recal()
+                    self._char_select_recalibrated_at = now
+                    logger.info(
+                        "Recalibrasi crop/skala browser dipicu setelah %dx percobaan Select Character.",
+                        self._char_select_attempts,
+                    )
             pt = self._perform_click(slot_match, f"pilih Karakter Slot #{slot}")
             self._char_slot_clicked_at = self.clock()
             self._char_slot_clicked_num = slot
@@ -3139,6 +3527,16 @@ class BossMissionRunner:
             self.left_main_menu = False
             self._reset_recruit_state()
             self._char_slot_clicked_at = None
+            self._char_select_attempts += 1
+            if self._char_select_attempts >= 3 and (now - self._char_select_recalibrated_at) >= 15.0:
+                recal = getattr(self.screen, "force_recalibrate", None)
+                if callable(recal):
+                    recal()
+                    self._char_select_recalibrated_at = now
+                    logger.info(
+                        "Recalibrasi crop/skala browser dipicu setelah %dx percobaan Select Character.",
+                        self._char_select_attempts,
+                    )
             pt = self._perform_click(play_btn, f"klik Play untuk Slot #{slot}")
             self.last_nav_click_name = "btn_play_character"
             self.last_nav_click_at = self.clock()
@@ -3148,7 +3546,8 @@ class BossMissionRunner:
                 clicked_template="btn_play_character",
                 click_point=pt,
             )
-        return None
+        self.inputs.sleep(self.config.poll_interval_seconds)
+        return StepOutcome(action="wait_character_play")
 
     def _handle_eudemon_navigation(
         self,
@@ -3251,6 +3650,8 @@ class BossMissionRunner:
                 if self._disabled_battle_since is None:
                     self._disabled_battle_since = now
                 elif (now - self._disabled_battle_since) >= 2.5:
+                    if self._advance_full_daily_chain("eudemon_done"):
+                        return StepOutcome(action="daily_chain_advance")
                     logger.warning(
                         "Kesempatan battle untuk %s habis (x0 / tombol Battle abu-abu).",
                         monster_label,
@@ -3280,18 +3681,8 @@ class BossMissionRunner:
                         self._on_mission_cycle_completed(dur)
                         self._last_hud_scan_at = 0.0
                         logger.info("Misi #%d selesai (kembali ke desa).", self.runs_completed)
-                if (
-                    not self.dry_run
-                    and self.config.auto_refresh_minutes > 0
-                    and (now - self.last_browser_refresh_at) >= self.config.auto_refresh_minutes * 60.0
-                ):
-                    if self._trigger_browser_reload(
-                        now,
-                        reason=f"Auto-Refresh berkala ({self.config.auto_refresh_minutes:g} menit) di sela misi",
-                        is_recovery=False,
-                        frame=frame,
-                    ):
-                        return StepOutcome(action="auto_refresh_reload")
+                if self._maybe_periodic_or_proactive_refresh(now, frame):
+                    return StepOutcome(action="auto_refresh_reload")
                 recruit_outcome = self._handle_friend_recruit(now, frame, ox, oy)
                 if recruit_outcome is not None:
                     return recruit_outcome
@@ -3828,6 +4219,9 @@ class BossMissionRunner:
             chk = self._inspect(non_forest_tmpl, frame, ox, oy)
             if chk and chk.matched:
                 return None
+        if self._has_active_battle_enemy_hud(frame, ox, oy):
+            self._mark_in_battle(now)
+            return None
         sx0, sy0, sw, sh = estimate_kekkai_stage_bounds(frame)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         stage_gray = gray[sy0 : sy0 + sh, sx0 : sx0 + sw]
@@ -4300,11 +4694,19 @@ class BossMissionRunner:
             return kekkai_map_out
 
         act = self.scroll_card_solver.step(st_frame, now, offset_x=st_ox, offset_y=st_oy)
-        active_mode_key = self._current_tp_routine_key() or str(self.config.mission_mode or "")
-        pair_eligible = self.config.mission_mode == "daily_tp_routine" or active_mode_key in (
-            "cat_msn170",
-            "cat_msn173",
-            "cat_msn225",
+        active_mode_key = self._current_tp_routine_key() or self._effective_mission_mode()
+        learned_mg_prof = self.shadow_teacher.get_profile(active_mode_key)
+        pair_eligible = (
+            self._effective_mission_mode() == "daily_tp_routine"
+            or active_mode_key in (
+                "cat_msn170",
+                "cat_msn173",
+                "cat_msn225",
+            )
+            or (
+                learned_mg_prof is not None
+                and learned_mg_prof.detected_minigame in ("card_matching", "pair_cards", "scroll_cards", "speed_match")
+            )
         )
         if act is None:
             in_lobby_or_menu = (
@@ -4331,7 +4733,7 @@ class BossMissionRunner:
                     offset_y=st_oy,
                     stage_rect=st_rect,
                 )
-                if act is None and pair_eligible:
+                if act is None and (pair_eligible or _detect_pair_grid_origin(st_frame, stage_rect=st_rect)[3]):
                     act = self.pair_card_solver.step(
                         st_frame,
                         now,
@@ -4640,6 +5042,8 @@ class BossMissionRunner:
         if callable(snap_fn) and not self.in_battle:
             amf_snap = snap_fn()
             if amf_snap.hunting_bosses and all(b.remaining <= 0 for b in amf_snap.hunting_bosses):
+                if self._advance_full_daily_chain("hunting_house_done"):
+                    return StepOutcome(action="daily_chain_advance")
                 logger.info("Semua %d boss Hunting House sudah 0x (habis di AMF)! Bot berhenti otomatis.", len(amf_snap.hunting_bosses))
                 self.stop_reason = StopReason.MAX_RUNS_REACHED
                 return StepOutcome(action="hunting_house_exhausted_stop", stop_reason=self.stop_reason)
@@ -4670,6 +5074,127 @@ class BossMissionRunner:
             return eud_out
         return self._handle_character_select_grid(now, frame, ox, oy)
 
+    def _maybe_periodic_or_proactive_refresh(self, now: float, frame: np.ndarray) -> bool:
+        """Reload tab cleanly between missions on timer or proactive anti-lag drift."""
+        if self.dry_run:
+            return False
+        if (
+            self.config.auto_refresh_minutes > 0
+            and (now - self.last_browser_refresh_at) >= self.config.auto_refresh_minutes * 60.0
+        ):
+            ok = self._trigger_browser_reload(
+                now,
+                reason=f"Auto-Refresh berkala ({self.config.auto_refresh_minutes:g} menit) di sela misi",
+                is_recovery=False,
+                frame=frame,
+            )
+            if ok:
+                self.perf_watchdog.mark_refreshed(now)
+            return ok
+        if self.config.proactive_antilag_refresh:
+            should_ref, reason_txt = self.perf_watchdog.should_proactive_refresh(
+                self.config.mission_mode,
+                now,
+            )
+            if should_ref:
+                ok = self._trigger_browser_reload(
+                    now,
+                    reason=reason_txt,
+                    is_recovery=False,
+                    frame=frame,
+                )
+                if ok:
+                    self.perf_watchdog.mark_refreshed(now)
+                return ok
+        return False
+
+    def _classify_passive_frame_scene(self, frame: np.ndarray, ox: int, oy: int) -> str:
+        """Classify live frame scene visually in strict priority order during passive/manual recording."""
+        mroom = self._inspect("btn_mission_room", frame, ox, oy)
+        if mroom and mroom.matched:
+            return "village"
+        if locate_select_character_banner(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None:
+            return "select_character"
+        for tname in (
+            "btn_mission_success_ok",
+            "btn_mission_victory_ok",
+            "mission_success_banner",
+            "mission_victory_banner",
+            "btn_win_close",
+        ):
+            res = self._inspect(tname, frame, ox, oy)
+            if res and res.matched:
+                return "victory"
+        stage_rect = self._get_stage_rect(frame)
+        if is_wolf_defense_arena(frame, stage_rect=stage_rect):
+            return "minigame_target"
+        if detect_wolf_stage_clear_ok(frame, stage_rect=stage_rect) is not None:
+            return "event_menu"
+        if (
+            self._has_active_battle_enemy_hud(frame, ox, oy)
+            or (self._inspect("btn_attack", frame, ox, oy) and self._inspect("btn_attack", frame, ox, oy).matched)
+            or (self._inspect("btn_charge", frame, ox, oy) and self._inspect("btn_charge", frame, ox, oy).matched)
+            or inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None
+        ):
+            return "battle"
+        cut = self._inspect("banner_click_continue", frame, ox, oy)
+        if cut and cut.matched and cut.score >= 0.85:
+            return "cutscene"
+        conf = self._inspect("btn_mission_confirm_ok", frame, ox, oy)
+        if conf and conf.matched:
+            return "mission_confirm"
+        nxt = self._inspect("btn_mission_next_page", frame, ox, oy)
+        grd = self._inspect("btn_grade_a_mission", frame, ox, oy)
+        if (nxt and nxt.matched) or (grd and grd.matched):
+            return "mission_room"
+        cp_hud = self._inspect("hud_cp_icon", frame, ox, oy)
+        if cp_hud and cp_hud.matched:
+            return "map_walk"
+        return "event_menu"
+
+    def observe_passive_frame(self) -> None:
+        """Passively fingerprint CDP screens & record manual clicks while macro is paused (Shadow Learning)."""
+        teach_on = bool(self.shadow_teacher.enabled or self.config.shadow_teach_enabled)
+        if self.dry_run or (not self.config.passive_shadow_learn and not teach_on):
+            return
+        if not hasattr(self.screen, "session"):
+            return
+        now = self.clock()
+        interval = 0.35 if teach_on else 1.5
+        if (now - self._last_passive_observe_at) < interval:
+            return
+        self._last_passive_observe_at = now
+        try:
+            frame, ox, oy = self.screen.grab(self.config.game_region)
+            self._reset_step_caches(id(frame))
+            if teach_on:
+                if not self.shadow_teacher.enabled:
+                    self.shadow_teacher.start_session(self._effective_mission_mode(), self.config.mission_name)
+                sc_type = self._classify_passive_frame_scene(frame, ox, oy)
+                self._observe_current_scene(now, frame, scene_type_override=sc_type)
+                steps = self.shadow_teacher.observe_tick(
+                    self.screen.session,
+                    frame,
+                    ox,
+                    oy,
+                    mission_mode=self._effective_mission_mode(),
+                    stage_rect=self._get_stage_rect(frame),
+                    detected_scene_type=sc_type,
+                    now=now,
+                )
+                for st in steps:
+                    logger.info(
+                        "[Belajar Manual #%d] Klik (%.2f, %.2f) di layar '%s' tercatat.",
+                        st["step_idx"],
+                        st["xf"],
+                        st["yf"],
+                        st["scene_type"],
+                    )
+            else:
+                self._observe_current_scene(now, frame)
+        except Exception as exc:
+            logger.debug("observe_passive_frame dilewati: %s", exc)
+
     def _trigger_browser_reload(
         self,
         now: float,
@@ -4690,6 +5215,7 @@ class BossMissionRunner:
         self._reset_recruit_state()
         self.in_assassins_boss_wave = False
         self.left_main_menu = False
+        self._event_was_outside_village = False
         self.unknown_since = None
         self.last_nav_click_name = None
         self.last_nav_click_at = 0.0
@@ -4719,6 +5245,12 @@ class BossMissionRunner:
         self._repeat_click_name = None
         self._repeat_click_count = 0
         self._repeat_click_since = now
+        self._recent_click_history.clear()
+        self._char_slot_clicked_at = None
+        self._char_select_since = None
+        self._char_select_attempts = 0
+        self._last_playbook_step_idx = 0
+        self._recent_playbook_steps.clear()
         self.last_browser_refresh_at = now
         self.last_activity_at = now
         self.last_real_progress_at = now
@@ -4774,8 +5306,18 @@ class BossMissionRunner:
             self.stop_reason = StopReason.SESSION_TIME_REACHED
             return StepOutcome(action="stop", stop_reason=self.stop_reason)
 
+        t_grab0 = time.monotonic()
         frame, ox, oy = self.screen.grab(self.config.game_region)
+        self.perf_watchdog.record_capture_ms((time.monotonic() - t_grab0) * 1000.0)
         self._last_frame_ctx = (frame, ox, oy)
+        if not self.dry_run and (now - self._last_debug_frame_at) >= 3.0:
+            self._last_debug_frame_at = now
+            try:
+                ok_jpg, jpg_buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
+                if ok_jpg:
+                    self._recent_debug_frames.append(("capture.jpg", jpg_buf.tobytes()))
+            except Exception:
+                pass
         self._reset_step_caches(id(frame))
         self._observe_current_scene(now, frame)
 
@@ -5001,7 +5543,7 @@ class BossMissionRunner:
             if fast_menu_outcome is not None:
                 return fast_menu_outcome
 
-        # 1a. Auto-Recovery on prolonged stuck / repeat-click loop (runs only AFTER CAPTCHA/Defeat safety checks)
+        # 1a. Auto-Recovery on prolonged stuck / repeat-click / ping-pong loop (runs only AFTER CAPTCHA/Defeat safety checks)
         repeat_stuck = (
             not self.in_battle
             and self._repeat_click_name is not None
@@ -5009,6 +5551,27 @@ class BossMissionRunner:
             and self._repeat_click_count >= 20
             and (now - self._repeat_click_since) >= min(45.0, self.config.auto_recover_stuck_seconds)
         )
+        pingpong_names: list[str] = []
+        pingpong_stuck = False
+        if (
+            not self.in_battle
+            and self.config.auto_recover_stuck_seconds > 0
+            and self._recent_click_history
+        ):
+            non_story_recent = [
+                (ts, nm)
+                for ts, nm in self._recent_click_history
+                if nm != "banner_click_continue"
+            ]
+            if len(non_story_recent) >= 12:
+                uniq_names = sorted({nm for _, nm in non_story_recent})
+                span = max(
+                    non_story_recent[-1][0] - non_story_recent[0][0],
+                    now - non_story_recent[0][0],
+                )
+                if len(uniq_names) <= 2 and span >= min(45.0, self.config.auto_recover_stuck_seconds):
+                    pingpong_stuck = True
+                    pingpong_names = uniq_names
         no_progress_stuck = (
             not self.in_battle
             and (now - self.last_real_progress_at) >= self.config.auto_recover_stuck_seconds
@@ -5022,7 +5585,7 @@ class BossMissionRunner:
         if (
             not self.dry_run
             and self.config.auto_recover_stuck_seconds > 0
-            and (idle_stuck or repeat_stuck or no_progress_stuck or battle_freeze_stuck)
+            and (idle_stuck or repeat_stuck or pingpong_stuck or no_progress_stuck or battle_freeze_stuck)
             and (self.last_recovery_at == 0.0 or (now - self.last_recovery_at) >= 120.0)
         ):
             self.last_recovery_at = now
@@ -5031,6 +5594,12 @@ class BossMissionRunner:
                 reason_txt = (
                     f"Auto-Recovery stuck klik berulang {self._repeat_click_count}x "
                     f"`{self._repeat_click_name}` selama {stuck_sec} detik"
+                )
+            elif pingpong_stuck:
+                stuck_sec = int(now - non_story_recent[0][0])
+                reason_txt = (
+                    f"Auto-Recovery stuck loop bolak-balik {' <-> '.join(pingpong_names)} "
+                    f"selama {stuck_sec} detik"
                 )
             elif no_progress_stuck and not idle_stuck:
                 stuck_sec = int(now - self.last_real_progress_at)
@@ -5076,6 +5645,8 @@ class BossMissionRunner:
                     self._custom_page_flips = 0
                     self._mission_other_tab_clicked = False
                     self._last_grade_a_box = None
+                    self._last_playbook_step_idx = 0
+                    self._recent_playbook_steps.clear()
                     self._reset_recruit_state()
                     desc_txt = (
                         "tutup popup Share with teammates / akhir misi (tanda silang X)"
@@ -5200,6 +5771,8 @@ class BossMissionRunner:
                 self.unknown_since = None
                 self._reset_battle_state()
                 self._reset_recruit_state()
+                self._last_playbook_step_idx = 0
+                self._recent_playbook_steps.clear()
                 pt = self._perform_click(win_close, "tutup layar menang (X)")
                 if not self.dry_run and not self.run_counted_this_cycle:
                     self.runs_completed += 1
@@ -5315,7 +5888,137 @@ class BossMissionRunner:
                 walk_out = self._handle_generic_forest_walk(now, frame, ox, oy)
                 if walk_out is not None:
                     return walk_out
-        elif self.config.mission_mode in GRADE_A_MISSION_MODES:
+        elif custom_spec is not None and custom_spec.category == "event":
+            if not checked_story_early:
+                story_outcome = self._handle_story_continue(now, frame, ox, oy)
+                if story_outcome is not None:
+                    return story_outcome
+            char_grid_outcome = self._handle_character_select_grid(now, frame, ox, oy)
+            if char_grid_outcome is not None:
+                return char_grid_outcome
+            village_anchor = self._inspect("btn_mission_room", frame, ox, oy)
+            in_village = bool(village_anchor and village_anchor.matched)
+            if in_village:
+                if self.in_battle:
+                    self._reset_battle_state()
+                if self._event_was_outside_village:
+                    self._event_was_outside_village = False
+                    self._last_playbook_step_idx = 0
+                    self._recent_playbook_steps.clear()
+                    self.left_main_menu = False
+                    self._reset_recruit_state()
+                    if not self.dry_run and not self.run_counted_this_cycle and self.current_run_started_at is not None:
+                        self.runs_completed += 1
+                        self.run_counted_this_cycle = True
+                        dur = now - self.current_run_started_at
+                        self.current_run_started_at = None
+                        self._on_mission_cycle_completed(dur)
+                        self._last_hud_scan_at = 0.0
+                        logger.info("Event #%d selesai (kembali ke desa).", self.runs_completed)
+                else:
+                    self.left_main_menu = False
+                if self._maybe_periodic_or_proactive_refresh(now, frame):
+                    return StepOutcome(action="auto_refresh_reload")
+                recruit_outcome = self._handle_friend_recruit(now, frame, ox, oy)
+                if recruit_outcome is not None:
+                    return recruit_outcome
+                self.run_counted_this_cycle = False
+                if self.current_run_started_at is None:
+                    self.current_run_started_at = now
+            else:
+                self._event_was_outside_village = True
+                self.left_main_menu = True
+                stage_rect = self._get_stage_rect(frame)
+                target_act = self.target_solver.step(
+                    frame,
+                    now,
+                    offset_x=ox,
+                    offset_y=oy,
+                    stage_rect=stage_rect,
+                )
+                if target_act is not None:
+                    self._step_minigame_active = True
+                    self.unknown_since = None
+                    if target_act.click_point is not None:
+                        tx, ty = target_act.click_point
+                        tgt = MatchResult(
+                            name=f"target_{target_act.kind}",
+                            matched=True,
+                            score=1.0,
+                            box=(tx - 14, ty - 14, 28, 28),
+                            center=(tx, ty),
+                            reason="target_minigame_solver",
+                        )
+                        pt = self._perform_click(
+                            tgt,
+                            target_act.description,
+                            unhover=False,
+                            allow_self_heal=False,
+                        )
+                        self.last_nav_click_name = f"target_{target_act.kind}"
+                        self.last_nav_click_at = self.clock()
+                        self.inputs.sleep(target_act.wait_seconds)
+                        return StepOutcome(
+                            action=f"target_{target_act.kind}",
+                            clicked_template=f"target_{target_act.kind}",
+                            click_point=pt,
+                        )
+                    self.inputs.sleep(target_act.wait_seconds)
+                    return StepOutcome(action=f"target_{target_act.kind}")
+                if self._has_active_battle_enemy_hud(frame, ox, oy):
+                    self._mark_in_battle(now)
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="wait_battle_turn")
+            if (now - self._last_playbook_click_at) >= 0.65:
+                stage_rect = self._get_stage_rect(frame)
+                learned_hit = self.shadow_teacher.match_learned_playbook_click(
+                    custom_spec.key,
+                    frame,
+                    stage_rect=stage_rect,
+                    ox=ox,
+                    oy=oy,
+                    last_step_idx=self._last_playbook_step_idx,
+                    recent_steps=self._recent_playbook_steps,
+                    now=now,
+                    current_scene_type="village" if in_village else "event_menu",
+                )
+                if learned_hit is not None:
+                    lx, ly, l_label, l_score = learned_hit
+                    step_idx = int(self.shadow_teacher.last_matched_step_idx or 0)
+                    self._last_playbook_step_idx = step_idx
+                    if step_idx > 0:
+                        self._recent_playbook_steps[step_idx] = now
+                    self._last_playbook_click_at = now
+                    if not in_village:
+                        self.left_main_menu = True
+                    self.unknown_since = None
+                    pb_target = MatchResult(
+                        name=l_label,
+                        matched=True,
+                        score=l_score,
+                        box=(lx - 14, ly - 14, 28, 28),
+                        center=(lx, ly),
+                        reason="shadow_teacher_event_playbook",
+                    )
+                    pt = self._perform_click(
+                        pb_target,
+                        f"Event '{custom_spec.label}' ({l_label})",
+                        unhover=True,
+                        allow_self_heal=False,
+                    )
+                    self.last_nav_click_name = l_label
+                    self.last_nav_click_at = self.clock()
+                    self.inputs.sleep(self.config.post_action_wait_seconds)
+                    return StepOutcome(
+                        action="learned_event_click",
+                        clicked_template=l_label,
+                        click_point=pt,
+                    )
+            if custom_spec.has_forest_walk and not self.in_battle:
+                walk_out = self._handle_generic_forest_walk(now, frame, ox, oy)
+                if walk_out is not None:
+                    return walk_out
+        elif self._effective_mission_mode() in GRADE_A_MISSION_MODES:
             is_blacksmith = self.config.mission_mode == "blacksmith_trouble"
             is_rock_village = self.config.mission_mode == "rock_village"
             is_fierce_cats = self.config.mission_mode == "fierce_cats"
@@ -5423,18 +6126,8 @@ class BossMissionRunner:
                             self._on_mission_cycle_completed(dur)
                             self._last_hud_scan_at = 0.0
                             logger.info("Misi #%d selesai (kembali ke desa).", self.runs_completed)
-                    if (
-                        not self.dry_run
-                        and self.config.auto_refresh_minutes > 0
-                        and (now - self.last_browser_refresh_at) >= self.config.auto_refresh_minutes * 60.0
-                    ):
-                        if self._trigger_browser_reload(
-                            now,
-                            reason=f"Auto-Refresh berkala ({self.config.auto_refresh_minutes:g} menit) di sela misi",
-                            is_recovery=False,
-                            frame=frame,
-                        ):
-                            return StepOutcome(action="auto_refresh_reload")
+                    if self._maybe_periodic_or_proactive_refresh(now, frame):
+                        return StepOutcome(action="auto_refresh_reload")
                     recruit_outcome = self._handle_friend_recruit(now, frame, ox, oy)
                     if recruit_outcome is not None:
                         return recruit_outcome
@@ -5485,13 +6178,13 @@ class BossMissionRunner:
                 )
                 self.inputs.sleep(wait_after)
                 return StepOutcome(action=action_label, clicked_template=nav_name, click_point=pt)
-        elif self.config.mission_mode == "hunting_house" or (
+        elif self._effective_mission_mode() == "hunting_house" or (
             custom_spec is not None and custom_spec.category == "hunting_house"
         ):
             hh_out = self._handle_hunting_house_mode(now, frame, ox, oy)
             if hh_out is not None:
                 return hh_out
-        elif self.config.mission_mode == "eudemon_garden":
+        elif self._effective_mission_mode() == "eudemon_garden":
             eud_win = self._inspect("popup_mission_success", frame, ox, oy)
             if eud_win and eud_win.matched:
                 self.unknown_since = None
@@ -5628,18 +6321,8 @@ class BossMissionRunner:
                             self._on_mission_cycle_completed(dur)
                             self._last_hud_scan_at = 0.0
                             logger.info("Misi #%d selesai (kembali ke desa).", self.runs_completed)
-                    if (
-                        not self.dry_run
-                        and self.config.auto_refresh_minutes > 0
-                        and (now - self.last_browser_refresh_at) >= self.config.auto_refresh_minutes * 60.0
-                    ):
-                        if self._trigger_browser_reload(
-                            now,
-                            reason=f"Auto-Refresh berkala ({self.config.auto_refresh_minutes:g} menit) di sela misi",
-                            is_recovery=False,
-                            frame=frame,
-                        ):
-                            return StepOutcome(action="auto_refresh_reload")
+                    if self._maybe_periodic_or_proactive_refresh(now, frame):
+                        return StepOutcome(action="auto_refresh_reload")
                     recruit_outcome = self._handle_friend_recruit(now, frame, ox, oy)
                     if recruit_outcome is not None:
                         return recruit_outcome
@@ -5725,8 +6408,87 @@ class BossMissionRunner:
 
         if self.unknown_since is None:
             self.unknown_since = now
+            learned_hit = None
+            if (
+                not self.in_battle
+                and not self.dry_run
+                and (now - self._last_playbook_click_at) >= 1.5
+            ):
+                stage_rect = self._get_stage_rect(frame)
+                learned_hit = self.shadow_teacher.match_learned_playbook_click(
+                    self._effective_mission_mode(),
+                    frame,
+                    stage_rect=stage_rect,
+                    ox=ox,
+                    oy=oy,
+                )
+            if learned_hit is not None:
+                lx, ly, l_label, l_score = learned_hit
+                self._last_playbook_click_at = now
+                pb_target = MatchResult(
+                    name=l_label,
+                    matched=True,
+                    score=l_score,
+                    box=(lx - 14, ly - 14, 28, 28),
+                    center=(lx, ly),
+                    reason="shadow_teacher_playbook",
+                )
+                pt = self._perform_click(
+                    pb_target,
+                    f"Belajar Manual replay '{l_label}'",
+                    unhover=True,
+                    allow_self_heal=False,
+                )
+                self.unknown_since = None
+                self.last_nav_click_name = l_label
+                self.last_nav_click_at = self.clock()
+                self.inputs.sleep(self.config.post_action_wait_seconds)
+                return StepOutcome(
+                    action="shadow_playbook_click",
+                    clicked_template=l_label,
+                    click_point=pt,
+                )
         else:
             unk_elapsed = now - self.unknown_since
+            if (
+                not self.in_battle
+                and not self.dry_run
+                and (now - self._last_playbook_click_at) >= 1.8
+            ):
+                stage_rect = self._get_stage_rect(frame)
+                learned_hit = self.shadow_teacher.match_learned_playbook_click(
+                    self._effective_mission_mode(),
+                    frame,
+                    stage_rect=stage_rect,
+                    ox=ox,
+                    oy=oy,
+                )
+                if learned_hit is not None:
+                    lx, ly, l_label, l_score = learned_hit
+                    self._last_playbook_click_at = now
+                    pb_target = MatchResult(
+                        name=l_label,
+                        matched=True,
+                        score=l_score,
+                        box=(lx - 14, ly - 14, 28, 28),
+                        center=(lx, ly),
+                        reason="shadow_teacher_playbook",
+                    )
+                    pt = self._perform_click(
+                        pb_target,
+                        f"Belajar Manual replay '{l_label}'",
+                        unhover=True,
+                        allow_self_heal=False,
+                    )
+                    self.unknown_since = None
+                    self.last_nav_click_name = l_label
+                    self.last_nav_click_at = self.clock()
+                    self.inputs.sleep(self.config.post_action_wait_seconds)
+                    return StepOutcome(
+                        action="shadow_playbook_click",
+                        clicked_template=l_label,
+                        click_point=pt,
+                    )
             if (
                 not self.in_battle
                 and not self.dry_run
@@ -5802,14 +6564,28 @@ class BossMissionRunner:
             " -> ".join(self.config.combat_priority),
         )
         was_paused = False
+        digest_sent = False
+        if self.config.afk_keep_awake and not self.dry_run:
+            self.keep_awake.acquire(keep_display=True)
         try:
             while self.stop_reason is None:
                 if self.controller is not None:
                     if self.controller.is_paused:
                         was_paused = True
+                        self.keep_awake.release()
+                        if (
+                            self.config.passive_shadow_learn
+                            or self.config.shadow_teach_enabled
+                            or self.shadow_teacher.enabled
+                        ) and hasattr(self.screen, "session"):
+                            while self.controller.is_paused and not self.controller.stop_requested:
+                                self.observe_passive_frame()
+                                time.sleep(0.20 if (self.shadow_teacher.enabled or self.config.shadow_teach_enabled) else 0.25)
                     if not self.controller.wait_until_active():
                         self.stop_reason = StopReason.USER_INTERRUPTED
                         break
+                    if self.config.afk_keep_awake and not self.dry_run:
+                        self.keep_awake.acquire(keep_display=True)
                     if was_paused:
                         was_paused = False
                         self.unknown_since = None
@@ -5829,9 +6605,25 @@ class BossMissionRunner:
 
                 try:
                     outcome = self.step()
+                    self._cdp_reconnect_failures = 0
                 except MacroPausedInterrupt:
                     was_paused = True
                     continue
+                except (ConnectionError, OSError, TimeoutError, RuntimeError) as exc:
+                    sess = getattr(self.screen, "session", None)
+                    reconn_fn = getattr(sess, "reconnect_if_needed", None) if sess is not None else None
+                    if not callable(reconn_fn) or self._cdp_reconnect_failures >= 3:
+                        raise
+                    self._cdp_reconnect_failures += 1
+                    logger.warning(
+                        "Koneksi browser CDP terputus (%s). Mencoba reconnect otomatis (%d/3)...",
+                        exc,
+                        self._cdp_reconnect_failures,
+                    )
+                    if reconn_fn():
+                        time.sleep(2.5)
+                        continue
+                    raise
 
                 if self.on_step is not None:
                     try:
@@ -5839,37 +6631,76 @@ class BossMissionRunner:
                     except TypeError:
                         self.on_step(outcome, self.runs_completed, self.token_refills_used)
                 if outcome.stop_reason is not None:
-                    if (
-                        not self.dry_run
-                        and self.config.discord_webhook_url
-                        and outcome.stop_reason != StopReason.USER_INTERRUPTED
-                    ):
+                    if not self.dry_run and self.config.discord_webhook_url and outcome.stop_reason != StopReason.USER_INTERRUPTED:
                         is_ok = outcome.stop_reason in (
                             StopReason.MAX_RUNS_REACHED,
                             StopReason.TARGET_LEVEL_REACHED,
                             StopReason.SESSION_TIME_REACHED,
                         )
                         snap = self.progress.snapshot()
-                        lv_start = f"Lv {snap.start_level}" if snap.start_level is not None else "Lv ?"
-                        lv_now = f"Lv {snap.current_level}" if snap.current_level is not None else "Lv ?"
-                        xp_hr_str = f"{int(round(snap.xp_per_hour)):,}" if snap.xp_per_hour is not None else "--"
+                        best_dur = min(self._recent_run_durations) if self._recent_run_durations else snap.last_run_seconds
+                        title, desc, color = build_overnight_digest(
+                            username=self.config.character_name,
+                            mission_name=self.config.mission_name,
+                            runs_completed=self.runs_completed,
+                            elapsed_seconds=snap.session_elapsed_seconds,
+                            start_level=snap.start_level,
+                            current_level=snap.current_level,
+                            xp_gained=snap.total_xp_gained,
+                            gold_gained=snap.total_gold_gained,
+                            xp_per_hour=snap.xp_per_hour,
+                            avg_run_seconds=snap.avg_run_seconds,
+                            best_run_seconds=best_dur,
+                            refreshes=self.browser_refreshes_count,
+                            recoveries=self.auto_recoveries_count,
+                            stop_reason=outcome.stop_reason.value,
+                            last_action=self.last_activity_desc,
+                            is_success=is_ok,
+                        )
                         send_discord_webhook_async(
                             self.config.discord_webhook_url,
-                            title=("✅ Macro Selesai & Rekap Sesi" if is_ok else f"🛑 Macro Berhenti ({outcome.stop_reason.value})"),
-                            description=(
-                                f"**Username:** `{self.config.character_name}`\n"
-                                f"**Misi:** {self.config.mission_name}\n"
-                                f"**Misi Selesai:** {self.runs_completed} | **Durasi Sesi:** {format_duration_short(snap.session_elapsed_seconds)}\n"
-                                f"**Level:** {lv_start} → {lv_now}\n"
-                                f"**Total Didapat:** +{snap.total_xp_gained:,} XP | +{snap.total_gold_gained:,} Gold (~{xp_hr_str} XP/jam)\n"
-                                f"**Auto-Refresh / Recovery:** {self.browser_refreshes_count}x / {self.auto_recoveries_count}x\n"
-                                f"**Alasan:** `{outcome.stop_reason.value}`\n"
-                                f"**Aksi Terakhir:** `{self.last_activity_desc}`"
-                            ),
-                            color=(0x22C55E if is_ok else 0xEF4444),
+                            title=title,
+                            description=desc,
+                            color=color,
                         )
+                        digest_sent = True
                     break
         except KeyboardInterrupt:
             logger.info("Dihentikan oleh pengguna (F10 / STOP / Ctrl+C).")
             self.stop_reason = StopReason.USER_INTERRUPTED
+        finally:
+            self.keep_awake.release()
+            snap_end = self.progress.snapshot()
+            best_end = min(self._recent_run_durations) if self._recent_run_durations else snap_end.last_run_seconds
+            if (
+                not digest_sent
+                and not self.dry_run
+                and self.config.discord_webhook_url
+                and (snap_end.session_elapsed_seconds >= 300.0 or self.runs_completed >= 3)
+            ):
+                reason_val = (self.stop_reason or StopReason.USER_INTERRUPTED).value
+                title, desc, color = build_overnight_digest(
+                    username=self.config.character_name,
+                    mission_name=self.config.mission_name,
+                    runs_completed=self.runs_completed,
+                    elapsed_seconds=snap_end.session_elapsed_seconds,
+                    start_level=snap_end.start_level,
+                    current_level=snap_end.current_level,
+                    xp_gained=snap_end.total_xp_gained,
+                    gold_gained=snap_end.total_gold_gained,
+                    xp_per_hour=snap_end.xp_per_hour,
+                    avg_run_seconds=snap_end.avg_run_seconds,
+                    best_run_seconds=best_end,
+                    refreshes=self.browser_refreshes_count,
+                    recoveries=self.auto_recoveries_count,
+                    stop_reason=reason_val,
+                    last_action=self.last_activity_desc,
+                    is_success=False,
+                )
+                send_discord_webhook_async(
+                    self.config.discord_webhook_url,
+                    title=title,
+                    description=desc,
+                    color=color,
+                )
         return self.stop_reason or StopReason.USER_INTERRUPTED

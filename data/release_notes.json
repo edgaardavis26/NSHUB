@@ -1,0 +1,69 @@
+{
+  "releases": [
+    {
+      "version": "2.1",
+      "date": "2026-12-02",
+      "title": "V2.1 — Rekam & Pelajari Misi Sendiri, Anti-Sleep AFK, Debug 1-Klik & Full Daily Chain",
+      "changes": [
+        "Tombol Baru '🎓 Rekam & Pelajari Misi' di tab Utama: Cukup nyalakan rekam, mainkan misi baru secara manual 1x (tanpa perlu Antigravity!), lalu klik Selesai & Simpan. Bot otomatis mendeteksi tipe logic misi (Walk+Battle, Direct Battle, Cutscene, Kekkai Seal, atau Card Matching), mempelajari hotspot jalan, dan menyimpan patch tombol/musuh baru untuk diulang otomatis saat MACRO: ON.",
+        "Anti-Sleep & Auto-Reconnect AFK Semalaman (`bot/afk_guard.py`): Mencegah Windows menidurkan layar/PC selama macro aktif, otomatis menyambung ulang jika Chrome CDP sempat putus, dan mengirim Laporan Digest Sesi lengkap ke Discord.",
+        "AMF Smart Lookahead & Opener A/B Auto-Tuner: AI menghitung exact HP & cooldown skill serta mengetes variasi opener turn-1 paling cepat per misi.",
+        "Full Daily Chain (`Hunting House → Eudemon Garden → Daily TP → Auto-Farm`) dalam 1 pilihan misi, plus grafik tren kecepatan SVG di Dashboard Web (`cloud_web.py`).",
+        "Tombol '📦 Debug Zip' & '📐 Cek Kalibrasi Layar' di tab Akun & Otomasi: Membungkus log, diagnosa crop/scroll, & 5 frame terakhir tanpa password/token/config pribadi."
+      ],
+      "how_to_use": [
+        "1. Mengajari Misi / Event / Bos Baru: Klik '🎓 Rekam & Pelajari Misi' -> pilih 'Buat Misi / Bos Baru di Dropdown' & ketik nama (mis: 'Event Natal - Bos 1') -> klik 'Mulai Rekam Sekarang' -> mainkan 1x secara manual di Chrome -> klik '⏹ Selesai & Simpan' -> klik MACRO: ON!",
+        "2. Rutinitas Harian 1-Klik: Pilih misi 'Full Daily Chain (Hunting → Eudemon → Daily TP → Auto-Farm)' di tab Utama lalu nyalakan MACRO: ON.",
+        "3. Bantu Teman / Cek Error: Buka tab 'Akun & Otomasi' -> klik '📐 Cek Kalibrasi Layar' untuk memverifikasi area game, atau '📦 Debug Zip' untuk kirim laporan error aman."
+      ]
+    },
+    {
+      "version": "2.0",
+      "date": "2026-12-02",
+      "title": "V2.0 — Einstein Engine, Cross-PC Auto-Calibration & TP Fix",
+      "changes": [
+        "Perbaikan Lintas PC (1366p/1080p/1440p): Skala klik Mission Room (Story / Other / TP Training) kini dihitung dari posisi kanvas DOM & lebar tombol anchor — tidak lagi meleset saat Crop+Hemat OFF.",
+        "Perbaikan Stuck Select Character & Scroll CDP: Perbaikan offset scroll halaman (`window.scrollY`) pada Auto-Crop CDP dan kalkulasi tombol `Play`, antrean `wait_character_play`, serta Auto-Recovery loop bolak-balik agar bot tidak terjebak semalaman di layar Pilih Karakter.",
+        "Perbaikan TP Card Matching (msn170 / msn173 / msn225): Proteksi ketajaman kartu agar animasi tutup tidak menimpa memori kartu, toleransi JPEG-70/warna lebih luas, dan solver tetap aktif meski masuk misi kartu secara manual.",
+        "Active Scene & Mission Graph Engine (`bot/scene_engine.py`): Mempelajari sidik jari layar, grafik transisi klik -> scene berikutnya, pemangkasan dead-click, pemulihan layar nyangkut, dan Auto-Heal template lokal lintas PC secara live.",
+        "Mini Chess-Engine 2-Turn Lookahead (`bot/combat_lookahead.py`): Smart AI mensimulasikan kombinasi 1-2 giliran untuk hemat Jutsu ber-CD panjang dan memaksimalkan kill/damage multi-musuh.",
+        "Proactive Anti-Lag Predictor (`bot/performance_engine.py`): Memantau tren lambat Ruffle/browser dan melakukan Auto-Refresh bersih di sela antar misi sebelum lag parah.",
+        "Career Auto-Pilot, Multi-Char Fleet Mode & Hive-Mind Sync (`bot/autopilot.py`, `bot/hive_sync.py`): Otomatis pilih misi XP/jam tertinggi + Daily TP, rotasi Slot Char 1-6, serta berbagi statistik belajar anonim antar PC teman.",
+        "Popup Changelog & Panduan Otomatis: Tampil otomatis 1x setiap versi baru selesai update (atau klik tombol '📋 Info' kapan saja)."
+      ],
+      "how_to_use": [
+        "1. Update tanpa Git: Klik '⬇ Update' di HUD atau jalankan tools\\UPDATE_TERBARU.bat.",
+        "2. TP Mission & Semua Layar: Pilih misi TP / Daily TP Routine di tab Utama, lalu klik MACRO: ON (Crop+Hemat ON atau OFF kini sama-sama presisi).",
+        "3. Auto-Pilot & Fleet Mode: Buka tab 'Akun & Otomasi', aktifkan 'Auto-Pilot: ON' agar bot memilih misi XP/jam terbaik, atau isi 'Fleet Slots: 1,2,3' untuk rotasi multi-karakter.",
+        "4. Hive-Mind Sync: Klik '🧠 Sync Hive' di tab 'Akun & Otomasi' lalu '⬆ Upload' untuk berbagi ilmu skill & scene anonim ke temanmu (tanpa config/akun pribadi).",
+        "5. Catatan Update: Klik '📋 Info' di kanan bawah HUD untuk membuka panduan ini lagi kapan saja."
+      ]
+    },
+    {
+      "version": "1.9",
+      "date": "2026-12-02",
+      "title": "V1.9 — Cross-PC Stability & Diagnostic Startup",
+      "changes": [
+        "NSHUB.bat otomatis mengecek & memperbaiki .venv yang rusak sebelum launch.",
+        "run_bot.py menampilkan dialog error Windows yang jelas (tidak hilang diam-diam di pythonw.exe).",
+        "Auto-fallback Safe GPU jika Chrome gagal start dengan --enable-gpu-rasterization."
+      ],
+      "how_to_use": [
+        "Cukup klik 2x NSHUB.bat. Jika muncul error saat startup, detail lengkap juga tersimpan otomatis di debug\\macro.log."
+      ]
+    },
+    {
+      "version": "1.8",
+      "date": "2026-12-02",
+      "title": "V1.8 — Anti-Raster & Continuous Auto-Learn",
+      "changes": [
+        "Optimalisasi Ruffle/Browser Anti-Lag (mute audio, low quality Ruffle, JPEG 70, adaptive battle polling).",
+        "Manual Attack 8 dropdown (By Slot vs By Nama Jutsu) + Smart AI sisa slot otomatis.",
+        "Continuous Auto-Learn metrik fase jalan, combat, XP/jam, dan HUD banner."
+      ],
+      "how_to_use": [
+        "Pilih Mode Attack di tab Utama -> MANUAL (By Slot / By Nama) atau SMART AI, lalu lihat metrik Auto-Learn di bagian bawah status HUD."
+      ]
+    }
+  ]
+}

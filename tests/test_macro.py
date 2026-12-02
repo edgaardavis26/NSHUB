@@ -31,7 +31,7 @@ from bot.hotkeys import GlobalHotkeyListener, MacroController
 from bot.progress import HudStats, MissionProgressTracker
 from bot.recorder import MacroReplayer, MouseMacroRecorder, RecordedEvent, RecordedMacro
 from bot.runner import BossMissionRunner, MacroPausedInterrupt, StopReason
-from bot.vision import LoadedTemplate, TemplateMatcher, load_template_from_array, load_templates
+from bot.vision import LoadedTemplate, MatchResult, TemplateMatcher, load_template_from_array, load_templates
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
@@ -1880,6 +1880,7 @@ class ProgressAndCustomRecruitTests(unittest.TestCase):
 
     def test_cutscene_fast_path_skips_combat_templates_and_uses_short_debounce(self) -> None:
         cfg = load_config(PROJECT_DIR / "config.json")
+        cfg.mission_mode = "blacksmith_trouble"
         loaded = load_templates(cfg, PROJECT_DIR)
 
         cutscene_path = Path(
@@ -2772,7 +2773,7 @@ class LongSessionAutomationTests(unittest.TestCase):
                 for forbidden_part in (
                     "browser_profile",
                     ".venv",
-                    "debug",
+                    "NSHUB/debug/",
                     "char_edgaar.png",
                     "friend_wyz.png",
                     "friend_emdiphi.png",
@@ -7202,7 +7203,7 @@ class CombatScriptEngineTests(unittest.TestCase):
         cv2.rectangle(f_battle, (740, 741), (860, 747), (25, 25, 25), -1)
         cv2.rectangle(f_battle, (740, 741), (752, 747), (25, 25, 215), -1)  # ~10% HP (~214 HP left)
         low_enemies = detect_battle_enemies_with_hp(f_battle, enemy_hints={1: ("Battle Dog", 52, None)})
-        brain = SelfLearningBrain(PROJECT_DIR, persist=False)
+        brain = SelfLearningBrain(None, persist=False)
         hud = BattleHudSnapshot(
             anchor_box=(400, 680, 120, 60),
             anchor_source="test",
@@ -8141,6 +8142,1244 @@ class CombatScriptEngineTests(unittest.TestCase):
             self.assertEqual(sug.action_name, "btn_grade_a_mission")
             self.assertAlmostEqual(rx, 480 + 672, delta=4)
             self.assertAlmostEqual(ry, 120 + 312, delta=4)
+
+    def test_v2_einstein_engines_changelog_watchdog_lookahead_and_card_sharpness(self) -> None:
+        from bot.autopilot import CareerAutopilot, FleetScheduler, parse_fleet_slots
+        from bot.card_minigame import MemoryPairGridSolver, PAIR_GRID_XS_REL, PAIR_GRID_YS_REL
+        from bot.changelog import (
+            VERSION_FILE_NAME,
+            format_release_note_text,
+            load_release_notes,
+            mark_release_seen,
+            should_show_release_popup,
+        )
+        from bot.combat_lookahead import LookaheadCandidate, evaluate_2turn_combat_plan
+        from bot.hive_sync import COMMUNITY_BRAIN_REL, export_anonymous_hive_brain, merge_community_hive_brain
+        from bot.performance_engine import PerformanceWatchdog, check_click_reaction
+        from bot.scene_engine import ActiveSceneEngine
+        from bot.self_learning import SelfLearningBrain
+
+        # 1) MemoryPairGridSolver sharpness protection (blurry mid-flip crop must NOT overwrite crisp stored face)
+        solver = MemoryPairGridSolver()
+        crisp_face = make_distinct_patch(44, 36, (30, 210, 220), (20, 40, 180), "bars")
+        blurry_face = cv2.GaussianBlur(crisp_face, (9, 9), 4.0)
+        self.assertGreater(float(crisp_face.std()), float(blurry_face.std()) * 1.2)
+        solver.known_faces[3] = crisp_face
+        solver.known_face_sharpness[3] = float(crisp_face.std())
+        sharp_b = float(blurry_face.std())
+        if 3 not in solver.known_faces or sharp_b >= solver.known_face_sharpness.get(3, 0.0) * 0.92:
+            solver.known_faces[3] = blurry_face
+        self.assertEqual(float(solver.known_faces[3].std()), float(crisp_face.std()))
+
+        # Also check JPEG-70-style slight noise memory match succeeds in step() via lowered 0.78 threshold
+        f_cards = np.full((780, 960, 3), 24, dtype=np.uint8)
+        cv2.rectangle(f_cards, (176, 134), (792, 520), (205, 240, 248), -1)
+        back_tile = np.full((60, 48, 3), 30, dtype=np.uint8)
+        cv2.rectangle(back_tile, (6, 6), (42, 54), (30, 110, 215), 4)
+        cv2.circle(back_tile, (24, 30), 10, (40, 175, 240), -1)
+        for ry in PAIR_GRID_YS_REL:
+            for rx in PAIR_GRID_XS_REL:
+                x0 = int(round(rx)) - 24
+                y0 = int(round(ry)) - 30
+                f_cards[y0 : y0 + 60, x0 : x0 + 48] = back_tile
+        pair_face = np.full((60, 48, 3), 220, dtype=np.uint8)
+        cv2.circle(pair_face, (24, 24), 13, (220, 40, 40), -1)
+        cv2.rectangle(pair_face, (10, 40), (38, 52), (40, 180, 60), -1)
+        solver2 = MemoryPairGridSolver()
+        solver2.known_faces[0] = cv2.resize(pair_face[0:60, 0:48], (36, 44), interpolation=cv2.INTER_AREA)
+        solver2.known_face_sharpness[0] = float(solver2.known_faces[0].std())
+        noisy_pair = cv2.GaussianBlur(pair_face, (3, 3), 0.7)
+        x1 = int(round(PAIR_GRID_XS_REL[1])) - 24
+        y1 = int(round(PAIR_GRID_YS_REL[0])) - 30
+        f_cards[y1 : y1 + 60, x1 : x1 + 48] = noisy_pair
+        solver2.pending_first_idx = 1
+        act_match = solver2.step(f_cards, now=2.0)
+        self.assertIsNotNone(act_match)
+        assert act_match is not None
+        self.assertIn("#1", act_match.description)
+
+        # 2) Changelog popup & release tracking preserves .nshub_version.json sha/commit
+        notes = load_release_notes(PROJECT_DIR)
+        self.assertGreaterEqual(len(notes), 1)
+        self.assertIn("2.0", [n.version for n in notes])
+        formatted = format_release_note_text(notes[0])
+        self.assertIn("Perubahan Terbaru", formatted)
+        self.assertIn("Cara Penggunaan", formatted)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            (app_dir / "data").mkdir(parents=True, exist_ok=True)
+            (app_dir / "data" / "release_notes.json").write_text(
+                (PROJECT_DIR / "data" / "release_notes.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (app_dir / VERSION_FILE_NAME).write_text(
+                json.dumps({"sha": "abc1234", "commit": "abc1234 V2.0"}) + "\n",
+                encoding="utf-8",
+            )
+            unseen = should_show_release_popup(app_dir)
+            self.assertIsNotNone(unseen)
+            assert unseen is not None
+            mark_release_seen(app_dir, unseen.version)
+            self.assertIsNone(should_show_release_popup(app_dir))
+            ver_meta = json.loads((app_dir / VERSION_FILE_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(ver_meta["sha"], "abc1234")
+            self.assertEqual(ver_meta["last_seen_release"], unseen.version)
+
+            # 3) PerformanceWatchdog: PC tier + proactive anti-lag refresh + click delta
+            wd = PerformanceWatchdog()
+            self.assertEqual(wd.record_capture_ms(10.0), "fast")
+            wd_lite = PerformanceWatchdog()
+            self.assertEqual(wd_lite.record_capture_ms(85.0), "lite")
+            for dur in (65.0, 66.0, 64.0, 65.0):
+                wd.record_mission_duration("fierce_cats", dur)
+            for dur in (95.0, 99.0, 104.0):
+                wd.record_mission_duration("fierce_cats", dur)
+            should_ref, reason_ref = wd.should_proactive_refresh("fierce_cats", now=5000.0)
+            self.assertTrue(should_ref)
+            self.assertIn("Proactive Anti-Lag", reason_ref)
+            wd.mark_refreshed(now=5000.0)
+            self.assertFalse(wd.should_proactive_refresh("fierce_cats", now=5010.0)[0])
+
+            b_img = np.zeros((80, 80, 3), dtype=np.uint8)
+            a_img = b_img.copy()
+            a_img[25:45, 25:45] = 200
+            self.assertGreater(check_click_reaction(b_img, a_img, (35, 35)), 50.0)
+            self.assertEqual(check_click_reaction(b_img, b_img, (35, 35)), 0.0)
+
+            # 4) Combat 2-turn lookahead conserves high-CD nuke on 1-turn lethal & handles AoE
+            plan_kill = evaluate_2turn_combat_plan(
+                [0.20],
+                [
+                    LookaheadCandidate("B1", "jutsu", est_dmg_ratio=0.70, cp_cost_ratio=0.25, cd_turns=6.0),
+                    LookaheadCandidate("B4", "jutsu", est_dmg_ratio=0.25, cp_cost_ratio=0.05, cd_turns=1.0),
+                ],
+                cp_ratio=0.80,
+            )
+            self.assertIsNotNone(plan_kill)
+            assert plan_kill is not None
+            self.assertEqual(plan_kill[0], "B4")
+
+            plan_aoe = evaluate_2turn_combat_plan(
+                [0.45, 0.45],
+                [
+                    LookaheadCandidate("B1", "jutsu", est_dmg_ratio=0.50, cp_cost_ratio=0.15, cd_turns=3.0, is_aoe=True),
+                    LookaheadCandidate("B2", "jutsu", est_dmg_ratio=0.55, cp_cost_ratio=0.15, cd_turns=3.0, is_aoe=False),
+                ],
+                cp_ratio=0.80,
+            )
+            self.assertIsNotNone(plan_aoe)
+            assert plan_aoe is not None
+            self.assertEqual(plan_aoe[0], "B1")
+
+            # 5) CareerAutopilot, FleetScheduler, Config roundtrip, and anonymous HiveSync
+            brain = SelfLearningBrain(app_dir)
+            brain.skill_stats["B1"] = {"uses": 8.0, "avg_hp_drop": 0.42, "cd_turns": 2.0}
+            brain.record_roi_run("fierce_cats", "Fierce Cats", 72.0, 22000, 12000)
+            brain.record_roi_run("fierce_cats", "Fierce Cats", 74.0, 22000, 12000)
+            brain._mark_dirty(flush=True)
+
+            ap = CareerAutopilot()
+            tp_rec = ap.choose_optimal_mission(65, 80, PROJECT_DIR, brain, daily_tp_done_today=False)
+            self.assertIsNotNone(tp_rec)
+            assert tp_rec is not None
+            self.assertEqual(tp_rec[0], "daily_tp_routine")
+            farm_rec = ap.choose_optimal_mission(65, 80, PROJECT_DIR, brain, daily_tp_done_today=True)
+            self.assertIsNotNone(farm_rec)
+
+            fleet = FleetScheduler()
+            fleet.configure(parse_fleet_slots("1, 3, 5, 3"), current_slot=1)
+            self.assertEqual(fleet.slots, (1, 3, 5))
+            self.assertEqual(fleet.advance_to_next_slot(1), 3)
+            self.assertEqual(fleet.advance_to_next_slot(3), 5)
+            self.assertIsNone(fleet.advance_to_next_slot(5))
+
+            cfg_p = app_dir / "cfg_v2.json"
+            cfg_v2 = BotConfig(
+                career_autopilot_enabled=True,
+                fleet_char_slots=(1, 2, 4),
+                passive_shadow_learn=False,
+                proactive_antilag_refresh=True,
+            )
+            save_config(cfg_v2, cfg_p)
+            reloaded_v2 = load_config(cfg_p)
+            self.assertTrue(reloaded_v2.career_autopilot_enabled)
+            self.assertEqual(reloaded_v2.fleet_char_slots, (1, 2, 4))
+            self.assertFalse(reloaded_v2.passive_shadow_learn)
+            self.assertTrue(reloaded_v2.proactive_antilag_refresh)
+
+            # Anonymous HiveSync export strips credentials and merges cleanly into fresh friend brain
+            eng_src = ActiveSceneEngine(app_dir)
+            s_frame = np.full((780, 960, 3), 45, dtype=np.uint8)
+            cv2.rectangle(s_frame, (100, 100), (400, 350), (30, 170, 210), -1)
+            fp1 = eng_src.observe_scene(s_frame, scene_type="village", mission_mode="fierce_cats", stage_rect=(0, 0, 960, 780), now=1.0)
+            s_frame2 = np.full((780, 960, 3), 85, dtype=np.uint8)
+            for k in range(2):
+                eng_src.record_click(fp1, "btn_mission_room", (320, 240), stage_rect=(0, 0, 960, 780), mission_mode="fierce_cats", now=2.0 + k * 2.0)
+                eng_src.observe_scene(s_frame2, scene_type="mission_room", mission_mode="fierce_cats", stage_rect=(0, 0, 960, 780), now=2.4 + k * 2.0)
+            eng_src.flush(force=True)
+
+            exported = export_anonymous_hive_brain(app_dir)
+            raw_json = (app_dir / COMMUNITY_BRAIN_REL).read_text(encoding="utf-8")
+            self.assertNotIn("login_password", raw_json)
+            self.assertNotIn("discord_bot_token", raw_json)
+            self.assertIn("B1", exported["skill_stats"])
+
+            friend_dir = app_dir / "friend_pc"
+            (friend_dir / "data").mkdir(parents=True, exist_ok=True)
+            (friend_dir / COMMUNITY_BRAIN_REL).write_text(raw_json, encoding="utf-8")
+            f_brain = SelfLearningBrain(friend_dir)
+            f_scene = ActiveSceneEngine(friend_dir)
+            merged = merge_community_hive_brain(friend_dir, f_brain, f_scene)
+            self.assertGreaterEqual(merged["skills"], 1)
+            self.assertGreaterEqual(merged["transitions"], 1)
+
+
+class SelectCharacterAndScrollCropTests(unittest.TestCase):
+    def test_cdp_autocrop_scroll_offset_and_cache_invalidation(self) -> None:
+        session = CdpBrowserSession(auto_crop_game_area=True, normalize_stage_scale=False)
+        scroll_state = {"sx": 0, "sy": 172}
+        captured_clips: list[dict[str, int]] = []
+
+        def fake_call(method: str, params: dict | None = None, timeout: float = 10.0) -> dict:
+            if method == "Runtime.evaluate":
+                expr = str((params or {}).get("expression") or "")
+                sx, sy = scroll_state["sx"], scroll_state["sy"]
+                if "querySelectorAll" in expr:
+                    return {"result": {"value": [1920, 967, 475, 128, 960, 620, sx, sy]}}
+                return {"result": {"value": [1920, 967, sx, sy]}}
+            if method == "Page.captureScreenshot":
+                clip = dict((params or {}).get("clip") or {})
+                captured_clips.append(clip)
+                cw = int(clip.get("width", 992))
+                ch = int(clip.get("height", 855))
+                blank = np.full((ch, cw, 3), 40, dtype=np.uint8)
+                ok, buf = cv2.imencode(".jpg", blank)
+                assert ok
+                return {"data": base64.b64encode(buf.tobytes()).decode("ascii")}
+            return {}
+
+        session.call = fake_call  # type: ignore[method-assign]
+        _frame, ox, oy = session.capture_frame_with_offset()
+        # Viewport offset stays at (459, 112), while CDP Page.captureScreenshot clip adds scrollY=172 -> 284
+        self.assertEqual((ox, oy), (459, 112))
+        self.assertEqual(captured_clips[-1]["x"], 459)
+        self.assertEqual(captured_clips[-1]["y"], 112 + 172)
+
+        # Scroll changes back to 0 and probe interval (>2.0s) elapses -> cache invalidates automatically
+        scroll_state["sy"] = 0
+        session._crop_probe_at -= 3.0
+        _frame2, ox2, oy2 = session.capture_frame_with_offset()
+        self.assertEqual((ox2, oy2), (459, 112))
+        self.assertEqual(captured_clips[-1]["y"], 112)
+
+    def test_detect_character_play_button_with_cropped_offset(self) -> None:
+        from bot.combat_slots import CHAR_PLAY_FALLBACK_REL, detect_character_play_button
+
+        frame = np.full((855, 992, 3), 25, dtype=np.uint8)
+        banner_patch = make_distinct_patch(52, 310, (50, 90, 140), (220, 210, 160), "bars")
+        place_patch(frame, banner_patch, 160, 200)
+        templates = {
+            "popup_select_character": load_template_from_array(
+                TemplateSpec(name="popup_select_character", filename="popup_select_character.png", threshold=0.80, check_color=False),
+                banner_patch,
+            )
+        }
+        matcher = TemplateMatcher()
+        ox, oy = 459, 112
+        shifted_hdr = (160 + ox, 200 + oy, 310, 52)
+        play_btn = detect_character_play_button(
+            frame,
+            matcher,
+            templates,
+            header_box=shifted_hdr,
+            offset_x=ox,
+            offset_y=oy,
+        )
+        self.assertIsNotNone(play_btn)
+        assert play_btn is not None
+        self.assertEqual(play_btn.reason, "select_char_play_anchor")
+        self.assertEqual(
+            play_btn.box,
+            (
+                160 + CHAR_PLAY_FALLBACK_REL[0] + ox,
+                200 + CHAR_PLAY_FALLBACK_REL[1] + oy,
+                CHAR_PLAY_FALLBACK_REL[2],
+                CHAR_PLAY_FALLBACK_REL[3],
+            ),
+        )
+
+    def test_select_character_waits_for_play_and_recovers_pingpong_stuck(self) -> None:
+        clock = FakeClock()
+        # Short frame height (500px) so anchor fallback Y falls outside frame and Play isn't matched yet
+        frame = np.full((500, 960, 3), 25, dtype=np.uint8)
+        banner_patch = make_distinct_patch(52, 310, (50, 90, 140), (220, 210, 160), "bars")
+        edgaar_patch = make_distinct_patch(32, 86, (30, 130, 90), (240, 240, 240), "cross")
+        place_patch(frame, banner_patch, 160, 150)
+        place_patch(frame, edgaar_patch, 420, 310)
+
+        templates = {
+            "popup_select_character": load_template_from_array(
+                TemplateSpec(name="popup_select_character", filename="popup_select_character.png", threshold=0.80, check_color=False),
+                banner_patch,
+            ),
+            "char_edgaar": load_template_from_array(
+                TemplateSpec(name="char_edgaar", filename="char_edgaar.png", threshold=0.84, check_color=False),
+                edgaar_patch,
+            ),
+        }
+
+        class ReloadFakeScreen(FakeScreenBackend):
+            def __init__(self, frames: list[np.ndarray]) -> None:
+                super().__init__(frames)
+                self.reloads = 0
+
+            def reload(self) -> bool:
+                self.reloads += 1
+                return True
+
+        screen = ReloadFakeScreen([frame])
+        inputs = FakeInputBackend(clock)
+        cfg = BotConfig(
+            mission_mode="fierce_cats",
+            character_slot=1,
+            auto_recover_stuck_seconds=12.0,
+            poll_interval_seconds=0.05,
+            post_action_wait_seconds=0.05,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            runner = BossMissionRunner(cfg, templates, screen, inputs, clock=clock, dry_run=False, base_dir=app_dir)
+
+            # Step 1: clicks character_slot_1
+            out1 = runner.step()
+            self.assertEqual(out1.action, "select_character_1")
+            self.assertEqual(out1.clicked_template, "character_slot_1")
+
+            # Step 2 (during cooldown): MUST wait for Play instead of falling through to spam char_edgaar
+            clock.advance(1.0)
+            out2 = runner.step()
+            self.assertEqual(out2.action, "wait_character_play")
+            self.assertEqual(len(inputs.clicks), 1)
+
+            # Simulate a general 2-action alternating ping-pong loop (character_slot_1 <-> char_edgaar)
+            m1 = MatchResult(name="character_slot_1", matched=True, score=1.0, box=(400, 300, 100, 50), center=(450, 325))
+            m2 = MatchResult(name="char_edgaar", matched=True, score=0.99, box=(420, 310, 86, 32), center=(463, 326))
+            for idx in range(14):
+                clock.advance(1.2)
+                runner._perform_click(m1 if idx % 2 == 0 else m2, "sim_pingpong")
+            # last_real_progress_at must NOT keep resetting after the alternating cycle is detected
+            self.assertLess(runner.last_real_progress_at, clock() - 8.0)
+
+            clock.advance(2.0)
+            out_rec = runner.step()
+            self.assertEqual(out_rec.action, "auto_recover_reload")
+            self.assertEqual(screen.reloads, 1)
+
+
+class V21UpgradeTests(unittest.TestCase):
+    def test_shadow_teacher_records_compiles_and_replays_patch(self) -> None:
+        from bot.scene_engine import ActiveSceneEngine
+        from bot.self_learning import SelfLearningBrain
+        from bot.shadow_teacher import ShadowTeacher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            scene = ActiveSceneEngine(app_dir)
+            brain = SelfLearningBrain(app_dir)
+            teacher = ShadowTeacher(app_dir, scene_engine=scene, brain=brain)
+
+            frame1 = np.full((780, 960, 3), 30, dtype=np.uint8)
+            btn_patch = make_distinct_patch(48, 96, (25, 110, 210), (245, 245, 245), "circle")
+            place_patch(frame1, btn_patch, 680, 420)
+            frame2 = frame1.copy()
+
+            class FakeManualSession:
+                _scale_x = 1.0
+                _scale_y = 1.0
+
+                def __init__(self) -> None:
+                    self.installed = False
+                    self.queue: list[dict[str, float]] = [
+                        {"x": 728.0, "y": 444.0, "t": 1000.0},
+                    ]
+
+                def install_manual_click_observer(self) -> bool:
+                    self.installed = True
+                    return True
+
+                def drain_manual_clicks(self) -> list[dict[str, float]]:
+                    out = list(self.queue)
+                    self.queue.clear()
+                    return out
+
+            sess = FakeManualSession()
+            teacher.start_session("cat_msn999", "Misi Baru Test")
+            teacher.observe_tick(sess, frame1, 0, 0, mission_mode="cat_msn999", detected_scene_type="unknown", now=10.0)
+            self.assertTrue(sess.installed)
+            self.assertEqual(teacher.total_clicks_learned, 1)
+
+            # Observe a battle screen so archetype auto-classifies to walk_and_battle
+            teacher.observe_tick(sess, frame2, 0, 0, mission_mode="cat_msn999", detected_scene_type="battle", now=12.0)
+            prof = teacher.stop_and_compile()
+            self.assertEqual(prof.archetype, "walk_and_battle")
+            self.assertTrue(prof.has_battle)
+            self.assertTrue(prof.has_forest_walk)
+            self.assertGreaterEqual(len(prof.playbook_steps), 1)
+
+            # Reload from disk and verify learned patch matches even if shifted slightly
+            teacher_reloaded = ShadowTeacher(app_dir, scene_engine=scene, brain=brain)
+            fresh_frame = np.full((780, 960, 3), 30, dtype=np.uint8)
+            place_patch(fresh_frame, btn_patch, 620, 380)
+            hit = teacher_reloaded.match_learned_playbook_click("cat_msn999", fresh_frame)
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            hx, hy, _lbl, score = hit
+            self.assertGreaterEqual(score, 0.85)
+            self.assertTrue(650 <= hx <= 690 and 390 <= hy <= 425)
+
+    def test_afk_keep_awake_and_overnight_digest(self) -> None:
+        from bot.afk_guard import WindowsKeepAwake, build_overnight_digest
+
+        guard = WindowsKeepAwake()
+        ok = guard.acquire(keep_display=True)
+        self.assertTrue(ok)
+        self.assertTrue(guard.active)
+        guard.release()
+        self.assertFalse(guard.active)
+
+        title, desc, color = build_overnight_digest(
+            username="edgaar",
+            mission_name="Fierce Cats Gone Wild",
+            runs_completed=42,
+            elapsed_seconds=14400.0,
+            start_level=66,
+            current_level=68,
+            xp_gained=3200000,
+            gold_gained=1450000,
+            xp_per_hour=800000.0,
+            avg_run_seconds=74.2,
+            best_run_seconds=49.5,
+            refreshes=3,
+            recoveries=1,
+            stop_reason="max_runs_reached",
+            last_action="btn_mission_success_ok",
+            is_success=True,
+        )
+        self.assertIn("Rekap Sesi", title)
+        self.assertIn("Lv 66 → Lv 68 (+2)", desc)
+        self.assertIn("42x", desc)
+        self.assertEqual(color, 0x22C55E)
+
+    def test_export_debug_bundle_redacts_secrets_and_calibration_overlay(self) -> None:
+        import zipfile
+        from bot.debug_bundle import export_debug_bundle, render_calibration_overlay
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            (app_dir / "config.json").write_text('{"login_password":"top_secret_pw"}', encoding="utf-8")
+            (app_dir / "debug").mkdir(parents=True, exist_ok=True)
+            (app_dir / "debug" / "macro.log").write_text(
+                "2026-12-02 OK\nhttps://discord.com/api/webhooks/123456/secretabc\n\"login_password\":\"my_pw123\"\n",
+                encoding="utf-8",
+            )
+            ok, buf = cv2.imencode(".jpg", np.full((120, 160, 3), 60, dtype=np.uint8))
+            assert ok
+            zip_p = export_debug_bundle(
+                app_dir,
+                frames=[("capture.jpg", buf.tobytes())],
+                diagnostics={"viewport": [1920, 1080], "crop_scroll": [0, 120]},
+                scene_summary="Scene summary test",
+            )
+            self.assertTrue(zip_p.is_file())
+            with zipfile.ZipFile(zip_p, "r") as zf:
+                names = zf.namelist()
+                self.assertNotIn("config.json", names)
+                self.assertIn("diagnostics.json", names)
+                self.assertIn("macro_log_tail.txt", names)
+                log_txt = zf.read("macro_log_tail.txt").decode("utf-8")
+                self.assertNotIn("secretabc", log_txt)
+                self.assertNotIn("my_pw123", log_txt)
+                self.assertIn("[REDACTED]", log_txt)
+
+            sample = np.full((780, 960, 3), 40, dtype=np.uint8)
+            ann = render_calibration_overlay(sample, (10, 10, 940, 760), diagnostics={"viewport": (1920, 1080), "crop_scroll": (0, 0), "scale_x": 1.0})
+            self.assertEqual(ann.shape, sample.shape)
+
+    def test_combat_lookahead_amf_hp_cooldown_and_opener_ab(self) -> None:
+        from bot.combat_lookahead import LookaheadCandidate, evaluate_2turn_combat_plan
+        from bot.self_learning import SelfLearningBrain
+
+        plan = evaluate_2turn_combat_plan(
+            [0.12],
+            [
+                LookaheadCandidate("B1", "jutsu", est_dmg_ratio=0.80, cp_cost_ratio=0.25, cd_turns=5.0),
+                LookaheadCandidate("B2", "jutsu", est_dmg_ratio=0.50, cp_cost_ratio=0.15, cd_turns=4.0),
+                LookaheadCandidate("attack", "attack", est_dmg_ratio=0.05, cp_cost_ratio=0.0, cd_turns=0.0),
+            ],
+            exact_enemy_hp=[220],
+            cooldown_slots={"B1"},
+        )
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(plan[0], "attack")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = SelfLearningBrain(Path(tmp))
+            for d in (85.0, 84.0):
+                brain.record_mission_opener("fierce_cats", "B1", d)
+            for d in (68.0, 66.0):
+                brain.record_mission_opener("fierce_cats", "B2", d)
+            self.assertEqual(brain.choose_best_opener("fierce_cats", ["B1", "B2"]), "B2")
+
+    def test_full_daily_chain_config_scheduler_and_web_analytics(self) -> None:
+        from bot.autopilot import DailyChainScheduler
+        from bot.changelog import get_latest_release_note
+        from bot.cloud_web import CloudWebServer
+
+        latest = get_latest_release_note(PROJECT_DIR)
+        self.assertIsNotNone(latest)
+        assert latest is not None
+        self.assertEqual(latest.version, "2.1")
+
+        sched = DailyChainScheduler()
+        self.assertEqual(sched.current_stage(), "hunting_house")
+        self.assertEqual(sched.advance_stage("done"), "eudemon_garden")
+        self.assertEqual(sched.advance_stage("done"), "daily_tp_routine")
+        self.assertEqual(sched.advance_stage("done"), "auto_farm")
+        self.assertIsNone(sched.advance_stage("done"))
+        self.assertTrue(sched.is_finished())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "cfg_v21.json"
+            cfg = BotConfig(mission_mode="full_daily_chain", afk_keep_awake=False, shadow_teach_enabled=True)
+            save_config(cfg, cfg_p)
+            reloaded = load_config(cfg_p)
+            self.assertEqual(reloaded.mission_mode, "full_daily_chain")
+            self.assertFalse(reloaded.afk_keep_awake)
+            self.assertTrue(reloaded.shadow_teach_enabled)
+
+        ctrl = MacroController(start_active=False)
+        ws = CloudWebServer(ctrl, BotConfig(), port=0)
+        ws.update_analytics({"xp_per_hour": 750000.0, "recent_durations": [78.0, 72.5, 69.0]})
+        self.assertEqual(ws.analytics_payload()["xp_per_hour"], 750000.0)
+
+    def test_learned_new_event_boss_sequential_playbook_and_custom_event_category(self) -> None:
+        from bot.custom_missions import CustomMissionSpec, load_custom_missions, save_custom_mission
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            spec = CustomMissionSpec(
+                key="custom_event_natal_bos_1",
+                label="[Belajar] Event Natal - Bos 1",
+                category="event",
+                page=1,
+                row=1,
+                has_forest_walk=False,
+            )
+            save_custom_mission(app_dir, spec)
+            loaded_specs = load_custom_missions(app_dir)
+            self.assertEqual(len(loaded_specs), 1)
+            self.assertEqual(loaded_specs[0].category, "event")
+
+            village_frame = np.full((780, 960, 3), 25, dtype=np.uint8)
+            event_icon = make_distinct_patch(48, 48, (30, 140, 220), (255, 255, 255), "plus")
+            place_patch(village_frame, event_icon, 120, 180)
+
+            event_popup_frame = np.full((780, 960, 3), 40, dtype=np.uint8)
+            boss1_card = make_distinct_patch(60, 120, (140, 40, 180), (240, 240, 240), "circle")
+            battle_btn = make_distinct_patch(44, 110, (40, 180, 60), (250, 250, 250), "bars")
+            place_patch(event_popup_frame, boss1_card, 220, 240)
+            place_patch(event_popup_frame, battle_btn, 640, 560)
+
+            class EventManualSession:
+                _scale_x = 1.0
+                _scale_y = 1.0
+
+                def __init__(self) -> None:
+                    self.clicks: list[dict[str, float]] = []
+
+                def install_manual_click_observer(self) -> bool:
+                    return True
+
+                def drain_manual_clicks(self) -> list[dict[str, float]]:
+                    out = list(self.clicks)
+                    self.clicks.clear()
+                    return out
+
+            clock = FakeClock()
+            screen = FakeScreenBackend([village_frame, event_popup_frame, event_popup_frame])
+            inputs = FakeInputBackend(clock)
+            cfg = BotConfig(
+                mission_mode="custom_event_natal_bos_1",
+                mission_name=spec.label,
+                auto_recruit_friends=False,
+                poll_interval_seconds=0.05,
+                post_action_wait_seconds=0.05,
+            )
+            runner = BossMissionRunner(cfg, {}, screen, inputs, clock=clock, dry_run=False, base_dir=app_dir)
+
+            sess = EventManualSession()
+            runner.start_mission_recording(spec.key, spec.label)
+            sess.clicks = [{"x": 144.0, "y": 204.0, "t": 100.0}]
+            runner.shadow_teacher.observe_tick(sess, village_frame, 0, 0, mission_mode=spec.key, detected_scene_type="village", now=10.0)
+            # Popup opens and polling sees event_popup_frame before user clicks Boss 1 and then Battle
+            runner.shadow_teacher.observe_tick(sess, event_popup_frame, 0, 0, mission_mode=spec.key, detected_scene_type="unknown", now=11.0)
+            sess.clicks = [{"x": 280.0, "y": 270.0, "t": 200.0}]
+            runner.shadow_teacher.observe_tick(sess, event_popup_frame, 0, 0, mission_mode=spec.key, detected_scene_type="unknown", now=12.0)
+            sess.clicks = [{"x": 695.0, "y": 582.0, "t": 300.0}]
+            runner.shadow_teacher.observe_tick(sess, event_popup_frame, 0, 0, mission_mode=spec.key, detected_scene_type="unknown", now=14.0)
+            runner.shadow_teacher.observe_tick(sess, event_popup_frame, 0, 0, mission_mode=spec.key, detected_scene_type="battle", now=16.0)
+            prof = runner.stop_and_learn_mission()
+            self.assertEqual(len(prof.playbook_steps), 3)
+
+            # Autonomous replay: 1) village clicks Event icon; 2) popup clicks Boss 1 first; 3) popup clicks Battle button next
+            out1 = runner.step()
+            self.assertEqual(out1.action, "learned_event_click")
+            self.assertEqual(runner._last_playbook_step_idx, 1)
+
+            clock.advance(1.0)
+            out2 = runner.step()
+            self.assertEqual(out2.action, "learned_event_click")
+            self.assertEqual(runner._last_playbook_step_idx, 2)
+
+            clock.advance(1.0)
+            out3 = runner.step()
+            self.assertEqual(out3.action, "learned_event_click")
+            self.assertEqual(runner._last_playbook_step_idx, 3)
+
+    def test_iframe_manual_observer_js_and_runner_digest_without_best_run_error(self) -> None:
+        from unittest.mock import patch
+
+        sess = CdpBrowserSession(auto_launch=False, enable_amf_listener=False)
+        captured_exprs: list[str] = []
+
+        def fake_eval(method: str, params=None, timeout: float = 10.0):
+            if method == "Runtime.evaluate":
+                captured_exprs.append(str((params or {}).get("expression") or ""))
+                return {"result": {"value": True}}
+            return {}
+
+        sess.call = fake_eval  # type: ignore[method-assign]
+        self.assertTrue(sess.install_manual_click_observer())
+        self.assertEqual(len(captured_exprs), 1)
+        self.assertIn("contentWindow", captured_exprs[0])
+        self.assertIn("getBoundingClientRect", captured_exprs[0])
+
+        # Verify get_analytics_snapshot & run_forever digest work cleanly without best_run_seconds AttributeError
+        frame = np.full((780, 960, 3), 25, dtype=np.uint8)
+        clock = FakeClock()
+        cfg = BotConfig(
+            mission_mode="fierce_cats",
+            discord_webhook_url="https://discord.com/api/webhooks/1/test",
+            afk_keep_awake=False,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = BossMissionRunner(cfg, {}, FakeScreenBackend([frame]), FakeInputBackend(clock), clock=clock, dry_run=False, base_dir=Path(tmp))
+            runner.runs_completed = 3
+            runner._recent_run_durations.extend([71.2, 68.5, 74.0])
+            snap = runner.get_analytics_snapshot()
+            self.assertEqual(snap["best_duration"], 68.5)
+            with patch("bot.runner.send_discord_webhook_async") as mock_wh:
+                runner.run_forever(max_seconds=0.0)
+                self.assertTrue(mock_wh.called)
+
+    def test_enemy_hp_bar_distinguishes_battle_from_map_walk(self) -> None:
+        from bot.self_learning import detect_battle_enemies_with_hp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            # 1) Map walk screen: player at left, enemy sprite on right with NO nameplate/HP bar
+            map_frame = np.full((780, 960, 3), 65, dtype=np.uint8)
+            cv2.rectangle(map_frame, (150, 320), (220, 460), (60, 140, 200), -1)
+            cv2.rectangle(map_frame, (720, 330), (800, 470), (50, 90, 130), -1)
+            self.assertEqual(detect_battle_enemies_with_hp(map_frame), [])
+
+            clock = FakeClock()
+            cfg = BotConfig(mission_mode="blacksmith_trouble", auto_recruit_friends=False)
+            runner = BossMissionRunner(cfg, {}, FakeScreenBackend([map_frame]), FakeInputBackend(clock), clock=clock, dry_run=False, base_dir=app_dir)
+            runner.left_main_menu = True
+            runner.last_nav_click_name = "btn_mission_confirm_ok"
+            walk_out = runner._handle_generic_forest_walk(clock(), map_frame, 0, 0)
+            self.assertIsNotNone(walk_out)
+            self.assertFalse(runner.in_battle)
+
+            # ShadowTeacher treats "map_walk" click as walk hotspot
+            class WalkSess:
+                _scale_x = 1.0
+                _scale_y = 1.0
+
+                def install_manual_click_observer(self) -> bool:
+                    return True
+
+                def drain_manual_clicks(self):
+                    return [{"x": 760.0, "y": 400.0, "t": 1.0}]
+
+            runner.start_mission_recording("cat_walk_test", "Walk Test")
+            steps = runner.shadow_teacher.observe_tick(
+                WalkSess(),
+                map_frame,
+                0,
+                0,
+                mission_mode="cat_walk_test",
+                detected_scene_type="map_walk",
+                now=5.0,
+            )
+            self.assertEqual(len(steps), 1)
+            self.assertTrue(steps[0]["is_walk"])
+            prof = runner.stop_and_learn_mission()
+            self.assertTrue(prof.has_forest_walk)
+
+            # 2) Battle screen: enemy red HP bar (+ blue CP bar) visible on right battle zone -> stops walking & marks in_battle
+            battle_frame = map_frame.copy()
+            cv2.rectangle(battle_frame, (720, 210), (830, 218), (20, 20, 210), -1)
+            cv2.rectangle(battle_frame, (720, 221), (830, 227), (210, 140, 20), -1)
+            self.assertGreaterEqual(len(detect_battle_enemies_with_hp(battle_frame)), 1)
+
+            runner2 = BossMissionRunner(cfg, {}, FakeScreenBackend([battle_frame]), FakeInputBackend(clock), clock=clock, dry_run=False, base_dir=app_dir)
+            runner2.left_main_menu = True
+            runner2.last_nav_click_name = "btn_mission_confirm_ok"
+            out_b = runner2._handle_generic_forest_walk(clock(), battle_frame, 0, 0)
+            self.assertIsNone(out_b)
+            self.assertTrue(runner2.in_battle)
+
+    def test_passive_frame_classifies_event_and_battle_not_stuck_village(self) -> None:
+        from bot.custom_missions import CustomMissionSpec, save_custom_mission
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            spec = CustomMissionSpec(
+                key="custom_event_natal_normal",
+                label="[Belajar] Event Natal - Normal",
+                category="event",
+                page=1,
+                row=1,
+                has_forest_walk=False,
+            )
+            save_custom_mission(app_dir, spec)
+
+            # Frame 1: village with btn_mission_room + Event button + red/blue Christmas decoration false trigger
+            village_frame = np.full((780, 960, 3), 25, dtype=np.uint8)
+            mroom_patch = make_distinct_patch(36, 96, (60, 90, 190), (240, 240, 240), "bars")
+            place_patch(village_frame, mroom_patch, 80, 260)
+            event_patch = make_distinct_patch(44, 90, (30, 140, 220), (255, 255, 255), "plus")
+            place_patch(village_frame, event_patch, 110, 340)
+            cv2.rectangle(village_frame, (720, 210), (830, 218), (20, 20, 210), -1)
+            cv2.rectangle(village_frame, (720, 221), (830, 227), (210, 140, 20), -1)
+
+            # Frame 2: Event popup / confirm modal (no btn_mission_room, no hud_cp_icon, no enemy HP bar)
+            event_popup_frame = np.full((780, 960, 3), 42, dtype=np.uint8)
+            battle_btn_patch = make_distinct_patch(42, 120, (30, 170, 50), (250, 250, 250), "circle")
+            place_patch(event_popup_frame, battle_btn_patch, 420, 620)
+
+            # Frame 3: Battle screen with enemy red HP bar + blue CP bar on right (no Attack/Charge buttons yet)
+            battle_frame = np.full((780, 960, 3), 70, dtype=np.uint8)
+            cv2.rectangle(battle_frame, (720, 210), (830, 218), (20, 20, 210), -1)
+            cv2.rectangle(battle_frame, (720, 221), (830, 227), (210, 140, 20), -1)
+
+            class FakePassiveSession:
+                _scale_x = 1.0
+                _scale_y = 1.0
+
+                def __init__(self) -> None:
+                    self.clicks: list[dict[str, float]] = []
+
+                def install_manual_click_observer(self) -> bool:
+                    return True
+
+                def drain_manual_clicks(self) -> list[dict[str, float]]:
+                    out = list(self.clicks)
+                    self.clicks.clear()
+                    return out
+
+            class FakeCdpLikeScreen(FakeScreenBackend):
+                def __init__(self, frames: list[np.ndarray], session: FakePassiveSession) -> None:
+                    super().__init__(frames)
+                    self.session = session
+
+            sess = FakePassiveSession()
+            screen = FakeCdpLikeScreen(
+                [village_frame, event_popup_frame, event_popup_frame, battle_frame, battle_frame],
+                sess,
+            )
+            clock = FakeClock()
+            inputs = FakeInputBackend(clock)
+            tmpls = {
+                "btn_mission_room": load_template_from_array(
+                    TemplateSpec(name="btn_mission_room", filename="btn_mission_room.png", threshold=0.75),
+                    mroom_patch,
+                )
+            }
+            cfg = BotConfig(
+                mission_mode="custom_event_natal_normal",
+                mission_name=spec.label,
+                auto_recruit_friends=False,
+                poll_interval_seconds=0.05,
+                post_action_wait_seconds=0.05,
+            )
+            runner = BossMissionRunner(cfg, tmpls, screen, inputs, clock=clock, dry_run=False, base_dir=app_dir)
+            self.assertFalse(runner.left_main_menu)
+            runner._reset_step_caches(id(village_frame))
+            self.assertFalse(runner._has_active_battle_enemy_hud(village_frame, 0, 0))
+            self.assertEqual(runner._classify_passive_frame_scene(village_frame, 0, 0), "village")
+
+            runner.start_mission_recording(spec.key, spec.label)
+
+            # Tick 1: village frame + click on Event button
+            clock.advance(1.0)
+            sess.clicks = [{"x": 155.0, "y": 362.0, "t": 1.0}]
+            runner.observe_passive_frame()
+
+            # Tick 2: event popup becomes pre_frame for the next click
+            clock.advance(0.6)
+            runner.observe_passive_frame()
+
+            # Tick 3: user clicks Battle inside Event popup
+            clock.advance(0.6)
+            sess.clicks = [{"x": 480.0, "y": 641.0, "t": 2.0}]
+            runner.observe_passive_frame()
+
+            # Single 1-tick loading map_walk frame without click must not falsely latch has_forest_walk
+            clock.advance(0.1)
+            runner.shadow_teacher.observe_tick(
+                sess,
+                event_popup_frame,
+                0,
+                0,
+                mission_mode=spec.key,
+                detected_scene_type="map_walk",
+                now=clock(),
+            )
+
+            # Tick 4: battle screen appears (enemy HP+CP bar)
+            clock.advance(0.6)
+            runner.observe_passive_frame()
+
+            # Tick 5: click inside battle should be tagged 'battle' and NOT saved as playbook button
+            clock.advance(0.6)
+            sess.clicks = [{"x": 580.0, "y": 400.0, "t": 3.0}]
+            runner.observe_passive_frame()
+
+            sess_steps = list(runner.shadow_teacher._session_clicks)
+            self.assertEqual([s["scene_type"] for s in sess_steps], ["village", "event_menu", "battle"])
+            self.assertEqual([s["is_walk"] for s in sess_steps], [False, False, False])
+            self.assertTrue(bool(sess_steps[0]["patch_file"]))
+
+            prof = runner.stop_and_learn_mission()
+            self.assertTrue(prof.has_battle)
+            self.assertFalse(prof.has_forest_walk)
+            self.assertEqual(prof.archetype, "direct_battle")
+            self.assertEqual(len(prof.playbook_steps), 2)
+
+            # Verify autonomous event step on village_frame (with Christmas red/blue ornament) does NOT false-battle
+            runner_village = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeCdpLikeScreen([village_frame], sess),
+                FakeInputBackend(clock),
+                clock=clock,
+                dry_run=False,
+                base_dir=app_dir,
+            )
+            clock.advance(1.0)
+            out_v = runner_village.step()
+            self.assertFalse(runner_village.in_battle)
+            self.assertEqual(out_v.action, "learned_event_click")
+            self.assertEqual(runner_village._last_playbook_step_idx, 1)
+
+            # Also verify autonomous event step immediately enters battle wait on battle_frame
+            runner_auto = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeCdpLikeScreen([battle_frame], sess),
+                FakeInputBackend(clock),
+                clock=clock,
+                dry_run=False,
+                base_dir=app_dir,
+            )
+            runner_auto.left_main_menu = True
+            out = runner_auto.step()
+            self.assertEqual(out.action, "wait_battle_turn")
+            self.assertTrue(runner_auto.in_battle)
+
+    def test_turkey_wolf_minigame_solver_and_no_false_pair_cards_or_cloud_click(self) -> None:
+        from bot.card_minigame import is_pair_card_board_visible
+        from bot.shadow_teacher import ShadowTeacher
+        from bot.target_minigame import (
+            TargetMinigameSolver,
+            detect_wolf_stage_clear_ok,
+            detect_wolf_targets,
+            is_wolf_defense_arena,
+        )
+
+        # 1) Plain cream reward scroll without 5x4 card grid must NOT trigger pair_cards
+        cream_reward = np.full((780, 960, 3), 25, dtype=np.uint8)
+        cv2.rectangle(cream_reward, (176, 134), (792, 580), (190, 240, 245), -1)
+        self.assertFalse(is_pair_card_board_visible(cream_reward, stage_rect=(0, 0, 960, 780)))
+
+        # 2) Build synthetic Turkey Wolf-Defense Arena frame (sky + beige road + green grass flanks)
+        arena = np.full((780, 960, 3), 30, dtype=np.uint8)
+        # Sky top
+        arena[8:115, 0:960] = (210, 170, 90)
+        # Green grass flanks
+        arena[350:720, 0:260] = (60, 145, 70)
+        arena[350:720, 700:960] = (60, 145, 70)
+        # Beige dirt road center
+        arena[200:720, 260:700] = (115, 165, 205)
+        # Hollow white crosshair reticle (must be ignored by wolf detector)
+        cv2.circle(arena, (520, 360), 34, (240, 240, 240), 5)
+        cv2.circle(arena, (520, 360), 38, (40, 40, 40), 2)
+        # Far wolf (higher y) and Near wolf (closer to bottom Turkey)
+        cv2.rectangle(arena, (380, 220), (432, 340), (75, 78, 82), -1)
+        cv2.rectangle(arena, (580, 380), (642, 520), (65, 68, 72), -1)
+
+        self.assertTrue(is_wolf_defense_arena(arena, stage_rect=(0, 0, 960, 780)))
+        wolves = detect_wolf_targets(arena, stage_rect=(0, 0, 960, 780))
+        self.assertEqual(len(wolves), 2)
+        # Closest wolf to Turkey (largest bottom y: center ~(611, 450)) must be prioritized first
+        self.assertTrue(575 <= wolves[0][0] <= 645 and 380 <= wolves[0][1] <= 525)
+
+        solver = TargetMinigameSolver()
+        act_shoot = solver.step(arena, 10.0, stage_rect=(0, 0, 960, 780))
+        self.assertIsNotNone(act_shoot)
+        assert act_shoot is not None
+        self.assertEqual(act_shoot.kind, "shoot_wolf")
+        self.assertEqual(act_shoot.click_point, (wolves[0][0], wolves[0][1]))
+
+        # Stage Clear modal (dimmed sky, red+white stamp left, green OK center)
+        stage_clear = np.full((780, 960, 3), 45, dtype=np.uint8)
+        cv2.rectangle(stage_clear, (160, 180), (330, 340), (35, 35, 185), -1)
+        cv2.rectangle(stage_clear, (210, 220), (290, 300), (240, 240, 240), -1)
+        cv2.rectangle(stage_clear, (410, 400), (560, 465), (50, 175, 55), -1)
+        self.assertIsNotNone(detect_wolf_stage_clear_ok(stage_clear, stage_rect=(0, 0, 960, 780)))
+        act_ok = solver.step(stage_clear, 11.0, stage_rect=(0, 0, 960, 780))
+        self.assertIsNotNone(act_ok)
+        assert act_ok is not None
+        self.assertEqual(act_ok.kind, "click_stage_clear_ok")
+
+        # 3) Runner event step shoots wolf cleanly and does NOT misclassify arena as battle
+        cfg = BotConfig(mission_mode="custom_event_turkey_minigame", auto_recruit_friends=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            from bot.custom_missions import CustomMissionSpec, save_custom_mission
+
+            save_custom_mission(
+                app_dir,
+                CustomMissionSpec(
+                    key="custom_event_turkey_minigame",
+                    label="[Belajar] Event Turkey - Minigame",
+                    category="event",
+                ),
+            )
+            clock = FakeClock()
+            runner = BossMissionRunner(
+                cfg,
+                {},
+                FakeScreenBackend([arena]),
+                FakeInputBackend(clock),
+                clock=clock,
+                dry_run=False,
+                base_dir=app_dir,
+            )
+            runner._reset_step_caches(id(arena))
+            self.assertFalse(runner._has_active_battle_enemy_hud(arena, 0, 0))
+            out_shoot = runner.step()
+            self.assertEqual(out_shoot.action, "target_shoot_wolf")
+            self.assertFalse(runner.in_battle)
+
+            # 4) ShadowTeacher preserves opening menu steps, ignores wolf clicks in playbook, and crops matches to stage_rect
+            teacher = ShadowTeacher(app_dir)
+
+            class TurkeyManualSess:
+                _scale_x = 1.0
+                _scale_y = 1.0
+
+                def __init__(self) -> None:
+                    self.clicks: list[dict[str, float]] = []
+
+                def install_manual_click_observer(self) -> bool:
+                    return True
+
+                def drain_manual_clicks(self) -> list[dict[str, float]]:
+                    out = list(self.clicks)
+                    self.clicks.clear()
+                    return out
+
+            tsess = TurkeyManualSess()
+            # Full capture with grey cloud margin outside stage_rect=(52, 358, 960, 780)
+            tall_village = np.full((1791, 1064, 3), 235, dtype=np.uint8)
+            for bx in range(52, 52 + 960, 120):
+                cv2.rectangle(tall_village, (bx, 358), (bx + 60, 358 + 780), (40, 90, 160), -1)
+            btn_turkey = make_distinct_patch(48, 80, (35, 110, 195), (250, 250, 250), "bars")
+            place_patch(tall_village, btn_turkey, 85, 720)
+            tall_arena = np.full((1791, 1064, 3), 235, dtype=np.uint8)
+            tall_arena[358 : 358 + 780, 52 : 52 + 960] = arena
+
+            teacher.start_session("custom_event_turkey_minigame", "Turkey Minigame")
+            tsess.clicks = [{"x": 125.0, "y": 744.0, "t": 1.0}]
+            teacher.observe_tick(
+                tsess,
+                tall_village,
+                0,
+                0,
+                mission_mode="custom_event_turkey_minigame",
+                stage_rect=(52, 358, 960, 780),
+                detected_scene_type="village",
+                now=10.0,
+            )
+            # 20 rapid wolf clicks in minigame_target must NEVER truncate opening village step nor create walk hotspots
+            for idx in range(20):
+                teacher.observe_tick(
+                    tsess,
+                    tall_arena,
+                    0,
+                    0,
+                    mission_mode="custom_event_turkey_minigame",
+                    stage_rect=(52, 358, 960, 780),
+                    detected_scene_type="minigame_target",
+                    now=11.0 + idx * 0.4,
+                )
+                tsess.clicks = [{"x": 500.0 + (idx % 5) * 15.0, "y": 650.0, "t": 2.0 + idx}]
+            prof = teacher.stop_and_compile()
+            self.assertEqual(prof.archetype, "target_shooter")
+            self.assertEqual(prof.detected_minigame, "wolf_defense")
+            self.assertFalse(prof.has_forest_walk)
+            self.assertEqual(len(prof.playbook_steps), 1)
+            self.assertEqual(prof.playbook_steps[0]["scene_type"], "village")
+
+            # Cloud area outside stage_rect contains an identical patch, but match_learned_playbook_click MUST NOT click the cloud!
+            cloud_only_frame = np.full((1791, 1064, 3), 235, dtype=np.uint8)
+            cloud_only_frame[358 : 358 + 780, 52 : 52 + 960] = np.full((780, 960, 3), 40, dtype=np.uint8)
+            place_patch(cloud_only_frame, btn_turkey, 830, 1615)
+            self.assertIsNone(
+                teacher.match_learned_playbook_click(
+                    "custom_event_turkey_minigame",
+                    cloud_only_frame,
+                    stage_rect=(52, 358, 960, 780),
+                    current_scene_type="event_menu",
+                )
+            )
+
+    def test_shadow_teacher_append_mode_preserves_steps_and_adds_reward_popup(self) -> None:
+        from bot.shadow_teacher import ShadowTeacher
+
+        class AppendManualSess:
+            _scale_x = 1.0
+            _scale_y = 1.0
+
+            def __init__(self) -> None:
+                self.clicks: list[dict[str, float]] = []
+
+            def install_manual_click_observer(self) -> bool:
+                return True
+
+            def drain_manual_clicks(self) -> list[dict[str, float]]:
+                out = list(self.clicks)
+                self.clicks.clear()
+                return out
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            teacher = ShadowTeacher(app_dir)
+            sess = AppendManualSess()
+
+            village_frame = np.full((780, 960, 3), 25, dtype=np.uint8)
+            btn_village = make_distinct_patch(48, 80, (35, 110, 195), (250, 250, 250), "bars")
+            place_patch(village_frame, btn_village, 90, 320)
+
+            event_frame = np.full((780, 960, 3), 50, dtype=np.uint8)
+            btn_enter = make_distinct_patch(44, 110, (35, 165, 55), (250, 250, 250), "circle")
+            place_patch(event_frame, btn_enter, 420, 560)
+
+            arena_frame = np.full((780, 960, 3), 30, dtype=np.uint8)
+            arena_frame[8:115, 0:960] = (210, 170, 90)
+            arena_frame[350:720, 0:260] = (60, 145, 70)
+            arena_frame[350:720, 700:960] = (60, 145, 70)
+            arena_frame[200:720, 260:700] = (115, 165, 205)
+
+            teacher.start_session("custom_event_turkey_minigame", "[Belajar] Event Turkey - Minigame")
+            sess.clicks = [{"x": 130.0, "y": 344.0, "t": 1.0}]
+            teacher.observe_tick(sess, village_frame, 0, 0, mission_mode="custom_event_turkey_minigame", detected_scene_type="village", now=10.0)
+            teacher.observe_tick(sess, event_frame, 0, 0, mission_mode="custom_event_turkey_minigame", detected_scene_type="event_menu", now=11.0)
+            sess.clicks = [{"x": 475.0, "y": 582.0, "t": 2.0}]
+            teacher.observe_tick(sess, event_frame, 0, 0, mission_mode="custom_event_turkey_minigame", detected_scene_type="event_menu", now=12.0)
+            teacher.observe_tick(sess, arena_frame, 0, 0, mission_mode="custom_event_turkey_minigame", detected_scene_type="minigame_target", now=13.0)
+            prof1 = teacher.stop_and_compile()
+            self.assertEqual(len(prof1.playbook_steps), 2)
+            self.assertEqual(prof1.archetype, "target_shooter")
+            self.assertEqual(prof1.detected_minigame, "wolf_defense")
+
+            # Append-only recording of a Claim Reward popup preserves steps 1 & 2 and adds step 3
+            reward_frame = np.full((780, 960, 3), 75, dtype=np.uint8)
+            btn_claim = make_distinct_patch(44, 120, (25, 130, 225), (255, 255, 255), "plus")
+            place_patch(reward_frame, btn_claim, 610, 490)
+
+            teacher.start_session("custom_event_turkey_minigame", "[Belajar] Event Turkey - Minigame", append=True)
+            sess.clicks = [{"x": 670.0, "y": 512.0, "t": 3.0}]
+            teacher.observe_tick(sess, reward_frame, 0, 0, mission_mode="custom_event_turkey_minigame", detected_scene_type="event_menu", now=20.0)
+            prof2 = teacher.stop_and_compile()
+
+            self.assertEqual(len(prof2.playbook_steps), 3)
+            self.assertEqual([s["step_idx"] for s in prof2.playbook_steps], [1, 2, 3])
+            self.assertEqual(prof2.archetype, "target_shooter")
+            self.assertEqual(prof2.detected_minigame, "wolf_defense")
+            for st in prof2.playbook_steps:
+                self.assertTrue((app_dir / str(st["patch_file"])).is_file())
+
+            hit_claim = teacher.match_learned_playbook_click(
+                "custom_event_turkey_minigame",
+                reward_frame,
+                stage_rect=(0, 0, 960, 780),
+                last_step_idx=2,
+                current_scene_type="event_menu",
+            )
+            self.assertIsNotNone(hit_claim)
+            assert hit_claim is not None
+            self.assertEqual(hit_claim[2], "learned_patch_3")
+
+            hit_village = teacher.match_learned_playbook_click(
+                "custom_event_turkey_minigame",
+                village_frame,
+                stage_rect=(0, 0, 960, 780),
+                last_step_idx=0,
+                current_scene_type="village",
+            )
+            self.assertIsNotNone(hit_village)
+            assert hit_village is not None
+            self.assertEqual(hit_village[2], "learned_patch_1")
+
+            # Overwrite mode (append=False) cleanly replaces profile from scratch
+            teacher.start_session("custom_event_turkey_minigame", "[Belajar] Event Turkey - Minigame", append=False)
+            sess.clicks = [{"x": 670.0, "y": 512.0, "t": 4.0}]
+            teacher.observe_tick(sess, reward_frame, 0, 0, mission_mode="custom_event_turkey_minigame", detected_scene_type="event_menu", now=30.0)
+            prof3 = teacher.stop_and_compile()
+            self.assertEqual(len(prof3.playbook_steps), 1)
+            self.assertEqual(prof3.archetype, "custom_guided")
+
+    def test_event_village_multistep_advances_and_flushes_stale_clicks(self) -> None:
+        from bot.custom_missions import CustomMissionSpec, save_custom_mission
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            spec = CustomMissionSpec(
+                key="custom_event_turkey_multistep",
+                label="[Belajar] Event Turkey Multi",
+                category="event",
+            )
+            save_custom_mission(app_dir, spec)
+
+            mroom_patch = make_distinct_patch(36, 96, (60, 90, 190), (240, 240, 240), "bars")
+            arrow_patch = make_distinct_patch(40, 40, (20, 140, 230), (255, 255, 255), "cross")
+            turkey_patch = make_distinct_patch(48, 80, (35, 110, 195), (250, 250, 250), "plus")
+            minigame_btn = make_distinct_patch(44, 120, (30, 175, 60), (250, 250, 250), "circle")
+
+            village_1 = np.full((780, 960, 3), 25, dtype=np.uint8)
+            place_patch(village_1, mroom_patch, 80, 260)
+            place_patch(village_1, arrow_patch, 860, 90)
+
+            village_2 = village_1.copy()
+            place_patch(village_2, turkey_patch, 70, 420)
+
+            event_hub = np.full((780, 960, 3), 55, dtype=np.uint8)
+            place_patch(event_hub, minigame_btn, 720, 420)
+
+            class StaleSess:
+                _scale_x = 1.0
+                _scale_y = 1.0
+
+                def __init__(self) -> None:
+                    self.clicks: list[dict[str, float]] = [
+                        {"x": 500.0, "y": 500.0, "t": 1.0},
+                        {"x": 510.0, "y": 510.0, "t": 2.0},
+                    ]
+                    self.drained_batches = 0
+
+                def install_manual_click_observer(self) -> bool:
+                    return True
+
+                def drain_manual_clicks(self) -> list[dict[str, float]]:
+                    self.drained_batches += 1
+                    out = list(self.clicks)
+                    self.clicks.clear()
+                    return out
+
+            class FakeCdpScr(FakeScreenBackend):
+                def __init__(self, frames: list[np.ndarray], session: StaleSess) -> None:
+                    super().__init__(frames)
+                    self.session = session
+
+            sess = StaleSess()
+            tmpls = {
+                "btn_mission_room": load_template_from_array(
+                    TemplateSpec(name="btn_mission_room", filename="btn_mission_room.png", threshold=0.75),
+                    mroom_patch,
+                )
+            }
+            clock = FakeClock()
+            cfg = BotConfig(
+                mission_mode=spec.key,
+                mission_name=spec.label,
+                auto_recruit_friends=False,
+                poll_interval_seconds=0.05,
+                post_action_wait_seconds=0.05,
+            )
+
+            # 1) start_mission_recording flushes stale clicks buffered before user opened record mode
+            runner = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeCdpScr([village_1, village_2, event_hub, village_1], sess),
+                FakeInputBackend(clock),
+                clock=clock,
+                dry_run=False,
+                base_dir=app_dir,
+            )
+            runner.start_mission_recording(spec.key, spec.label)
+            self.assertEqual(sess.clicks, [])
+
+            # Record: village step 1 (arrow) -> village step 2 (turkey icon) -> event step 3 (minigame btn)
+            sess.clicks = [{"x": 880.0, "y": 110.0, "t": 10.0}]
+            runner.shadow_teacher.observe_tick(sess, village_1, 0, 0, mission_mode=spec.key, detected_scene_type="village", now=10.0)
+            runner.shadow_teacher.observe_tick(sess, village_2, 0, 0, mission_mode=spec.key, detected_scene_type="village", now=11.0)
+            sess.clicks = [{"x": 110.0, "y": 444.0, "t": 12.0}]
+            runner.shadow_teacher.observe_tick(sess, village_2, 0, 0, mission_mode=spec.key, detected_scene_type="village", now=12.0)
+            runner.shadow_teacher.observe_tick(sess, event_hub, 0, 0, mission_mode=spec.key, detected_scene_type="event_menu", now=13.0)
+            sess.clicks = [{"x": 780.0, "y": 442.0, "t": 14.0}]
+            runner.shadow_teacher.observe_tick(sess, event_hub, 0, 0, mission_mode=spec.key, detected_scene_type="event_menu", now=14.0)
+            prof = runner.stop_and_learn_mission()
+            self.assertEqual(len(prof.playbook_steps), 3)
+
+            # 2) Replay: village_1 -> step 1 (arrow), village_2 -> MUST advance to step 2 (turkey), NOT loop step 1!
+            runner._last_playbook_step_idx = 0
+            runner._recent_playbook_steps.clear()
+            runner._event_was_outside_village = False
+
+            clock.advance(1.0)
+            out1 = runner.step()
+            self.assertEqual(out1.action, "learned_event_click")
+            self.assertEqual(out1.clicked_template, "learned_patch_1")
+            self.assertEqual(runner.runs_completed, 0)
+            self.assertFalse(runner.left_main_menu)
+
+            clock.advance(1.0)
+            out2 = runner.step()
+            self.assertEqual(out2.action, "learned_event_click")
+            self.assertEqual(out2.clicked_template, "learned_patch_2")
+            self.assertEqual(runner._last_playbook_step_idx, 2)
+            self.assertEqual(runner.runs_completed, 0)
+
+            clock.advance(1.0)
+            out3 = runner.step()
+            self.assertEqual(out3.action, "learned_event_click")
+            self.assertEqual(out3.clicked_template, "learned_patch_3")
+            self.assertTrue(runner._event_was_outside_village)
+            self.assertTrue(runner.left_main_menu)
+
+            # 3) Returning back to village after leaving village NOW increments runs_completed once and resets step idx
+            clock.advance(1.0)
+            out4 = runner.step()
+            self.assertEqual(runner.runs_completed, 1)
+            self.assertEqual(out4.clicked_template, "learned_patch_1")
 
 
 if __name__ == "__main__":

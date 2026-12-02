@@ -369,6 +369,9 @@ class SelfLearningBrain:
         # 9. Continuous per-mission Auto-Learn run analytics (total/walk/combat/menu/turns/delta/XP/hr)
         self.mission_analytics: dict[str, dict[str, float]] = {}
 
+        # 10. Opener A/B Auto-Tuner per mission_mode -> {slot_id: {"uses": float, "avg_dur": float}}
+        self.opener_stats: dict[str, dict[str, dict[str, float]]] = {}
+
         if self.base_dir is not None:
             self.load()
 
@@ -457,6 +460,16 @@ class SelfLearningBrain:
                 for k, v in raw["mission_analytics"].items()
                 if isinstance(v, dict)
             }
+        if isinstance(raw.get("opener_stats"), dict):
+            self.opener_stats = {
+                str(m): {
+                    str(slot): {str(sk): float(sv) for sk, sv in stats.items()}
+                    for slot, stats in slots_d.items()
+                    if isinstance(stats, dict)
+                }
+                for m, slots_d in raw["opener_stats"].items()
+                if isinstance(slots_d, dict)
+            }
 
     def save(self, *, force: bool = False) -> None:
         if not self.persist or self.brain_path is None:
@@ -479,6 +492,7 @@ class SelfLearningBrain:
             "roi_profiles": self.roi_profiles,
             "mission_walk_hotspots": self.mission_walk_hotspots,
             "mission_analytics": self.mission_analytics,
+            "opener_stats": self.opener_stats,
         }
         try:
             self.brain_path.parent.mkdir(parents=True, exist_ok=True)
@@ -639,6 +653,39 @@ class SelfLearningBrain:
 
         return [sid for _idx, sid in sorted(enumerate(slot_ids), key=_score)]
 
+    def record_mission_opener(self, mission_mode: str, opener_slot: str, duration_sec: float) -> None:
+        """Track average run duration per turn-1 opening skill so A/B auto-tuner learns fastest opener."""
+        mkey = str(mission_mode or "").strip()
+        skey = str(opener_slot or "").strip()
+        if not mkey or not skey or float(duration_sec) <= 1.0:
+            return
+        bucket = self.opener_stats.setdefault(mkey, {}).setdefault(skey, {"uses": 0.0, "avg_dur": 0.0})
+        uses = float(bucket.get("uses", 0.0)) + 1.0
+        prev = float(bucket.get("avg_dur", 0.0))
+        bucket["uses"] = uses
+        bucket["avg_dur"] = float(duration_sec) if prev <= 0.0 else _ema(prev, float(duration_sec), alpha=0.35)
+        self._mark_dirty(flush=False)
+
+    def choose_best_opener(self, mission_mode: str, candidate_slots: Sequence[str]) -> str | None:
+        """Explore untried top-3 turn-1 openers (<2 runs), then lock onto the fastest average opener."""
+        mkey = str(mission_mode or "").strip()
+        cands = [str(s).strip() for s in candidate_slots if str(s).strip()][:3]
+        if not mkey or len(cands) < 2:
+            return None
+        mstats = self.opener_stats.get(mkey) or {}
+        for sid in cands:
+            if float((mstats.get(sid) or {}).get("uses", 0.0)) < 2.0:
+                return sid
+        measured = [
+            (float((mstats.get(sid) or {}).get("avg_dur", 1e9)), sid)
+            for sid in cands
+            if float((mstats.get(sid) or {}).get("avg_dur", 0.0)) > 0.0
+        ]
+        if len(measured) < 2:
+            return None
+        measured.sort(key=lambda item: item[0])
+        return measured[0][1]
+
     def choose_smart_ai_decision(
         self,
         hud: BattleHudSnapshot,
@@ -654,6 +701,9 @@ class SelfLearningBrain:
         low_cp_threshold: float = 0.18,
         low_hp_threshold: float = 0.38,
         base_dir: Path | None = None,
+        mission_mode: str = "",
+        cooldown_slots: set[str] | frozenset[str] = frozenset(),
+        exact_enemy_hp: Sequence[int] | None = None,
     ) -> tuple[CombatDecision | None, str, str]:
         """Choose best battle action dynamically using HP, CP, Cooldown, Damage, Effect, Enemies, & ML stats."""
         if restriction_active:
@@ -894,6 +944,72 @@ class SelfLearningBrain:
             if avg_drop > 0.0:
                 score += max(-30.0, min(140.0, avg_drop * 160.0))
             candidates.append((score, "talent", slot, "talent", f"Talent {tid} (0 CP, skor {score:.0f})"))
+
+        if enemies and not low_hp_now and len(candidates) >= 2:
+            from bot.combat_lookahead import LookaheadCandidate, evaluate_2turn_combat_plan
+
+            est_hp_base = float(target_enemy.est_max_hp) if (target_enemy and target_enemy.est_max_hp) else 1500.0
+            la_cands: list[LookaheadCandidate] = []
+            for _sc, knd, slt, _ef, _lb in candidates:
+                st = self.skill_stats.get(slt.slot_id) or {}
+                avg_drop = float(st.get("avg_hp_drop", 0.0))
+                cd_v = float(st.get("cd_turns", 0.0))
+                cp_r = 0.0
+                aoe_f = False
+                if knd == "basic" and len(slt.slot_id) >= 2 and slt.slot_id[1:].isdigit():
+                    sidx = int(slt.slot_id[1:])
+                    if 1 <= sidx <= len(equipped_skill_ids):
+                        inf = get_skill_info(equipped_skill_ids[sidx - 1], cat_root)
+                        if inf:
+                            if avg_drop <= 0.0:
+                                avg_drop = float(inf.get("damage") or 0.0) / max(300.0, est_hp_base)
+                            cd_v = max(cd_v, float(inf.get("cooldown") or 0.0))
+                            cp_r = float(inf.get("cp") or 0.0) / 3000.0
+                            eff_s = str(inf.get("effect_type") or "").lower()
+                            tgt_s = str(inf.get("target") or "").lower()
+                            typ_s = str(inf.get("type") or "").lower()
+                            aoe_f = any(w in f"{eff_s} {tgt_s} {typ_s}" for w in ("all", "aoe", "multi"))
+                la_cands.append(
+                    LookaheadCandidate(
+                        action_key=slt.slot_id,
+                        slot_kind=("jutsu" if knd == "basic" else knd),
+                        est_dmg_ratio=max(0.08, avg_drop),
+                        cp_cost_ratio=cp_r,
+                        cd_turns=cd_v,
+                        is_aoe=aoe_f,
+                    )
+                )
+            plan = evaluate_2turn_combat_plan(
+                [e.hp_ratio for e in enemies],
+                la_cands,
+                cp_ratio=hud.cp_ratio,
+                low_cp_threshold=eff_low_cp,
+                exact_enemy_hp=exact_enemy_hp,
+                cooldown_slots=cooldown_slots,
+            )
+            if plan is not None:
+                best_k, plan_reason = plan
+                boosted: list[tuple[float, str, object, str, str]] = []
+                for sc, knd, slt, ef, lb in candidates:
+                    if slt.slot_id == best_k:
+                        boost = 55.0 if "1T Kill" in plan_reason else 35.0
+                        boosted.append((sc + boost, knd, slt, ef, f"{lb} · {plan_reason}"))
+                    else:
+                        boosted.append((sc, knd, slt, ef, lb))
+                candidates = boosted
+
+        if turn_number == 1 and mission_mode and len(candidates) >= 2:
+            ranked_sids = [
+                slt.slot_id
+                for _sc, _k, slt, _ef, _lb in sorted(candidates, key=lambda item: item[0], reverse=True)
+                if slt.slot_id not in cooldown_slots
+            ]
+            ab_slot = self.choose_best_opener(mission_mode, ranked_sids)
+            if ab_slot is not None:
+                candidates = [
+                    (sc + 45.0, knd, slt, ef, f"{lb} · Opener A/B") if slt.slot_id == ab_slot else (sc, knd, slt, ef, lb)
+                    for sc, knd, slt, ef, lb in candidates
+                ]
 
         if candidates:
             _sc, kind, slot, eff, label = max(candidates, key=lambda c: c[0])

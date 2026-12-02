@@ -75,8 +75,10 @@ def _show_startup_error(
 
 try:
     from bot.amf_reader import format_daily_and_amf_report, resolve_friend_cards_with_amf
+    from bot.autopilot import parse_fleet_slots
     from bot.custom_missions import CustomMissionSpec, load_custom_missions, save_custom_mission
     from bot.game_catalog import get_catalog_mission_by_key, list_catalog_missions
+    from bot.hive_sync import export_anonymous_hive_brain, merge_community_hive_brain
     from bot.browser_cdp import (
         CdpBrowserSession,
         CdpInputBackend,
@@ -992,6 +994,87 @@ def main(argv: list[str] | None = None) -> int:
             else "dinonaktifkan (token kosong)",
         )
 
+    def _on_toggle_autopilot(enabled: bool) -> None:
+        config.career_autopilot_enabled = bool(enabled)
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Career Auto-Pilot: %s",
+            "ON (otomatis pilih misi XP/jam terbaik & Daily TP)" if enabled else "OFF",
+        )
+
+    def _on_change_fleet(slots: tuple[int, ...]) -> None:
+        config.fleet_char_slots = parse_fleet_slots(slots)
+        if active_runner_box.get("runner") is not None:
+            active_runner_box["runner"].fleet_scheduler.configure(
+                config.fleet_char_slots,
+                current_slot=config.character_slot,
+            )
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Fleet Mode Slots diubah ke: %s",
+            ",".join(str(s) for s in config.fleet_char_slots) if config.fleet_char_slots else "OFF",
+        )
+
+    def _on_sync_hive() -> dict[str, int]:
+        export_anonymous_hive_brain(BASE_DIR)
+        r_obj = active_runner_box.get("runner")
+        brain_obj = r_obj.brain if r_obj is not None else None
+        scene_obj = r_obj.scene_engine if r_obj is not None else None
+        counts = merge_community_hive_brain(BASE_DIR, brain_obj, scene_obj)
+        logging.getLogger("ninjasaga_boss_macro").info("Hive-Mind Sync selesai: %s", counts)
+        return counts
+
+    def _on_toggle_shadow_teach(enabled: bool, append: bool = False) -> str:
+        config.shadow_teach_enabled = bool(enabled)
+        r_obj = active_runner_box.get("runner")
+        if enabled:
+            if r_obj is not None:
+                r_obj.start_mission_recording(config.mission_mode, config.mission_name, append=bool(append))
+            return "Rekaman belajar manual (tambah langkah) aktif." if append else "Rekaman belajar manual aktif."
+        msg = "Belajar manual dihentikan."
+        if r_obj is not None:
+            prof = r_obj.stop_and_learn_mission()
+            msg = r_obj.shadow_teacher.format_compile_summary(prof)
+        try:
+            save_config(config, args.config)
+        except Exception:
+            pass
+        return msg
+
+    def _on_export_debug_bundle():
+        from bot.debug_bundle import export_debug_bundle as _export_zip
+
+        r_obj = active_runner_box.get("runner")
+        if r_obj is not None:
+            return r_obj.export_debug_bundle()
+        diag = cdp_session.get_diagnostics_snapshot() if (use_cdp and cdp_session is not None) else {}
+        return _export_zip(BASE_DIR, diagnostics=diag)
+
+    def _on_show_calibration():
+        from bot.debug_bundle import render_calibration_overlay
+
+        if use_cdp and cdp_session is not None:
+            frame, _ox, _oy = cdp_session.capture_frame_with_offset()
+            stage_rect = cdp_session.get_stage_rect_in_frame()
+            diag = cdp_session.get_diagnostics_snapshot()
+        else:
+            tmp_s = MssScreenBackend()
+            try:
+                frame, _ox, _oy = tmp_s.grab(config.game_region)
+            finally:
+                tmp_s.close()
+            stage_rect = None
+            diag = {}
+        annotated = render_calibration_overlay(frame, stage_rect, diagnostics=diag)
+        info = f"Frame: {frame.shape[1]}x{frame.shape[0]} | Stage: {stage_rect} | VP={diag.get('viewport')} | Scroll={diag.get('crop_scroll')}"
+        return annotated, info
+
     custom_missions_list = load_custom_missions(BASE_DIR)
     hud: MacroToggleHUD | None = None
     if not args.no_hud:
@@ -1080,6 +1163,15 @@ def main(argv: list[str] | None = None) -> int:
             on_git_upload=(lambda msg: push_changes_to_github(BASE_DIR, commit_message=msg)),
             on_check_update=(lambda: check_update_available(BASE_DIR)),
             on_restart_app=_on_restart_app,
+            career_autopilot_enabled=config.career_autopilot_enabled,
+            fleet_char_slots=config.fleet_char_slots,
+            on_toggle_autopilot=_on_toggle_autopilot,
+            on_change_fleet=_on_change_fleet,
+            on_sync_hive=_on_sync_hive,
+            shadow_teach_enabled=config.shadow_teach_enabled,
+            on_toggle_shadow_teach=_on_toggle_shadow_teach,
+            on_export_debug_bundle=_on_export_debug_bundle,
+            on_show_calibration=_on_show_calibration,
             require_friend_selection=False,
             position=hud_pos,
         )
@@ -1231,6 +1323,12 @@ def main(argv: list[str] | None = None) -> int:
                     pass
         if web_server is not None:
             web_server.update_progress(runs, refills, action_label)
+            r_obj = active_runner_box.get("runner")
+            if r_obj is not None:
+                try:
+                    web_server.update_analytics(r_obj.get_analytics_snapshot())
+                except Exception:
+                    pass
 
     def _runner_worker() -> None:
         nonlocal consecutive_errors
@@ -1270,9 +1368,18 @@ def main(argv: list[str] | None = None) -> int:
                 fn = getattr(raw_screen, "get_amf_snapshot", None)
                 return fn() if callable(fn) else None
 
+            @property
+            def session(self):
+                return getattr(raw_screen, "session", None)
+
             def get_stage_rect_in_frame(self):
                 fn = getattr(raw_screen, "get_stage_rect_in_frame", None)
                 return fn() if callable(fn) else None
+
+            def force_recalibrate(self) -> None:
+                fn = getattr(raw_screen, "force_recalibrate", None)
+                if callable(fn):
+                    fn()
 
             def close(self) -> None:
                 raw_screen.close()
