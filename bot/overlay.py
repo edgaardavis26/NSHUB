@@ -230,8 +230,9 @@ class MacroToggleHUD:
         self.low_resource_browser_mode = bool(low_resource_browser_mode)
         self.auto_switch_mission_enabled = bool(auto_switch_mission_enabled)
         self.auto_switch_at_level = int(auto_switch_at_level)
+        raw_sw = str(auto_switch_to_mission or "").strip()
         self.auto_switch_to_mission = (
-            auto_switch_to_mission if auto_switch_to_mission in MISSION_MODES else "assassins_plot"
+            raw_sw if (raw_sw in MISSION_MODES or raw_sw.startswith(("cat_", "custom_"))) else "assassins_plot"
         )
         self.on_change_automation = on_change_automation
         self.on_change_auto_switch = on_change_auto_switch
@@ -1270,12 +1271,15 @@ class MacroToggleHUD:
         )
 
         self.switch_mission_var = tk.StringVar(
-            value=MISSION_MODE_LABELS.get(self.auto_switch_to_mission, MISSION_MODE_LABELS["assassins_plot"])
+            value=self._mode_key_to_label.get(
+                self.auto_switch_to_mission,
+                MISSION_MODE_LABELS.get(self.auto_switch_to_mission, MISSION_MODE_LABELS["assassins_plot"]),
+            )
         )
         self.switch_mission_combo = ttk.Combobox(
             row_sw,
             textvariable=self.switch_mission_var,
-            values=[MISSION_MODE_LABELS[k] for k in MISSION_MODES],
+            values=self._build_mission_dropdown_values("all"),
             state="readonly",
             width=20,
         )
@@ -2177,11 +2181,25 @@ class MacroToggleHUD:
         editor_txt.bind("<KeyRelease>", _schedule_preview)
         _load_into_editor(cur_name)
 
+    def _set_mission_dropdown_selection(self, mode: str) -> None:
+        """Select `mode` in the HUD dropdown, widening the category filter if needed."""
+        lbl = self._mode_key_to_label.get(mode, MISSION_MODE_LABELS.get(mode, mode))
+        cur_vals = list(self.mission_combo.cget("values") or ())
+        if lbl not in cur_vals:
+            cat_key = self._mission_entry_category(mode)
+            new_vals = self._build_mission_dropdown_values(cat_key)
+            if lbl not in new_vals:
+                cat_key = "all"
+                new_vals = self._build_mission_dropdown_values("all")
+            self.mission_category_var.set(self._cat_key_to_label.get(cat_key, self._cat_key_to_label["all"]))
+            self.mission_combo.configure(values=new_vals)
+        self.mission_var.set(lbl)
+
     def sync_mission_mode(self, mode: str) -> None:
         """Thread-safe sync of active mission dropdown when auto-switch triggers."""
         def _apply() -> None:
             self.mission_mode = mode
-            self.mission_var.set(self._mode_key_to_label.get(mode, MISSION_MODE_LABELS.get(mode, mode)))
+            self._set_mission_dropdown_selection(mode)
             self._refresh_ui()
         try:
             self.root.after(0, _apply)
@@ -2236,7 +2254,7 @@ class MacroToggleHUD:
             r0.pack(fill=tk.X, pady=3)
             _row_lbl(r0, "Katalog Game:")
             cat_by_lbl = {cm.dropdown_label: cm for cm in self._all_catalog_missions}
-            picker_var = tk.StringVar(value="(Pilih cepat 72 misi resmi...)")
+            picker_var = tk.StringVar(value=f"(Pilih cepat {len(self._all_catalog_missions)} misi resmi...)")
             picker = ttk.Combobox(
                 r0,
                 textvariable=picker_var,
@@ -2252,10 +2270,19 @@ class MacroToggleHUD:
                 if cm is None:
                     return
                 name_var.set(f"{cm.name} (Lv {cm.level})")
-                cat_lbl_map = {"grade_a": "Grade A Mission", "grade_b": "Grade B Mission", "grade_c": "Grade C Mission"}
+                cat_lbl_map = {
+                    "grade_a": "Grade A Mission",
+                    "grade_b": "Grade B Mission",
+                    "grade_c": "Grade C Mission",
+                    "special": "Special Event",
+                    "daily": "Daily Mission",
+                    "tp": "TP Training",
+                    "hunting_house": "Hunting House",
+                }
                 cat_var.set(cat_lbl_map.get(cm.category, "Grade A Mission"))
                 page_var.set(cm.page)
                 row_var.set(cm.row)
+                walk_var.set(bool(cm.has_forest_walk))
 
             picker.bind("<<ComboboxSelected>>", _on_pick_catalog)
 
@@ -2270,7 +2297,15 @@ class MacroToggleHUD:
         ttk.Combobox(
             r2,
             textvariable=cat_var,
-            values=["Grade A Mission", "Grade B Mission", "Grade C Mission", "Hunting House"],
+            values=[
+                "Grade A Mission",
+                "Grade B Mission",
+                "Grade C Mission",
+                "Special Event",
+                "Daily Mission",
+                "TP Training",
+                "Hunting House",
+            ],
             state="readonly",
             width=25,
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -2279,7 +2314,7 @@ class MacroToggleHUD:
         r3.pack(fill=tk.X, pady=3)
         _row_lbl(r3, "Halaman / Baris:")
         tk.Label(r3, text="Hal:", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 8)).pack(side=tk.LEFT)
-        tk.Spinbox(r3, from_=1, to=15, textvariable=page_var, width=4, bg=_BG_SUB, fg=_FG_PRIMARY, relief=tk.FLAT).pack(side=tk.LEFT, padx=(2, 10))
+        tk.Spinbox(r3, from_=1, to=25, textvariable=page_var, width=4, bg=_BG_SUB, fg=_FG_PRIMARY, relief=tk.FLAT).pack(side=tk.LEFT, padx=(2, 10))
         tk.Label(r3, text="Baris (1-3):", bg=_BG_CARD, fg=_FG_MUTED, font=("Segoe UI", 8)).pack(side=tk.LEFT)
         tk.Spinbox(r3, from_=1, to=3, textvariable=row_var, width=4, bg=_BG_SUB, fg=_FG_PRIMARY, relief=tk.FLAT).pack(side=tk.LEFT, padx=(2, 0))
 
@@ -2316,6 +2351,12 @@ class MacroToggleHUD:
             cat_txt = cat_var.get().lower()
             if "hunting" in cat_txt:
                 cat = "hunting_house"
+            elif "special" in cat_txt:
+                cat = "special"
+            elif "daily" in cat_txt:
+                cat = "daily"
+            elif "tp" in cat_txt:
+                cat = "tp"
             elif "grade b" in cat_txt:
                 cat = "grade_b"
             elif "grade c" in cat_txt:
@@ -2327,7 +2368,7 @@ class MacroToggleHUD:
                 key=make_custom_mission_key(raw_lbl),
                 label=raw_lbl,
                 category=cat,
-                page=max(1, min(15, int(page_var.get() or 1))),
+                page=max(1, min(25, int(page_var.get() or 1))),
                 row=max(1, min(3, int(row_var.get() or 1))),
                 has_forest_walk=bool(walk_var.get()),
                 combat_script_file=chosen_scr,
@@ -2335,9 +2376,11 @@ class MacroToggleHUD:
             self._custom_missions = [s for s in self._custom_missions if s.key != spec.key] + [spec]
             self._mode_label_to_key[spec.label] = spec.key
             self._mode_key_to_label[spec.key] = spec.label
-            self.mission_combo.configure(values=self._build_mission_dropdown_values())
+            cur_cat = self._cat_label_to_key.get(self.mission_category_var.get(), "all")
+            self.mission_combo.configure(values=self._build_mission_dropdown_values(cur_cat))
+            self.switch_mission_combo.configure(values=self._build_mission_dropdown_values("all"))
             self.mission_mode = spec.key
-            self.mission_var.set(spec.label)
+            self._set_mission_dropdown_selection(spec.key)
             assert self.on_create_custom_mission is not None
             self.on_create_custom_mission(spec)
             self._refresh_ui()
@@ -2381,7 +2424,7 @@ class MacroToggleHUD:
         """Thread-safe HUD sync when settings are changed remotely from Discord."""
         def _apply() -> None:
             self.mission_mode = mission_mode
-            self.mission_var.set(MISSION_MODE_LABELS.get(mission_mode, mission_mode))
+            self._set_mission_dropdown_selection(mission_mode)
             self.auto_recruit_friends = bool(auto_recruit_friends)
             self.recruit_mode = recruit_mode if recruit_mode in ("smart", "manual") else "smart"
             self.target_level = target_level
@@ -2911,7 +2954,10 @@ class MacroToggleHUD:
     def _refresh_ui(self) -> None:
         runs_cap = "∞" if self.max_runs is None else str(self.max_runs)
         self.header_lbl.configure(
-            text=MISSION_MODE_LABELS.get(self.mission_mode, self.mission_mode)
+            text=self._mode_key_to_label.get(
+                self.mission_mode,
+                MISSION_MODE_LABELS.get(self.mission_mode, self.mission_mode),
+            )
         )
         self.error_lbl.configure(text=self._error_msg)
         self._refresh_subtarget_row()

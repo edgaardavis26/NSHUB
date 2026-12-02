@@ -43,6 +43,8 @@ DEFAULT_MISSION_XP: dict[str, int] = {
     "fierce_cats": 18950,
     "turkey_pumpkin": 15000,
     "eudemon_garden": 0,
+    "hunting_house": 0,
+    "daily_tp_routine": 0,
 }
 
 DEFAULT_MISSION_GOLD: dict[str, int] = {
@@ -52,7 +54,32 @@ DEFAULT_MISSION_GOLD: dict[str, int] = {
     "fierce_cats": 3000,
     "turkey_pumpkin": 0,
     "eudemon_garden": 0,
+    "hunting_house": 0,
+    "daily_tp_routine": 0,
 }
+
+
+def resolve_default_mission_rewards(
+    mission_mode: str,
+    base_dir: Path | None = None,
+) -> tuple[int, int]:
+    """Return baseline (xp, gold) for built-in or catalog (`cat_*`) mission keys."""
+    mode = str(mission_mode or "").strip()
+    if mode in DEFAULT_MISSION_XP or mode in DEFAULT_MISSION_GOLD:
+        return (
+            int(DEFAULT_MISSION_XP.get(mode, 15000)),
+            int(DEFAULT_MISSION_GOLD.get(mode, 0)),
+        )
+    if mode.startswith(("cat_", "msn")):
+        try:
+            from bot.game_catalog import get_catalog_mission_by_key
+
+            cm = get_catalog_mission_by_key(base_dir, mode)
+            if cm is not None:
+                return (max(0, int(cm.xp)), max(0, int(cm.gold)))
+        except Exception:
+            pass
+    return (15000, 0)
 
 KNOWN_FRIEND_PRESETS: tuple[str, ...] = (
     "Wyz, emdiphi",
@@ -902,10 +929,12 @@ class MissionProgressTracker:
         mission_mode: str = "turkey_pumpkin",
         target_level: int | None = None,
         clock: Callable[[], float] = time.monotonic,
+        base_dir: Path | None = None,
     ) -> None:
         self.mission_mode = mission_mode
         self.target_level = target_level
         self._clock = clock
+        self._base_dir = base_dir
         self.session_started_at: float = float(clock())
         self.run_durations: list[float] = []
         self.xp_gains: list[int] = []
@@ -953,8 +982,9 @@ class MissionProgressTracker:
     ) -> None:
         mode = mission_mode or self.mission_mode
         self.runs_completed += 1
-        xp_gain = self.xp_gains[-1] if self.xp_gains else int(DEFAULT_MISSION_XP.get(mode, 15000))
-        gold_gain = int(DEFAULT_MISSION_GOLD.get(mode, 0))
+        def_xp, def_gold = resolve_default_mission_rewards(mode, self._base_dir)
+        xp_gain = self.xp_gains[-1] if self.xp_gains else int(def_xp)
+        gold_gain = int(def_gold)
         self.total_xp_gained += max(0, int(xp_gain))
         self.total_gold_gained += gold_gain
         if duration_seconds is not None:
@@ -998,12 +1028,13 @@ class MissionProgressTracker:
         elapsed = max(0.0, (float(self._clock()) if now is None else float(now)) - self.session_started_at)
         last_dur = self.run_durations[-1] if self.run_durations else None
         avg_dur = (sum(self.run_durations) / len(self.run_durations)) if self.run_durations else None
+        def_xp, def_gold = resolve_default_mission_rewards(self.mission_mode, self._base_dir)
         avg_xp = (
             (sum(self.xp_gains) / len(self.xp_gains))
             if self.xp_gains
-            else float(DEFAULT_MISSION_XP.get(self.mission_mode, 15000))
+            else float(def_xp)
         )
-        avg_gold = float(DEFAULT_MISSION_GOLD.get(self.mission_mode, 0))
+        avg_gold = float(def_gold)
 
         xp_per_min: float | None = None
         xp_per_hr: float | None = None

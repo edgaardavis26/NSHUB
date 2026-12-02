@@ -12,8 +12,35 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from typing import Sequence
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def build_restart_argv(argv: Sequence[str], *, was_active: bool) -> list[str]:
+    """Build argv for post-update restart, auto-resuming ON when macro was active."""
+    items = list(argv)
+    if not was_active:
+        return items
+    out: list[str] = []
+    skip_next = False
+    for idx, arg in enumerate(items):
+        if skip_next:
+            skip_next = False
+            continue
+        if idx == 0:
+            out.append(arg)
+            continue
+        if arg == "--start-paused":
+            continue
+        if arg == "--countdown":
+            skip_next = True
+            continue
+        if arg.startswith("--countdown="):
+            continue
+        out.append(arg)
+    out.extend(["--countdown", "0"])
+    return out
 _STARTED_HEADLESS_STDIO = (
     sys.stderr is None
     or sys.stdout is None
@@ -371,6 +398,13 @@ def main(argv: list[str] | None = None) -> int:
     use_cdp = config.input_mode == "browser_cdp"
     monitor_items = list_monitor_choices()
     monitor_choices = [(idx, label) for idx, _mon, label in monitor_items]
+    if config.browser_monitor_index is not None and not (0 <= config.browser_monitor_index < len(monitor_items)):
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Monitor index %s tidak tersedia di PC ini (%d monitor terdeteksi) — reset ke pemilihan otomatis.",
+            config.browser_monitor_index,
+            len(monitor_items),
+        )
+        config.browser_monitor_index = None
     target_mon = (
         pick_target_monitor(config.browser_prefer_monitor, config.browser_monitor_index)
         if use_cdp
@@ -822,26 +856,48 @@ def main(argv: list[str] | None = None) -> int:
             logging.getLogger("ninjasaga_boss_macro").info("Auto-Shutdown PC dibatalkan melalui HUD.")
         return ok
 
+    remote_bot: DiscordRemoteBot | None = None
+    hud: MacroToggleHUD | None = None
+
     def _on_restart_app() -> None:
-        logging.getLogger("ninjasaga_boss_macro").info("Memulai ulang aplikasi setelah update GitHub...")
+        was_active = bool(controller.is_active)
+        logging.getLogger("ninjasaga_boss_macro").info(
+            "Memulai ulang aplikasi setelah update GitHub (auto_resume=%s)...",
+            "ON" if was_active else "OFF",
+        )
         controller.request_stop(source="HUD Update")
+        if remote_bot is not None:
+            try:
+                remote_bot.stop()
+            except Exception:
+                pass
+        try:
+            hotkey_listener.stop()
+        except Exception:
+            pass
         if use_cdp and cdp_session is not None:
             try:
                 cdp_session.close()
             except Exception:
                 pass
+        if hud is not None:
+            try:
+                hud.root.after(0, hud.close)
+            except Exception:
+                pass
+        time.sleep(0.25)
         try:
+            restart_argv = build_restart_argv(sys.argv, was_active=was_active)
             popen_kwargs: dict[str, object] = {"cwd": str(BASE_DIR)}
             if os.name == "nt":
                 popen_kwargs["creationflags"] = (
                     getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
                     | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
                 )
-            subprocess.Popen([sys.executable, *sys.argv], **popen_kwargs)
+            subprocess.Popen([sys.executable, *restart_argv], **popen_kwargs)
         except Exception as exc:
             logging.getLogger("ninjasaga_boss_macro").warning("Gagal restart otomatis: %s", exc)
 
-    remote_bot: DiscordRemoteBot | None = None
     active_runner_box: dict[str, BossMissionRunner | None] = {"runner": None}
 
     def _on_select_thanksgiving_enemy(enemy_key: str) -> None:
@@ -1076,7 +1132,6 @@ def main(argv: list[str] | None = None) -> int:
         return annotated, info
 
     custom_missions_list = load_custom_missions(BASE_DIR)
-    hud: MacroToggleHUD | None = None
     if not args.no_hud:
         hud_pos = "+24+120"
         if use_cdp and target_mon is not None:

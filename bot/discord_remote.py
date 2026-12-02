@@ -35,6 +35,7 @@ from bot.config import (
 )
 from bot.discord_hud_card import render_nshub_hud_card_bgr
 from bot.discord_notify import _encode_jpeg
+from bot.game_catalog import get_catalog_mission_by_key, resolve_mission_label
 from bot.power import abort_pc_shutdown, schedule_pc_shutdown
 from bot.progress import format_duration_short
 
@@ -228,10 +229,16 @@ _MISSION_ALIASES: dict[str, str] = {
     "labu": "turkey_pumpkin",
     "eudemon": "eudemon_garden",
     "eudemon_garden": "eudemon_garden",
+    "eg": "eudemon_garden",
     "hunting": "hunting_house",
     "hunting_house": "hunting_house",
     "hh": "hunting_house",
     "sweep": "hunting_house",
+    "tp": "daily_tp_routine",
+    "tp_routine": "daily_tp_routine",
+    "daily_tp": "daily_tp_routine",
+    "daily_tp_routine": "daily_tp_routine",
+    "tproutine": "daily_tp_routine",
 }
 
 
@@ -520,7 +527,7 @@ class DiscordRemoteBot:
             {
                 "name": "Kontrol Aktif (NSHUB)",
                 "value": (
-                    f"**Misi:** {MISSION_MODE_LABELS.get(self.config.mission_mode, self.config.mission_mode)} ({sub_desc})\n"
+                    f"**Misi:** {resolve_mission_label(self.base_dir, self.config.mission_mode, self.config.mission_name)} ({sub_desc})\n"
                     f"**Recruit:** `{rec_state} ({rec_mode})` | **Attack:** `{atk_mode}` (`{atk_detail}`)\n"
                     f"**Otomasi:** Login `{'ON' if self.config.auto_login_enabled else 'OFF'}` · "
                     f"Crop `{'ON' if self.config.auto_crop_game_area else 'OFF'}` · "
@@ -627,6 +634,19 @@ class DiscordRemoteBot:
                 }
                 for k in MISSION_MODES
             ]
+            if self.config.mission_mode not in MISSION_MODES:
+                active_lbl = resolve_mission_label(
+                    self.base_dir,
+                    self.config.mission_mode,
+                    self.config.mission_name,
+                )
+                mission_options.append(
+                    {
+                        "label": active_lbl[:100],
+                        "value": self.config.mission_mode[:100],
+                        "default": True,
+                    }
+                )
 
             if self.config.mission_mode == "turkey_pumpkin":
                 cur_tg = normalize_thanksgiving_enemy(self.config.thanksgiving_enemy)
@@ -784,9 +804,9 @@ class DiscordRemoteBot:
             if self._panel_tab == "live":
                 self._panel_tab = "utama"
             notice = "Panel NSHUB diperbarui."
-        elif cid == "nshub_mission" and val in MISSION_MODE_LABELS:
+        elif cid == "nshub_mission" and (val in MISSION_MODE_LABELS or val.startswith(("cat_", "custom_"))):
             self.config.mission_mode = val
-            self.config.mission_name = MISSION_MODE_LABELS[val]
+            self.config.mission_name = resolve_mission_label(self.base_dir, val, self.config.mission_name)
             self.on_config_changed()
             notice = f"Misi aktif diubah ke **{self.config.mission_name}**."
         elif cid == "nshub_cycle_attack":
@@ -1021,18 +1041,31 @@ class DiscordRemoteBot:
             if not args:
                 return RemoteCommandResult(
                     title="ℹ️ Pilih Misi",
-                    description="Contoh: `!mission blacksmith`, `!mission assassins`, `!mission rock`, `!mission cats`, `!mission turkey`, atau `!mission eudemon`.",
+                    description=(
+                        "Contoh: `!mission blacksmith`, `!mission assassins`, `!mission rock`, "
+                        "`!mission cats`, `!mission turkey`, `!mission eudemon`, `!mission hh`, "
+                        "`!mission tp`, atau `!mission msn170` / `cat_msn170`."
+                    ),
                     color=0x38BDF8,
                 )
-            key = _MISSION_ALIASES.get(args[0].lower())
+            raw_arg = args[0].strip()
+            low_arg = raw_arg.lower()
+            key = _MISSION_ALIASES.get(low_arg)
+            if not key:
+                if low_arg.startswith("custom_"):
+                    key = raw_arg
+                elif low_arg.startswith(("cat_", "msn")):
+                    cm = get_catalog_mission_by_key(self.base_dir, low_arg)
+                    if cm is not None:
+                        key = cm.key
             if not key:
                 return RemoteCommandResult(
                     title="❌ Nama Misi Tidak Dikenal",
-                    description="Pilihan valid: `blacksmith`, `assassins`, `rock`, `cats`, `turkey`, `eudemon`.",
+                    description="Pilihan valid: `blacksmith`, `assassins`, `rock`, `cats`, `turkey`, `eudemon`, `hunting`, `tp`, atau kode katalog seperti `msn170`.",
                     color=0xEF4444,
                 )
             self.config.mission_mode = key
-            self.config.mission_name = MISSION_MODE_LABELS[key]
+            self.config.mission_name = resolve_mission_label(self.base_dir, key, key)
             self.on_config_changed()
             return RemoteCommandResult(
                 title="🎯 Misi Diubah",

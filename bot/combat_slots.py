@@ -229,6 +229,8 @@ def locate_battle_anchor_with_scale(
     frame_bgr: np.ndarray,
     matcher: TemplateMatcher,
     templates: Mapping[str, LoadedTemplate],
+    *,
+    hint_scale: float | None = None,
 ) -> tuple[tuple[int, int, int, int], str, float] | None:
     """Locate native btn_attack anchor box with stage scale across 1.0x, paired gray, single gray & multi-scale."""
     t_atk = templates.get("btn_attack")
@@ -351,7 +353,30 @@ def locate_battle_anchor_with_scale(
             return (can_box, "single_charge_gray", 1.0)
 
     if gray_atk is not None and gray_chg is not None and half_bot is not None:
-        for scale in (1.10, 1.15, 1.20, 1.25, 0.95, 0.90, 1.30, 0.85):
+        base_scales = (
+            1.10,
+            1.15,
+            1.20,
+            1.25,
+            0.95,
+            0.90,
+            1.30,
+            0.85,
+            0.80,
+            0.75,
+            1.35,
+            1.40,
+            1.50,
+            0.70,
+            0.65,
+        )
+        scale_candidates: list[float] = []
+        if hint_scale is not None and 0.55 <= float(hint_scale) <= 1.85 and abs(float(hint_scale) - 1.0) > 0.02:
+            scale_candidates.append(round(float(hint_scale), 2))
+        for s_item in base_scales:
+            if all(abs(s_item - prev) > 0.015 for prev in scale_candidates):
+                scale_candidates.append(s_item)
+        for scale in scale_candidates:
             sw = max(24, int(round(gray_atk.shape[1] * scale)))
             sh = max(24, int(round(gray_atk.shape[0] * scale)))
             if sub_h < sh + int(round(65 * scale)) or fw < sw:
@@ -474,9 +499,15 @@ def inspect_battle_hud(
     *,
     offset_x: int = 0,
     offset_y: int = 0,
+    hint_scale: float | None = None,
 ) -> BattleHudSnapshot | None:
     """Analyze the universal Ninja Saga battle HUD (8 Basic + up to 3 Talent + HP/CP + Attack/Charge)."""
-    anchor = locate_battle_anchor_with_scale(frame_bgr, matcher, templates)
+    anchor = locate_battle_anchor_with_scale(
+        frame_bgr,
+        matcher,
+        templates,
+        hint_scale=hint_scale,
+    )
     if anchor is None:
         return None
     anchor_box, anchor_source, scale = anchor
@@ -1789,20 +1820,16 @@ def detect_character_play_button(
     header_box: tuple[int, int, int, int] | None = None,
     offset_x: int = 0,
     offset_y: int = 0,
+    prefer_anchor_fallback: bool = False,
 ) -> MatchResult | None:
     """Locate the green 'Play' button below the 6 character slots."""
-    for play_name in ("btn_play_character", "btn_char_play"):
-        t_play = templates.get(play_name)
-        if t_play is not None:
-            res = matcher.inspect(frame_bgr, t_play, offset_x=offset_x, offset_y=offset_y)
-            if res.matched and res.box is not None:
-                return res
-
     if header_box is None:
         hdr = locate_select_character_banner(
             frame_bgr, matcher, templates, offset_x=offset_x, offset_y=offset_y
         )
         header_box = hdr.box if hdr is not None else None
+
+    anchor_box: tuple[int, int, int, int] | None = None
     if header_box is not None:
         hx, hy, _, _ = header_box
         fh, fw = frame_bgr.shape[:2]
@@ -1812,13 +1839,27 @@ def detect_character_play_button(
         py = local_hy + CHAR_PLAY_FALLBACK_REL[1]
         pw, ph = CHAR_PLAY_FALLBACK_REL[2], CHAR_PLAY_FALLBACK_REL[3]
         if 0 <= px and px + pw <= fw and 0 <= py and py + ph <= fh:
-            abs_box = (px + offset_x, py + offset_y, pw, ph)
-            return MatchResult(
-                name="btn_play_character",
-                matched=True,
-                score=0.85,
-                box=abs_box,
-                center=_box_center(*abs_box),
-                reason="select_char_play_anchor",
-            )
+            anchor_box = (px + offset_x, py + offset_y, pw, ph)
+
+    if not prefer_anchor_fallback:
+        for play_name in ("btn_play_character", "btn_char_play"):
+            t_play = templates.get(play_name)
+            if t_play is not None:
+                res = matcher.inspect(frame_bgr, t_play, offset_x=offset_x, offset_y=offset_y)
+                if res.matched and res.box is not None:
+                    if anchor_box is not None and res.center is not None:
+                        ax, ay = _box_center(*anchor_box)
+                        if abs(res.center[0] - ax) > 180 or abs(res.center[1] - ay) > 100:
+                            continue
+                    return res
+
+    if anchor_box is not None:
+        return MatchResult(
+            name="btn_play_character",
+            matched=True,
+            score=0.85,
+            box=anchor_box,
+            center=_box_center(*anchor_box),
+            reason="select_char_play_anchor",
+        )
     return None

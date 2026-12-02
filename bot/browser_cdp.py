@@ -824,14 +824,22 @@ class CdpBrowserSession:
                     return
                 if self._launched_proc is not None and self._launched_proc.poll() is not None:
                     # Chrome exits immediately when an existing process already holds `profile_dir`.
-                    for cand_port in tuple(dict.fromkeys([p for p in (saved_port, self.port) if p is not None])):
-                        if self._connect_existing(port=cand_port, require_hint_match=False):
-                            self._navigate_tab_if_needed_locked()
-                            if self.maximized:
-                                target_mon = pick_target_monitor(self.prefer_monitor, self.monitor_index)
-                                self._apply_monitor_bounds_locked(target_mon, maximized=True)
-                            self._schedule_startup_scroll()
-                            return
+                    fallback_ports = tuple(
+                        dict.fromkeys([p for p in (saved_port, *range(9222, 9236)) if p is not None and p != self.port])
+                    )
+                    matched_cand = self._connect_existing(port=self.port, require_hint_match=False)
+                    if not matched_cand:
+                        for cand_port in fallback_ports:
+                            if self._connect_existing(port=cand_port, require_hint_match=True):
+                                matched_cand = True
+                                break
+                    if matched_cand:
+                        self._navigate_tab_if_needed_locked()
+                        if self.maximized:
+                            target_mon = pick_target_monitor(self.prefer_monitor, self.monitor_index)
+                            self._apply_monitor_bounds_locked(target_mon, maximized=True)
+                        self._schedule_startup_scroll()
+                        return
                     if not retried_safe_gpu:
                         retried_safe_gpu = True
                         logger.warning(
@@ -900,14 +908,30 @@ class CdpBrowserSession:
             "(() => {"
             " const vw = window.innerWidth || 0, vh = window.innerHeight || 0;"
             " const dpr = window.devicePixelRatio || 1;"
-            " let sw = 0, sl = 0, st = 0, sh = 0, area = 0;"
-            " for (const el of document.querySelectorAll('canvas, ruffle-player, embed, object')) {"
+            " let sw = 0, sl = 0, st = 0, sh = 0, bestScore = -1;"
+            " const checkEl = (el, offX, offY, tier) => {"
+            "  if (!el || !el.getBoundingClientRect) return;"
             "  const r = el.getBoundingClientRect();"
-            "  if (r.width >= 300 && r.height >= 200 && (r.width * r.height) > area) {"
-            "   area = r.width * r.height;"
-            "   sw = r.width; sl = r.left; st = r.top; sh = r.height;"
+            "  if (r.width >= 300 && r.height >= 200) {"
+            "   const ar = r.width / Math.max(1, r.height);"
+            "   const tierBonus = (tier || 0) * 50000000;"
+            "   const fitBonus = (ar >= 0.85 && ar <= 1.90) ? 10000000 : 0;"
+            "   const sc = tierBonus + fitBonus + (r.width * r.height);"
+            "   if (sc > bestScore) { bestScore = sc; sw = r.width; sl = r.left + offX; st = r.top + offY; sh = r.height; }"
             "  }"
-            " }"
+            " };"
+            " const scanDoc = (doc, offX, offY) => {"
+            "  if (!doc || !doc.querySelectorAll) return;"
+            "  for (const el of doc.querySelectorAll('canvas, ruffle-player, embed, object')) {"
+            "   checkEl(el, offX, offY, 2);"
+            "   try { if (el.shadowRoot) { for (const sub of el.shadowRoot.querySelectorAll('canvas')) checkEl(sub, offX, offY, 2); } } catch (e) {}"
+            "  }"
+            "  for (const ifr of doc.querySelectorAll('iframe')) {"
+            "   checkEl(ifr, offX, offY, 1);"
+            "   try { if (ifr.contentDocument) { const ir = ifr.getBoundingClientRect(); scanDoc(ifr.contentDocument, offX + ir.left, offY + ir.top); } } catch (e) {}"
+            "  }"
+            " };"
+            " scanDoc(document, 0, 0);"
             " return [vw, vh, dpr, sw, sl, st, sh];"
             "})()"
         )
@@ -935,7 +959,10 @@ class CdpBrowserSession:
                     dpr_val = float(vals[2]) if len(vals) >= 3 else 1.0
                     eff_sx = raw_sx if abs(raw_sx - 1.0) > 0.015 else dpr_val
                     if stage_w >= 300.0:
-                        stage_px = stage_w * max(0.5, eff_sx)
+                        eff_stage_w = stage_w
+                        if stage_h >= 200.0 and (stage_w / stage_h) > 1.85:
+                            eff_stage_w = min(stage_w, stage_h * (960.0 / 550.0))
+                        stage_px = eff_stage_w * max(0.5, eff_sx)
                         uni = float(self.canonical_stage_width) / max(1.0, stage_px)
                         uni = max(0.45, min(2.0, uni))
                         norm_x = uni
@@ -1597,15 +1624,28 @@ class CdpBrowserSession:
             " const vw = window.innerWidth || 0, vh = window.innerHeight || 0;"
             " const sx = window.scrollX || window.pageXOffset || 0;"
             " const sy = window.scrollY || window.pageYOffset || 0;"
-            " const els = document.querySelectorAll('canvas, ruffle-player, embed, object, iframe');"
-            " let best = null, bestArea = 0;"
-            " for (const el of els) {"
+            " let best = null, bestScore = -1;"
+            " const checkEl = (el, offX, offY, tier) => {"
+            "  if (!el || !el.getBoundingClientRect) return;"
             "  const r = el.getBoundingClientRect();"
             "  if (r.width >= 400 && r.height >= 300) {"
-            "   const a = r.width * r.height;"
-            "   if (a > bestArea) { bestArea = a; best = r; }"
+            "   const ar = r.width / Math.max(1, r.height);"
+            "   const tierBonus = (tier || 0) * 50000000;"
+            "   const fitBonus = (ar >= 0.85 && ar <= 1.90) ? 10000000 : 0;"
+            "   const sc = tierBonus + fitBonus + (r.width * r.height);"
+            "   if (sc > bestScore) { bestScore = sc; best = {left: r.left + offX, top: r.top + offY, width: r.width, height: r.height}; }"
             "  }"
-            " }"
+            " };"
+            " const scanDoc = (doc, offX, offY) => {"
+            "  if (!doc || !doc.querySelectorAll) return;"
+            "  for (const el of doc.querySelectorAll('canvas, ruffle-player, embed, object, iframe')) {"
+            "   const isIfr = el.tagName === 'IFRAME';"
+            "   checkEl(el, offX, offY, isIfr ? 1 : 2);"
+            "   try { if (el.shadowRoot) { for (const sub of el.shadowRoot.querySelectorAll('canvas')) checkEl(sub, offX, offY, 2); } } catch (e) {}"
+            "   try { if (isIfr && el.contentDocument) { const ir = el.getBoundingClientRect(); scanDoc(el.contentDocument, offX + ir.left, offY + ir.top); } } catch (e) {}"
+            "  }"
+            " };"
+            " scanDoc(document, 0, 0);"
             " return best ? [vw, vh, best.left, best.top, best.width, best.height, sx, sy] : null;"
             "})()"
         )
@@ -1729,7 +1769,7 @@ class CdpBrowserSession:
                 "Page.captureScreenshot",
                 {
                     "format": "jpeg",
-                    "quality": 70,
+                    "quality": 88,
                     "fromSurface": True,
                     "clip": {"x": cx + scroll_x, "y": cy + scroll_y, "width": cw, "height": ch, "scale": 1},
                 },
@@ -1771,7 +1811,7 @@ class CdpBrowserSession:
                 int(round(cy * self._scale_y)),
             )
 
-        shot = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 70, "fromSurface": True})
+        shot = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 88, "fromSurface": True})
         raw = base64.b64decode(shot["data"])
         arr = np.frombuffer(raw, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)

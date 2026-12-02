@@ -8,16 +8,20 @@ self-healing persisted safely per machine in `nshub_scene_graph.json`.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
+import socket
+import sys
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
 
 from bot.village_popups import estimate_village_canvas_bounds
+from bot.vision import is_valid_local_template_override
 
 SCENE_GRAPH_FILENAME = "nshub_scene_graph.json"
 TEMPLATES_LOCAL_DIRNAME = "templates_local"
@@ -36,7 +40,15 @@ _UNSAFE_RECOVERY_EXACT: frozenset[str] = frozenset(
         "btn_charge",
         "btn_dodge",
         "btn_class_sensor",
+        "btn_class_offense",
         "btn_jutsu_purple",
+        "btn_win_close",
+        "post_mission_share_close",
+        "village_popup_close_x",
+        "btn_jutsu_close",
+        "btn_mission_back",
+        "card_click_start",
+        "card_click_card",
     }
 )
 
@@ -45,7 +57,7 @@ def _is_safe_recovery_action(action_name: str) -> bool:
     low = str(action_name or "").strip().lower()
     if not low or low in _UNSAFE_RECOVERY_EXACT:
         return False
-    if low.startswith(("slot_", "btn_jutsu_", "enemy_", "popup_")):
+    if low.startswith(("slot_", "btn_jutsu_", "enemy_", "popup_", "seal_", "card_", "village_popup_close")):
         return False
     return True
 
@@ -111,6 +123,29 @@ def compute_scene_fingerprint(
     return SceneFingerprint(scene_type=norm_type, dhash_hex=dhash_hex, color_sig=color_sig)
 
 
+def compute_pc_fingerprint(
+    monitors: Sequence[Any] | None = None,
+    browser_hint: str = "",
+) -> str:
+    """Compute a short deterministic machine fingerprint (hostname + OS + monitors + mode)."""
+    try:
+        host = socket.gethostname().strip().lower()
+    except Exception:
+        host = "unknown"
+    mon_desc = ""
+    if monitors:
+        dims: list[tuple[int, int]] = []
+        for m in monitors:
+            w = getattr(m, "width", None)
+            h = getattr(m, "height", None)
+            if w is not None and h is not None:
+                dims.append((int(w), int(h)))
+        dims.sort()
+        mon_desc = ",".join(f"{w}x{h}" for w, h in dims)
+    raw = f"{host}|{sys.platform}|{mon_desc}|{str(browser_hint or '').strip().lower()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
 class ActiveSceneEngine:
     """Persistent scene clusterer, click transition graph, mission classifier & template auto-healer."""
 
@@ -124,6 +159,7 @@ class ActiveSceneEngine:
             "last_stage_w": 0,
             "last_stage_h": 0,
             "detected_scale": 1.0,
+            "pc_fingerprint": "",
         }
         self._pending_click: dict[str, Any] | None = None
         self._last_healed_live: tuple[str, np.ndarray] | None = None
@@ -234,31 +270,83 @@ class ActiveSceneEngine:
         if changed:
             self._mark_dirty()
 
+    def ensure_pc_environment(self, pc_fingerprint: str) -> bool:
+        """Detect PC switch and reset PC-specific calibration/healed templates cleanly.
+
+        Returns True when a previous different PC fingerprint was replaced.
+        """
+        fp = str(pc_fingerprint or "").strip()
+        if not fp:
+            return False
+        prev = str(self.pc_calibration.get("pc_fingerprint") or "").strip()
+        if not prev:
+            self.pc_calibration["pc_fingerprint"] = fp
+            self._mark_dirty()
+            return False
+        if prev != fp:
+            self.pc_calibration["last_stage_w"] = 0
+            self.pc_calibration["last_stage_h"] = 0
+            self.pc_calibration["detected_scale"] = 1.0
+            self.pc_calibration["pc_fingerprint"] = fp
+            self.healed_templates.clear()
+            if self.base_dir is not None:
+                local_dir = self.base_dir / TEMPLATES_LOCAL_DIRNAME
+                if local_dir.is_dir():
+                    for stale_png in local_dir.glob("*.png"):
+                        try:
+                            stale_png.unlink()
+                        except OSError:
+                            pass
+            self._mark_dirty(flush_now=True)
+            return True
+        return False
+
     def pop_last_healed_template(self) -> tuple[str, np.ndarray] | None:
         """Consume and return the most recent confirmed local self-healed template crop, if any."""
         item = self._last_healed_live
         self._last_healed_live = None
         return item
 
-    def _save_healed_template(self, tmpl_name: str, crop_bgr: np.ndarray) -> bool:
+    def _save_healed_template(
+        self,
+        tmpl_name: str,
+        crop_bgr: np.ndarray,
+        *,
+        canonical_size: tuple[int, int] | None = None,
+    ) -> np.ndarray | None:
         if self.base_dir is None or crop_bgr is None or crop_bgr.size == 0:
-            return False
+            return None
         if tmpl_name.startswith(SELF_HEAL_EXCLUDED_PREFIXES):
-            return False
+            return None
+        norm_crop = crop_bgr
+        if canonical_size is not None and len(canonical_size) == 2:
+            cw, ch = int(canonical_size[0]), int(canonical_size[1])
+            if cw >= 8 and ch >= 8 and norm_crop.shape[:2] != (ch, cw):
+                interp = (
+                    cv2.INTER_AREA
+                    if (cw < norm_crop.shape[1] or ch < norm_crop.shape[0])
+                    else cv2.INTER_CUBIC
+                )
+                norm_crop = cv2.resize(norm_crop, (cw, ch), interpolation=interp)
+        orig_path = self.base_dir / "templates" / f"{tmpl_name}.png"
+        if orig_path.is_file():
+            orig_raw = cv2.imread(str(orig_path), cv2.IMREAD_UNCHANGED)
+            if orig_raw is not None and not is_valid_local_template_override(norm_crop, orig_raw):
+                return None
         local_dir = self.base_dir / TEMPLATES_LOCAL_DIRNAME
         try:
             local_dir.mkdir(parents=True, exist_ok=True)
             out_path = local_dir / f"{tmpl_name}.png"
             tmp_path = local_dir / f"{tmpl_name}.tmp.png"
-            if not cv2.imwrite(str(tmp_path), crop_bgr):
-                return False
+            if not cv2.imwrite(str(tmp_path), norm_crop):
+                return None
             os.replace(tmp_path, out_path)
             if tmpl_name not in self.healed_templates:
                 self.healed_templates.append(tmpl_name)
             self._mark_dirty(flush_now=True)
-            return True
+            return norm_crop
         except OSError:
-            return False
+            return None
 
     def _match_or_create_cluster(
         self,
@@ -487,11 +575,18 @@ class ActiveSceneEngine:
                 3,
             )
             heal = pending.get("heal_candidate")
-            if isinstance(heal, tuple) and len(heal) == 2:
-                tmpl_name, crop_bgr = heal
+            if isinstance(heal, tuple) and len(heal) in (2, 3):
+                tmpl_name = heal[0]
+                crop_bgr = heal[1]
+                can_size = heal[2] if len(heal) == 3 else None
                 if isinstance(tmpl_name, str) and isinstance(crop_bgr, np.ndarray):
-                    if self._save_healed_template(tmpl_name, crop_bgr):
-                        self._last_healed_live = (tmpl_name, crop_bgr)
+                    saved_crop = self._save_healed_template(
+                        tmpl_name,
+                        crop_bgr,
+                        canonical_size=can_size,
+                    )
+                    if saved_crop is not None:
+                        self._last_healed_live = (tmpl_name, saved_crop)
         else:
             entry["dead_clicks"] = int(entry.get("dead_clicks", 0)) + 1
 
@@ -506,7 +601,7 @@ class ActiveSceneEngine:
         stage_rect: tuple[int, int, int, int],
         mission_mode: str = "",
         now: float | None = None,
-        heal_candidate: tuple[str, np.ndarray] | None = None,
+        heal_candidate: tuple[str, np.ndarray] | tuple[str, np.ndarray, tuple[int, int]] | None = None,
     ) -> None:
         """Record an executed click with stage-normalized relative coordinates for transition verification."""
         if not scene_fp.cluster_id or not action_name:

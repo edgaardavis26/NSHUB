@@ -812,6 +812,38 @@ def get_catalog_mission_by_key(base_dir: Path | None, key: str) -> CatalogMissio
     return None
 
 
+def resolve_mission_label(
+    base_dir: Path | None,
+    mission_mode: str,
+    fallback: str | None = None,
+) -> str:
+    """Resolve any built-in, catalog (`cat_*`/`msn*`), or custom (`custom_*`) key to its UI label."""
+    key = str(mission_mode or "").strip()
+    if not key:
+        return str(fallback or "")
+    try:
+        from bot.config import MISSION_MODE_LABELS
+
+        if key in MISSION_MODE_LABELS:
+            return MISSION_MODE_LABELS[key]
+    except Exception:
+        pass
+    if key.startswith(("cat_", "msn")):
+        cm = get_catalog_mission_by_key(base_dir, key)
+        if cm is not None:
+            return cm.dropdown_label
+    if key.startswith("custom_") and base_dir is not None:
+        try:
+            from bot.custom_missions import load_custom_missions
+
+            for spec in load_custom_missions(base_dir):
+                if spec.key == key:
+                    return spec.label
+        except Exception:
+            pass
+    return str(fallback or key)
+
+
 def get_skill_info(skill_id: str | int, base_dir: Path | None = None) -> dict[str, Any] | None:
     """Return full official catalog metadata (name, cp, cooldown, damage, effect_type, etc.) for a skill ID."""
     raw = str(skill_id or "").strip()

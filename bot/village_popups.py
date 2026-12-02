@@ -23,6 +23,34 @@ class VillagePopupAction:
     box: tuple[int, int, int, int]
 
 
+def _trim_uniform_pillarbox(
+    frame_bgr: np.ndarray,
+    rect: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    """Trim uniform left/right pillarbox margins inside a wide outer player wrapper."""
+    rx0, ry0, rw, rh = rect
+    if frame_bgr is None or frame_bgr.ndim != 3 or rw < 960 or rh < 200:
+        return rect
+    if (rw / float(max(1, rh))) <= 1.55:
+        return rect
+    roi = frame_bgr[ry0 : ry0 + rh, rx0 : rx0 + rw]
+    if roi.shape[0] < 100 or roi.shape[1] < 960:
+        return rect
+    col_std = roi.std(axis=0).mean(axis=1)
+    col_mean = roi.mean(axis=0)
+    border_mean = 0.5 * (col_mean[:8].mean(axis=0) + col_mean[-8:].mean(axis=0))
+    color_diff = np.abs(col_mean - border_mean).mean(axis=1)
+    active = np.where((col_std >= 14.0) | (color_diff >= 18.0))[0]
+    if len(active) < 600:
+        return rect
+    tx0 = max(0, int(active[0]) - 2)
+    tx1 = min(rw, int(active[-1]) + 3)
+    tw = tx1 - tx0
+    if tw >= 600 and tw <= (rw - 60) and 1.05 <= (tw / float(rh)) <= 1.85:
+        return (rx0 + tx0, ry0, tw, rh)
+    return rect
+
+
 def estimate_village_canvas_bounds(
     frame_bgr: np.ndarray,
     *,
@@ -40,6 +68,8 @@ def estimate_village_canvas_bounds(
             cy0 = max(0, min(fh - 100, sy0))
             cw = min(fw - cx0, max(300, sw))
             ch = min(fh - cy0, max(200, sh))
+            if (cw / float(max(1, ch))) > 1.85:
+                return _trim_uniform_pillarbox(frame_bgr, (cx0, cy0, cw, ch))
             return (cx0, cy0, cw, ch)
     # Canonical 960x780 stage anchor coordinates from live Ninja Saga captures:
     # hud_cp_icon center ~= (81, 47), team_badge center ~= (291, 20), btn_recruit y ~= 727
@@ -98,6 +128,9 @@ def estimate_village_canvas_bounds(
             if margin_std < 28.0 and margin_std + 4.0 < center_std:
                 ch = min(fh, 780)
                 return (margin, 0, 960, ch)
+
+    if fw >= 1100 and fh >= 400 and (fw / float(fh)) > 1.55:
+        return _trim_uniform_pillarbox(frame_bgr, (0, 0, fw, fh))
 
     return (0, 0, fw, fh)
 

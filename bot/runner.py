@@ -25,6 +25,7 @@ from bot.card_minigame import (
     SpeedMatchingSolver,
     _detect_pair_grid_origin,
     detect_scroll_card_board,
+    is_pair_card_board_visible,
 )
 from bot.seal_minigame import (
     KekkaiSealSolver,
@@ -50,9 +51,19 @@ from bot.autopilot import CareerAutopilot, DailyChainScheduler, FleetScheduler
 from bot.debug_bundle import export_debug_bundle as build_debug_zip_bundle
 from bot.hive_sync import merge_community_hive_brain
 from bot.performance_engine import PerformanceWatchdog
-from bot.scene_engine import ActiveSceneEngine, SceneFingerprint
+from bot.scene_engine import ActiveSceneEngine, SceneFingerprint, compute_pc_fingerprint
 from bot.shadow_teacher import ShadowTeacher
 from bot.custom_missions import CustomMissionSpec, load_custom_missions
+from bot.mission_ocr import (
+    compute_confirm_modal_title_box,
+    compute_mission_list_row_title_boxes,
+    extract_clean_mission_title_name,
+    is_mission_title_match,
+    match_mission_row_by_title,
+    normalize_mission_title,
+    ocr_title_crops_batch,
+    preprocess_outlined_title_crop,
+)
 from bot.game_catalog import (
     get_catalog_mission_by_key,
     resolve_skill_name_to_slot,
@@ -243,6 +254,12 @@ _CROSS_PC_NAV_TEMPLATES: frozenset[str] = frozenset(
         "btn_event_turkey",
         "btn_eudemon_garden",
         "btn_hunting_house",
+        "banner_click_continue",
+        "mission_victory_banner",
+        "popup_mission_success",
+        "btn_recruit",
+        "hud_cp_icon",
+        "level_up_banner",
     }
 )
 
@@ -483,6 +500,7 @@ class BossMissionRunner:
         self._last_known_team_count: int | None = None
         self._smart_retry_count: int = 0
         self.battle_turn_count: int = 0
+        self._offense_class_used_this_battle: bool = False
         self._turn_counted_this_turn: bool = False
         self._cached_combat_script: tuple[str, float, ParsedCombatScript] | None = None
         self._last_page_flip_thumb: np.ndarray | None = None
@@ -493,6 +511,11 @@ class BossMissionRunner:
         self._mission_other_tab_retries: int = 0
         self._last_grade_a_box: tuple[int, int, int, int] | None = None
         self._mission_grade_anchor_box: tuple[int, int, int, int] | None = None
+        self._title_scan_last_thumb: np.ndarray | None = None
+        self._title_scan_same_page_flips: int = 0
+        self._title_scan_cached_texts: tuple[str, ...] | None = None
+        self._title_scan_single_page_misses: int = 0
+        self._confirm_wrong_title_backs: int = 0
         self.scroll_card_solver = ScrollCardSequenceSolver()
         self.pair_card_solver = MemoryPairGridSolver()
         self.speed_match_solver = SpeedMatchingSolver()
@@ -525,8 +548,25 @@ class BossMissionRunner:
         self._multiscale_tmpl_cache: dict[tuple[str, float], LoadedTemplate] = {}
         self._cross_pc_scale: float | None = None
         self._last_scale_probe_at: float = -10.0
+        self._last_auto_recal_at: float = -100.0
         self._last_scale_matched: dict[str, tuple[float, np.ndarray]] = {}
         self.scene_engine = ActiveSceneEngine(self.base_dir)
+        try:
+            from bot.browser_cdp import get_monitors
+
+            _mons = get_monitors()
+        except Exception:
+            _mons = None
+        pc_fp = compute_pc_fingerprint(_mons, browser_hint=self.config.input_mode)
+        if self.scene_engine.ensure_pc_environment(pc_fp):
+            logger.info(
+                "Lingkungan PC baru terdeteksi (%s) — kalibrasi skala & healed template di-reset otomatis.",
+                pc_fp,
+            )
+        else:
+            persisted_sc = float(self.scene_engine.pc_calibration.get("detected_scale", 1.0) or 1.0)
+            if 0.55 <= persisted_sc <= 1.85 and abs(persisted_sc - 1.0) > 0.02:
+                self._cross_pc_scale = round(persisted_sc, 2)
         self.perf_watchdog = PerformanceWatchdog()
         self.autopilot = CareerAutopilot()
         self.daily_chain = DailyChainScheduler()
@@ -580,8 +620,12 @@ class BossMissionRunner:
             if res is None or not res.matched:
                 continue
             tname = key[0]
-            if tname in ("btn_mission_success_ok", "btn_mission_victory_ok", "btn_win_close", "mission_success_banner", "popup_mission_success", "mission_victory_banner"):
+            if tname in ("btn_mission_success_ok", "btn_mission_victory_ok", "mission_success_banner", "popup_mission_success", "mission_victory_banner"):
                 return "victory"
+            if tname in ("eudemon_garden_header", "btn_eudemon_garden", "btn_eudemon_page_next", "btn_eudemon_battle"):
+                return "hunting_menu"
+            if tname in ("btn_battle_orange", "btn_battle_green"):
+                return "event_menu"
             if tname == "btn_mission_confirm_ok":
                 return "confirm_modal"
             if tname == "btn_mission_next_page":
@@ -957,31 +1001,57 @@ class BossMissionRunner:
             if (now_t - self._last_scale_probe_at) < 1.2:
                 return None
             self._last_scale_probe_at = now_t
-            probe_scales = (0.90, 1.10, 0.85, 1.15, 0.80, 1.25)
+            candidates: list[float] = []
+            try:
+                _, _, sw, _ = self._get_stage_rect(frame)
+                est = round(float(sw) / 960.0, 2)
+                if 0.58 <= est <= 1.80 and abs(est - 1.0) > 0.03:
+                    candidates.append(est)
+            except Exception:
+                pass
+            for s_item in (0.95, 1.05, 0.90, 1.10, 0.85, 1.15, 0.80, 1.25, 0.75, 1.33, 0.70, 1.40, 0.65, 1.50):
+                if all(abs(s_item - prev) > 0.015 for prev in candidates):
+                    candidates.append(s_item)
+            probe_scales = tuple(candidates)
 
-        min_hit = max(0.82, tmpl.spec.threshold)
+        probing_new_scale = self._cross_pc_scale is None or abs(self._cross_pc_scale - 1.0) <= 0.02
+        min_hit = max(0.84, tmpl.spec.threshold) if probing_new_scale else max(0.78, tmpl.spec.threshold - 0.03)
+        best_sc: float | None = None
+        best_cand: MatchResult | None = None
         for sc in probe_scales:
             cand = self._inspect_multiscale(name, frame, offset_x, offset_y, scales=(sc,))
-            if cand is not None and cand.matched and cand.score >= min_hit and cand.box is not None:
-                if self._cross_pc_scale != sc:
-                    self._cross_pc_scale = sc
-                    self.scene_engine.update_pc_calibration(detected_scale=sc)
-                    logger.info(
-                        "Auto-kalibrasi skala lintas PC: memakai skala %.2fx (terdeteksi dari %s skor=%.2f)",
-                        sc,
-                        name,
-                        cand.score,
-                    )
-                bx, by, bw, bh = cand.box
-                lx0 = max(0, bx - offset_x)
-                ly0 = max(0, by - offset_y)
-                lx1 = min(frame.shape[1], lx0 + bw)
-                ly1 = min(frame.shape[0], ly0 + bh)
-                if (lx1 - lx0) >= 12 and (ly1 - ly0) >= 12:
-                    crop = frame[ly0:ly1, lx0:lx1]
-                    if float(crop.std()) >= 16.0:
-                        self._last_scale_matched[name] = (sc, crop.copy())
-                return cand
+            if (
+                cand is not None
+                and cand.matched
+                and cand.score >= min_hit
+                and cand.box is not None
+                and (not probing_new_scale or cand.reason == "ok")
+            ):
+                if best_cand is None or cand.score > best_cand.score:
+                    best_sc = sc
+                    best_cand = cand
+                if cand.score >= 0.93:
+                    break
+        if best_cand is not None and best_sc is not None and best_cand.box is not None:
+            if self._cross_pc_scale != best_sc:
+                self._cross_pc_scale = best_sc
+                self.scene_engine.update_pc_calibration(detected_scale=best_sc)
+                logger.info(
+                    "Auto-kalibrasi skala lintas PC: memakai skala %.2fx (terdeteksi dari %s skor=%.2f)",
+                    best_sc,
+                    name,
+                    best_cand.score,
+                )
+            bx, by, bw, bh = best_cand.box
+            lx0 = max(0, bx - offset_x)
+            ly0 = max(0, by - offset_y)
+            lx1 = min(frame.shape[1], lx0 + bw)
+            ly1 = min(frame.shape[0], ly0 + bh)
+            if (lx1 - lx0) >= 12 and (ly1 - ly0) >= 12:
+                crop = frame[ly0:ly1, lx0:lx1]
+                if float(crop.std()) >= 16.0:
+                    self._last_scale_matched[name] = (best_sc, crop.copy())
+            return best_cand
         return None
 
     def _inspect(
@@ -990,6 +1060,8 @@ class BossMissionRunner:
         frame: np.ndarray,
         offset_x: int,
         offset_y: int,
+        *,
+        allow_scale_probe: bool = True,
     ) -> MatchResult | None:
         frame_id = id(frame)
         if frame_id != self._step_frame_id:
@@ -1002,6 +1074,17 @@ class BossMissionRunner:
         if tmpl is None:
             self._step_inspect_cache[key] = None
             return None
+
+        has_known_scale = self._cross_pc_scale is not None and abs(self._cross_pc_scale - 1.0) > 0.02
+
+        def _store_if_safe(result: MatchResult) -> None:
+            if (
+                result.matched
+                or allow_scale_probe
+                or name not in _CROSS_PC_NAV_TEMPLATES
+                or has_known_scale
+            ):
+                self._step_inspect_cache[key] = result
 
         fh, fw = frame.shape[:2]
         if (
@@ -1024,19 +1107,41 @@ class BossMissionRunner:
                     offset_x=offset_x + sub_ox,
                     offset_y=offset_y + sub_oy,
                 )
-                if not res.matched and not self._is_visually_disabled(res) and name in _CROSS_PC_NAV_TEMPLATES:
-                    fb = self._inspect_cross_pc_fallback(name, frame, offset_x, offset_y)
-                    if fb is not None and fb.matched:
-                        res = fb
-                self._step_inspect_cache[key] = res
+                if not res.matched and not self._is_visually_disabled(res):
+                    if has_known_scale and self._cross_pc_scale is not None:
+                        fb = self._inspect_multiscale(
+                            name,
+                            frame,
+                            offset_x,
+                            offset_y,
+                            scales=(self._cross_pc_scale,),
+                        )
+                        if fb is not None and fb.matched:
+                            res = fb
+                    elif allow_scale_probe and name in _CROSS_PC_NAV_TEMPLATES:
+                        fb = self._inspect_cross_pc_fallback(name, frame, offset_x, offset_y)
+                        if fb is not None and fb.matched:
+                            res = fb
+                _store_if_safe(res)
                 return res
 
         res = self.matcher.inspect(frame, tmpl, offset_x=offset_x, offset_y=offset_y)
-        if not res.matched and not self._is_visually_disabled(res) and name in _CROSS_PC_NAV_TEMPLATES:
-            fb = self._inspect_cross_pc_fallback(name, frame, offset_x, offset_y)
-            if fb is not None and fb.matched:
-                res = fb
-        self._step_inspect_cache[key] = res
+        if not res.matched and not self._is_visually_disabled(res):
+            if has_known_scale and self._cross_pc_scale is not None:
+                fb = self._inspect_multiscale(
+                    name,
+                    frame,
+                    offset_x,
+                    offset_y,
+                    scales=(self._cross_pc_scale,),
+                )
+                if fb is not None and fb.matched:
+                    res = fb
+            elif allow_scale_probe and name in _CROSS_PC_NAV_TEMPLATES:
+                fb = self._inspect_cross_pc_fallback(name, frame, offset_x, offset_y)
+                if fb is not None and fb.matched:
+                    res = fb
+        _store_if_safe(res)
         return res
 
     def _inspect_multiscale(
@@ -1051,7 +1156,7 @@ class BossMissionRunner:
         frame_id = id(frame)
         if frame_id != self._step_frame_id:
             self._reset_step_caches(frame_id)
-        ms_key = (f"{name}__ms", offset_x, offset_y)
+        ms_key = (f"{name}__ms", offset_x, offset_y, tuple(scales))
         if ms_key in self._step_inspect_cache:
             return self._step_inspect_cache[ms_key]
 
@@ -1188,12 +1293,18 @@ class BossMissionRunner:
         if self._current_scene_fp is not None and self._last_frame_ctx is not None:
             ctx_frame, ctx_ox, ctx_oy = self._last_frame_ctx
             stage_rect = self._get_stage_rect(ctx_frame)
-            heal_cand: tuple[str, np.ndarray] | None = None
+            heal_cand: tuple[str, np.ndarray] | tuple[str, np.ndarray, tuple[int, int]] | None = None
+            orig_tmpl = self.templates.get(match.name)
+            can_size = (orig_tmpl.width, orig_tmpl.height) if orig_tmpl is not None else None
             scaled_entry = self._last_scale_matched.pop(match.name, None)
             if scaled_entry is not None and allow_self_heal and match.name in _CROSS_PC_NAV_TEMPLATES:
-                heal_cand = (match.name, scaled_entry[1])
+                heal_cand = (match.name, scaled_entry[1], can_size) if can_size is not None else (match.name, scaled_entry[1])
             elif self._last_marginal_match is not None and self._last_marginal_match[0] == match.name:
-                heal_cand = (match.name, self._last_marginal_match[1])
+                heal_cand = (
+                    (match.name, self._last_marginal_match[1], can_size)
+                    if can_size is not None
+                    else (match.name, self._last_marginal_match[1])
+                )
             self.scene_engine.record_click(
                 self._current_scene_fp,
                 match.name,
@@ -1524,6 +1635,8 @@ class BossMissionRunner:
         self.last_real_progress_at = now
 
     def _reset_turn_flags(self) -> None:
+        if self.action_taken_this_turn and self.last_turn_action_kind == "class_offense":
+            self._offense_class_used_this_battle = True
         self.action_taken_this_turn = False
         self.last_turn_action_kind = None
         self.blocked_actions_this_turn.clear()
@@ -1547,6 +1660,7 @@ class BossMissionRunner:
         self._forest_walk_attempts = 0
         self._custom_page_flips = 0
         self.battle_turn_count = 0
+        self._offense_class_used_this_battle = False
         self._last_page_flip_thumb = None
         self._consecutive_idle_steps = 0
         self.last_enemy_summary = ""
@@ -2039,22 +2153,42 @@ class BossMissionRunner:
             if not entry or entry == "auto":
                 break
             if entry == "class_skill":
-                if "class_skill" in self.blocked_actions_this_turn or "class_sensor" in self.blocked_actions_this_turn:
+                if "class_skill" in self.blocked_actions_this_turn:
                     continue
-                sensor_res = self._inspect_multiscale("btn_class_sensor", frame, ox, oy)
-                if sensor_res and sensor_res.matched:
-                    pt = self._perform_click(sensor_res, "Manual Special Class (Sensor)", unhover=True)
-                    self.action_taken_this_turn = True
-                    self.last_turn_action_kind = "class_sensor"
-                    self.last_turn_action_at = self.clock()
-                    self.last_battle_activity_at = self.last_turn_action_at
-                    self.brain.record_skill_cast("class_sensor", turn_idx, primary_enemy_hp, cp_val)
-                    self.inputs.sleep(min(0.18, self.config.post_action_wait_seconds * 0.6))
-                    return StepOutcome(
-                        action="cast_class_sensor",
-                        clicked_template="btn_class_sensor",
-                        click_point=pt,
-                    )
+                if "class_sensor" not in self.blocked_actions_this_turn:
+                    sensor_res = self._inspect_multiscale("btn_class_sensor", frame, ox, oy)
+                    if sensor_res and sensor_res.matched:
+                        pt = self._perform_click(sensor_res, "Manual Special Class (Sensor)", unhover=True)
+                        self.action_taken_this_turn = True
+                        self.last_turn_action_kind = "class_sensor"
+                        self.last_turn_action_at = self.clock()
+                        self.last_battle_activity_at = self.last_turn_action_at
+                        self.brain.record_skill_cast("class_sensor", turn_idx, primary_enemy_hp, cp_val)
+                        self.inputs.sleep(min(0.18, self.config.post_action_wait_seconds * 0.6))
+                        return StepOutcome(
+                            action="cast_class_sensor",
+                            clicked_template="btn_class_sensor",
+                            click_point=pt,
+                        )
+                if not self._offense_class_used_this_battle and "class_offense" not in self.blocked_actions_this_turn:
+                    offense_res = self._inspect_multiscale("btn_class_offense", frame, ox, oy)
+                    if offense_res and offense_res.matched:
+                        pt = self._perform_click(
+                            offense_res,
+                            "Manual Special Class (Offense +150% Damage)",
+                            unhover=True,
+                        )
+                        self.action_taken_this_turn = True
+                        self.last_turn_action_kind = "class_offense"
+                        self.last_turn_action_at = self.clock()
+                        self.last_battle_activity_at = self.last_turn_action_at
+                        self.brain.record_skill_cast("class_offense", turn_idx, primary_enemy_hp, cp_val)
+                        self.inputs.sleep(min(0.22, self.config.post_action_wait_seconds * 0.7))
+                        return StepOutcome(
+                            action="cast_class_offense",
+                            clicked_template="btn_class_offense",
+                            click_point=pt,
+                        )
                 continue
 
             if entry in SLOT_ACTIONS:
@@ -2284,6 +2418,13 @@ class BossMissionRunner:
         if self.action_taken_this_turn and self.last_turn_action_kind == "class_sensor" and (atk_ready or chg_ready):
             self.action_taken_this_turn = False
             self.restriction_seen_this_turn = False
+        # Same-turn immediate attack after Offense Class Jutsu (+150% Damage) activates & consumes its icon!
+        if self.action_taken_this_turn and self.last_turn_action_kind == "class_offense" and (atk_ready or chg_ready):
+            offense_still = self._inspect_multiscale("btn_class_offense", frame, ox, oy)
+            if offense_still is None or not offense_still.matched:
+                self._offense_class_used_this_battle = True
+                self.action_taken_this_turn = False
+                self.blocked_actions_this_turn.add("class_offense")
 
         # Check Restriction / "You cannot..." banner: immediately block all Jutsus and try Attack;
         # if Attack still fails / cannot-act banner remains, fall back to Charge.
@@ -2318,6 +2459,8 @@ class BossMissionRunner:
                     retry_limit = 0.0
                 else:
                     retry_limit = min(retry_limit, 0.50)
+            elif self.last_turn_action_kind == "class_offense":
+                retry_limit = min(retry_limit, 0.45)
 
             if elapsed < retry_limit:
                 self.inputs.sleep(self._adaptive_idle_sleep_seconds(in_turn_wait=True))
@@ -2331,7 +2474,7 @@ class BossMissionRunner:
                 self.blocked_actions_this_turn.add(self.last_turn_action_kind)
                 if (
                     not self.restriction_seen_this_turn
-                    and self.last_turn_action_kind not in ("attack", "charge", "dodge", "class_sensor")
+                    and self.last_turn_action_kind not in ("attack", "charge", "dodge", "class_sensor", "class_offense")
                     and self._last_battle_cp_ratio is not None
                 ):
                     self.brain.record_cp_skill_outcome(self._last_battle_cp_ratio, succeeded=False)
@@ -2352,7 +2495,14 @@ class BossMissionRunner:
             enemies_stun = self._detect_enriched_enemies(frame, ox, oy, allow_ocr=False)
             enemy_hp_stun = enemies_stun[0].hp_ratio if enemies_stun else estimate_enemy_hp_ratio(frame)
             player_hp_stun: float | None = None
-            hud_stun = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
+            hud_stun = inspect_battle_hud(
+                frame,
+                self.matcher,
+                self.templates,
+                offset_x=ox,
+                offset_y=oy,
+                hint_scale=self._cross_pc_scale,
+            )
             if hud_stun is not None:
                 player_hp_stun = hud_stun.hp_ratio
             save_cd_with_dodge = (
@@ -2463,10 +2613,55 @@ class BossMissionRunner:
             except Exception:
                 equipped_skill_ids = ()
 
-        hud = inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy)
+        hud = inspect_battle_hud(
+            frame,
+            self.matcher,
+            self.templates,
+            offset_x=ox,
+            offset_y=oy,
+            hint_scale=self._cross_pc_scale,
+        )
         if hud is not None:
             self._last_battle_cp_ratio = hud.cp_ratio
             self.brain.observe_turn_hud(hud, max(1, self.battle_turn_count), enemy_hp_ratio=primary_enemy_hp)
+
+        if (
+            not self.config.manual_attack_override
+            and not early_attack_only
+            and (atk_ready or chg_ready)
+            and not self.restriction_seen_this_turn
+            and not self._offense_class_used_this_battle
+            and "class_offense" not in self.blocked_actions_this_turn
+        ):
+            save_offense_cd = (
+                len(enemies) == 1
+                and primary_enemy_hp is not None
+                and primary_enemy_hp <= 0.18
+            )
+            if not save_offense_cd:
+                offense_res = self._inspect_multiscale("btn_class_offense", frame, ox, oy)
+                if offense_res and offense_res.matched:
+                    pt = self._perform_click(
+                        offense_res,
+                        "aktifkan Offense Class Jutsu (+150% Attack Damage, 7 Chakra Ball)",
+                        unhover=True,
+                    )
+                    self.action_taken_this_turn = True
+                    self.last_turn_action_kind = "class_offense"
+                    self.last_turn_action_at = self.clock()
+                    self.last_battle_activity_at = self.last_turn_action_at
+                    self.brain.record_skill_cast(
+                        "class_offense",
+                        max(1, self.battle_turn_count),
+                        primary_enemy_hp,
+                        hud.cp_ratio if hud is not None else self._last_battle_cp_ratio,
+                    )
+                    self.inputs.sleep(min(0.22, self.config.post_action_wait_seconds * 0.7))
+                    return StepOutcome(
+                        action="cast_class_offense",
+                        clicked_template="btn_class_offense",
+                        click_point=pt,
+                    )
 
         if self.config.manual_attack_override:
             manual_out = self._handle_manual_attack_turn(
@@ -3327,7 +3522,17 @@ class BossMissionRunner:
         if "hud_cp_icon" in self.templates:
             cp_hud = self._inspect("hud_cp_icon", frame, ox, oy)
             if not (cp_hud and cp_hud.matched):
-                return inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None
+                return (
+                    inspect_battle_hud(
+                        frame,
+                        self.matcher,
+                        self.templates,
+                        offset_x=ox,
+                        offset_y=oy,
+                        hint_scale=self._cross_pc_scale,
+                    )
+                    is not None
+                )
         sx0, _sy0, sw, _sh = stage_rect
         for e in enemies:
             _bx, _by, bw, bh = e.bar_box
@@ -3341,7 +3546,17 @@ class BossMissionRunner:
                 return True
             if frame.shape[1] >= 600 and bw >= 75 and aspect >= 10.0:
                 return True
-        return inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None
+        return (
+            inspect_battle_hud(
+                frame,
+                self.matcher,
+                self.templates,
+                offset_x=ox,
+                offset_y=oy,
+                hint_scale=self._cross_pc_scale,
+            )
+            is not None
+        )
 
     def _handle_forest_walk_right(
         self,
@@ -3519,6 +3734,9 @@ class BossMissionRunner:
             header_box=char_hdr.box,
             offset_x=ox,
             offset_y=oy,
+            prefer_anchor_fallback=(
+                self._char_select_attempts >= 4 and self._char_select_attempts % 2 == 0
+            ),
         )
         if play_btn is not None:
             if self.last_nav_click_name == "btn_play_character" and (now - self.last_nav_click_at) < 2.2:
@@ -3691,7 +3909,6 @@ class BossMissionRunner:
                     self.current_run_started_at = now
             else:
                 self.recruit_done_this_round = True
-                self.left_main_menu = True
 
             self.unknown_since = None
             if self.last_nav_click_name == nav_name and (now - self.last_nav_click_at) < 0.40:
@@ -3827,6 +4044,59 @@ class BossMissionRunner:
         for ok_name in ("btn_mission_confirm_ok", "btn_mission_victory_ok", "btn_level_up_ok"):
             ok_btn = self._inspect(ok_name, frame, ox, oy)
             if ok_btn and ok_btn.matched:
+                if (
+                    ok_name == "btn_mission_confirm_ok"
+                    and ok_btn.box is not None
+                    and c_spec is not None
+                    and self.config.mission_mode != "daily_tp_routine"
+                    and self._confirm_wrong_title_backs < 3
+                ):
+                    scale = self._mission_ui_scale(frame, ok_btn.box, "btn_mission_confirm_ok")
+                    tx0, ty0, tx1, ty1 = compute_confirm_modal_title_box(
+                        ok_btn.box, frame.shape, scale, ox=ox, oy=oy
+                    )
+                    title_crop = frame[ty0:ty1, tx0:tx1]
+                    if preprocess_outlined_title_crop(title_crop) is not None:
+                        ocr_list = ocr_title_crops_batch([title_crop])
+                        ocr_txt = ocr_list[0].strip() if ocr_list else ""
+                        clean_target = extract_clean_mission_title_name(c_spec.label)
+                        if (
+                            len(normalize_mission_title(ocr_txt)) >= 4
+                            and clean_target
+                            and not is_mission_title_match(ocr_txt, clean_target)
+                        ):
+                            logger.warning(
+                                "Judul detail misi '%s' tidak cocok target '%s' — klik Back untuk pilih ulang.",
+                                ocr_txt,
+                                clean_target,
+                            )
+                            ocx = ok_btn.center[0] if ok_btn.center is not None else (ok_btn.box[0] + ok_btn.box[2] // 2)
+                            ocy = ok_btn.center[1] if ok_btn.center is not None else (ok_btn.box[1] + ok_btn.box[3] // 2)
+                            back_x = max(ox + 16, ocx - int(round(383.0 * scale)))
+                            back_target = MatchResult(
+                                name="btn_mission_confirm_back",
+                                matched=True,
+                                score=1.0,
+                                box=(back_x - 16, ocy - 16, 32, 32),
+                                center=(back_x, ocy),
+                                reason="wrong_confirm_title_back",
+                            )
+                            pt_back = self._perform_click(
+                                back_target,
+                                f"kembali karena judul misi bukan '{clean_target}'",
+                                allow_self_heal=False,
+                            )
+                            self._confirm_wrong_title_backs += 1
+                            self._title_scan_cached_texts = None
+                            self._last_page_flip_thumb = None
+                            self.last_nav_click_name = "reject_wrong_mission_confirm"
+                            self.last_nav_click_at = self.clock()
+                            self.inputs.sleep(max(0.15, self.config.post_action_wait_seconds))
+                            return StepOutcome(
+                                action="reject_wrong_mission_confirm",
+                                clicked_template="btn_mission_confirm_back",
+                                click_point=pt_back,
+                            )
                 pt = self._perform_click(ok_btn, confirm_desc)
                 self.left_main_menu = True
                 self.in_assassins_boss_wave = False
@@ -3835,6 +4105,7 @@ class BossMissionRunner:
                 self._mission_grade_anchor_box = None
                 self._last_page_flip_thumb = None
                 self._tp_routine_row_select_attempts = 0
+                self._reset_title_scan_state(reset_backs=True)
                 self.last_nav_click_name = "btn_mission_confirm_ok"
                 self.last_nav_click_at = self.clock()
                 self.inputs.sleep(min(0.02, self.config.post_action_wait_seconds))
@@ -4003,6 +4274,14 @@ class BossMissionRunner:
             click_point=pt,
         )
 
+    def _reset_title_scan_state(self, *, reset_backs: bool = False) -> None:
+        self._title_scan_last_thumb = None
+        self._title_scan_same_page_flips = 0
+        self._title_scan_cached_texts = None
+        self._title_scan_single_page_misses = 0
+        if reset_backs:
+            self._confirm_wrong_title_backs = 0
+
     def _click_mission_grade_button(
         self,
         grade_res: MatchResult,
@@ -4012,6 +4291,7 @@ class BossMissionRunner:
         """Click Story Grade A/B/C or Other-tab Special Event (-90), Daily (-2), TP Training (+89)."""
         cat = str(category or "grade_a").strip().lower()
         self._custom_page_flips = 0
+        self._reset_title_scan_state()
         assert grade_res.box is not None
         scale = self._mission_ui_scale(frame, grade_res.box, "btn_grade_a_mission")
         bx, by, bw, bh = grade_res.box
@@ -4074,6 +4354,48 @@ class BossMissionRunner:
         )
         return self._perform_click(target, desc, allow_self_heal=False), desc
 
+    def _select_mission_row_at(
+        self,
+        spec: CustomMissionSpec,
+        *,
+        row_idx: int,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+        next_res: MatchResult | None,
+        scale: float,
+        reason_tag: str,
+    ) -> StepOutcome:
+        """Click mission row 0..2 cleanly in Mission Room using next_arrow or grade anchor geometry."""
+        fh, fw = frame.shape[:2]
+        clamped_row = max(0, min(2, int(row_idx)))
+        if next_res and next_res.matched and next_res.center is not None:
+            nx, ny = next_res.center
+            click_x = max(ox + 20, min(ox + fw - 20, nx - int(round(195.0 * scale))))
+            click_y = max(oy + 20, min(oy + fh - 20, ny - int(round((251.0 - clamped_row * 89.0) * scale))))
+        else:
+            assert self._mission_grade_anchor_box is not None
+            abx, aby, abw, abh = self._mission_grade_anchor_box
+            acx = int(round(abx + abw * 0.5))
+            acy = int(round(aby + abh * 0.5))
+            click_x = max(ox + 20, min(ox + fw - 20, acx - int(round(110.0 * scale))))
+            click_y = max(oy + 20, min(oy + fh - 20, acy + int(round((-115.0 + clamped_row * 89.0) * scale))))
+        row_target = MatchResult(
+            name=f"custom_row_{clamped_row + 1}",
+            matched=True,
+            score=1.0,
+            box=(click_x - 24, click_y - 12, 48, 24),
+            center=(click_x, click_y),
+            reason="custom_grade_a_row",
+        )
+        self.recruit_done_this_round = True
+        self._last_page_flip_thumb = None
+        pt = self._perform_click(row_target, f"pilih misi '{spec.label}' ({reason_tag})", allow_self_heal=False)
+        self.last_nav_click_name = f"select_{spec.key}"
+        self.last_nav_click_at = self.clock()
+        self.inputs.sleep(min(0.02, self.config.post_action_wait_seconds))
+        return StepOutcome(action=f"select_{spec.key}", clicked_template=row_target.name, click_point=pt)
+
     def _handle_custom_grade_a_menu(
         self,
         spec: CustomMissionSpec,
@@ -4082,7 +4404,7 @@ class BossMissionRunner:
         ox: int,
         oy: int,
     ) -> StepOutcome | None:
-        """Select a user-defined Grade A mission row by page + row without template images."""
+        """Select a user-defined Grade A mission row by title OCR or page + row fallback."""
         if self.last_nav_click_name == f"select_{spec.key}":
             confirm_out = self._handle_grade_a_confirm(now, frame, ox, oy)
             if confirm_out is not None:
@@ -4092,9 +4414,9 @@ class BossMissionRunner:
         anchor_fallback = False
         if not (next_res and next_res.matched):
             if (
-                int(spec.page) <= 1
+                (int(spec.page) <= 1 or spec.category in ("tp", "daily", "special"))
                 and self._mission_grade_anchor_box is not None
-                and self.last_nav_click_name in ("btn_grade_a_mission", f"select_{spec.key}")
+                and self.last_nav_click_name in ("btn_grade_a_mission", f"select_{spec.key}", "reject_wrong_mission_confirm")
             ):
                 blocked_by_other = False
                 for chk_name in ("btn_mission_room", "btn_grade_a_mission", "btn_mission_confirm_ok", "btn_char_play"):
@@ -4114,6 +4436,130 @@ class BossMissionRunner:
                 self._reset_battle_state()
                 self._custom_page_flips = saved_flips
             self.unknown_since = None
+
+            if next_res and next_res.matched and next_res.box is not None:
+                scale = self._mission_ui_scale(frame, next_res.box, "btn_mission_next_page")
+            else:
+                scale = self._mission_ui_scale(frame, self._mission_grade_anchor_box, "btn_grade_a_mission")
+
+            if self.config.mission_mode != "daily_tp_routine":
+                target_title = extract_clean_mission_title_name(spec.label)
+                next_center_arg = next_res.center if (next_res and next_res.matched) else None
+                row_title_boxes = compute_mission_list_row_title_boxes(
+                    frame.shape,
+                    next_center=next_center_arg,
+                    grade_anchor_box=self._mission_grade_anchor_box,
+                    scale=scale,
+                    ox=ox,
+                    oy=oy,
+                )
+                raw_row_crops = [frame[y0:y1, x0:x1] for x0, y0, x1, y1 in row_title_boxes]
+                has_readable_crop = any(preprocess_outlined_title_crop(c) is not None for c in raw_row_crops)
+                if target_title and has_readable_crop:
+                    cur_thumb = self._capture_page_flip_thumb(frame)
+                    same_thumb = (
+                        cur_thumb is not None
+                        and self._title_scan_last_thumb is not None
+                        and cur_thumb.shape == self._title_scan_last_thumb.shape
+                        and float(
+                            np.mean(np.abs(cur_thumb.astype(np.int16) - self._title_scan_last_thumb.astype(np.int16)))
+                        )
+                        < 3.5
+                    )
+                    if (
+                        same_thumb
+                        and self._title_scan_cached_texts
+                        and any(t.strip() for t in self._title_scan_cached_texts)
+                    ):
+                        row_texts = list(self._title_scan_cached_texts)
+                    else:
+                        row_texts = ocr_title_crops_batch(raw_row_crops)
+                        self._title_scan_last_thumb = cur_thumb
+                        self._title_scan_cached_texts = tuple(row_texts) if any(t.strip() for t in row_texts) else None
+
+                    if any(t.strip() for t in row_texts):
+                        hit = match_mission_row_by_title(row_texts, target_title)
+                        if hit is not None:
+                            hit_row, hit_score, hit_txt = hit
+                            self._title_scan_single_page_misses = 0
+                            self._title_scan_same_page_flips = 0
+                            logger.info(
+                                "Judul misi cocok '%s' di Baris %d (OCR='%s', skor=%.2f)",
+                                target_title,
+                                hit_row + 1,
+                                hit_txt,
+                                hit_score,
+                            )
+                            return self._select_mission_row_at(
+                                spec,
+                                row_idx=hit_row,
+                                frame=frame,
+                                ox=ox,
+                                oy=oy,
+                                next_res=next_res,
+                                scale=scale,
+                                reason_tag=f"Hal ~{self._custom_page_flips + 1} · Baris {hit_row + 1} (OCR)",
+                            )
+
+                        if next_res and next_res.matched:
+                            debounce_sec = self._page_flip_debounce_seconds(frame)
+                            if (
+                                self.last_nav_click_name == "btn_mission_next_page"
+                                and (now - self.last_nav_click_at) < debounce_sec
+                            ):
+                                self.inputs.sleep(self.config.poll_interval_seconds)
+                                return StepOutcome(action="debounce_nav")
+                            if same_thumb and self.last_nav_click_name == "btn_mission_next_page":
+                                self._title_scan_same_page_flips += 1
+                            else:
+                                self._title_scan_same_page_flips = 0
+                            if self._title_scan_same_page_flips >= 2 or self._custom_page_flips >= 8:
+                                if spec.category in ("tp", "daily"):
+                                    logger.info(
+                                        "Misi %s '%s' tidak ditemukan di semua halaman (sudah dikerjakan hari ini). Bot berhenti otomatis.",
+                                        spec.category.upper(),
+                                        target_title,
+                                    )
+                                    self.stop_reason = StopReason.MAX_RUNS_REACHED
+                                    return StepOutcome(
+                                        action="mission_not_found_completed_stop",
+                                        stop_reason=self.stop_reason,
+                                    )
+                            else:
+                                self._last_page_flip_thumb = cur_thumb
+                                self._title_scan_last_thumb = cur_thumb
+                                self._title_scan_cached_texts = None
+                                pt = self._perform_click(
+                                    next_res,
+                                    f"cari judul '{target_title}' ke halaman berikutnya (hal {self._custom_page_flips + 2})",
+                                    unhover=True,
+                                )
+                                self._custom_page_flips += 1
+                                self.last_nav_click_name = "btn_mission_next_page"
+                                self.last_nav_click_at = self.clock()
+                                self.inputs.sleep(min(0.02, self.config.post_action_wait_seconds * 0.7))
+                                return StepOutcome(
+                                    action="mission_next_page",
+                                    clicked_template="btn_mission_next_page",
+                                    click_point=pt,
+                                )
+                        elif spec.category in ("tp", "daily"):
+                            self._title_scan_single_page_misses += 1
+                            if self._title_scan_single_page_misses >= 2:
+                                logger.info(
+                                    "Misi %s '%s' tidak ditemukan di halaman aktif (sudah dikerjakan hari ini). Bot berhenti otomatis.",
+                                    spec.category.upper(),
+                                    target_title,
+                                )
+                                self.stop_reason = StopReason.MAX_RUNS_REACHED
+                                return StepOutcome(
+                                    action="mission_not_found_completed_stop",
+                                    stop_reason=self.stop_reason,
+                                )
+                            self._title_scan_cached_texts = None
+                            self.inputs.sleep(max(0.08, self.config.poll_interval_seconds))
+                            return StepOutcome(action="debounce_nav")
+
             target_flips = max(0, int(spec.page) - 1)
             if next_res and next_res.matched and self._custom_page_flips < target_flips:
                 debounce_sec = self._page_flip_debounce_seconds(frame)
@@ -4151,38 +4597,17 @@ class BossMissionRunner:
                         action="tp_routine_finished_stop",
                         stop_reason=self.stop_reason,
                     )
-            fh, fw = frame.shape[:2]
-            if next_res and next_res.matched and next_res.box is not None:
-                scale = self._mission_ui_scale(frame, next_res.box, "btn_mission_next_page")
-            else:
-                scale = self._mission_ui_scale(frame, self._mission_grade_anchor_box, "btn_grade_a_mission")
             row_idx = max(0, min(2, int(spec.row) - 1))
-            if next_res and next_res.matched and next_res.center is not None:
-                nx, ny = next_res.center
-                click_x = max(ox + 20, min(ox + fw - 20, nx - int(round(195.0 * scale))))
-                click_y = max(oy + 20, min(oy + fh - 20, ny - int(round((251.0 - row_idx * 89.0) * scale))))
-            else:
-                assert self._mission_grade_anchor_box is not None
-                abx, aby, abw, abh = self._mission_grade_anchor_box
-                acx = int(round(abx + abw * 0.5))
-                acy = int(round(aby + abh * 0.5))
-                click_x = max(ox + 20, min(ox + fw - 20, acx - int(round(110.0 * scale))))
-                click_y = max(oy + 20, min(oy + fh - 20, acy + int(round((-115.0 + row_idx * 89.0) * scale))))
-            row_target = MatchResult(
-                name=f"custom_row_{spec.row}",
-                matched=True,
-                score=1.0,
-                box=(click_x - 24, click_y - 12, 48, 24),
-                center=(click_x, click_y),
-                reason="custom_grade_a_row",
+            return self._select_mission_row_at(
+                spec,
+                row_idx=row_idx,
+                frame=frame,
+                ox=ox,
+                oy=oy,
+                next_res=next_res,
+                scale=scale,
+                reason_tag=f"Hal {spec.page}, Baris {spec.row}",
             )
-            self.recruit_done_this_round = True
-            self._last_page_flip_thumb = None
-            pt = self._perform_click(row_target, f"pilih misi '{spec.label}' (Hal {spec.page}, Baris {spec.row})", allow_self_heal=False)
-            self.last_nav_click_name = f"select_{spec.key}"
-            self.last_nav_click_at = self.clock()
-            self.inputs.sleep(min(0.02, self.config.post_action_wait_seconds))
-            return StepOutcome(action=f"select_{spec.key}", clicked_template=row_target.name, click_point=pt)
 
         return None
 
@@ -4387,6 +4812,12 @@ class BossMissionRunner:
         self.inputs.sleep(self.config.post_action_wait_seconds)
         return StepOutcome(action="generic_forest_walk", clicked_template="generic_forest_walk", click_point=pt)
 
+    _KEKKAI_GREEN_OK_TEMPLATES: tuple[str, ...] = (
+        "btn_mission_confirm_ok",
+        "btn_mission_success_ok",
+        "btn_mission_victory_ok",
+    )
+
     _KEKKAI_NON_MAP_TEMPLATES: tuple[str, ...] = (
         "btn_mission_room",
         "btn_grade_a_mission",
@@ -4395,6 +4826,12 @@ class BossMissionRunner:
         "btn_mission_success_ok",
         "btn_mission_victory_ok",
         "btn_char_play",
+        "btn_play_character",
+        "btn_hunting_house",
+        "btn_eudemon_garden",
+        "btn_eudemon_page_next",
+        "btn_eudemon_battle",
+        "mission_assassins_confirm",
         "btn_battle_orange",
         "btn_battle_green",
         "btn_attack",
@@ -4403,11 +4840,22 @@ class BossMissionRunner:
         "mission_victory_banner",
     )
 
-    def _is_non_kekkai_menu_visible(self, frame: np.ndarray, ox: int, oy: int) -> bool:
+    def _is_non_kekkai_menu_visible(
+        self,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+        *,
+        allow_green_ok: bool = False,
+    ) -> bool:
         if locate_select_character_banner(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None:
             return True
+        if locate_eudemon_header(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None:
+            return True
         for non_map_tmpl in self._KEKKAI_NON_MAP_TEMPLATES:
-            chk = self._inspect(non_map_tmpl, frame, ox, oy)
+            if allow_green_ok and non_map_tmpl in self._KEKKAI_GREEN_OK_TEMPLATES:
+                continue
+            chk = self._inspect(non_map_tmpl, frame, ox, oy, allow_scale_probe=False)
             if chk and chk.matched:
                 return True
         return False
@@ -4419,11 +4867,13 @@ class BossMissionRunner:
         ox: int,
         oy: int,
     ) -> StepOutcome | None:
-        """Dismiss centered wooden Kekkai modal alerts (e.g. 'You can only select 3 seals for rune.')."""
+        """Dismiss centered wooden Kekkai modal alerts (e.g. 'You break the seal!' or 'You can only select ...')."""
         if self.in_battle:
             return None
         kekkai_context = (
             self.left_main_menu
+            or self._effective_mission_mode() in ("cat_msn171", "daily_tp_routine")
+            or self._current_tp_routine_key() == "cat_msn171"
             or self.seal_solver.last_board_seen_at > 0.0
             or (self.last_nav_click_name or "").startswith(("seal_", "kekkai_", "card_"))
         )
@@ -4432,15 +4882,21 @@ class BossMissionRunner:
         popup_ok = detect_kekkai_popup_ok(frame, offset_x=ox, offset_y=oy)
         if popup_ok is None:
             return None
-        if self._is_non_kekkai_menu_visible(frame, ox, oy):
+        if self._is_non_kekkai_menu_visible(frame, ox, oy, allow_green_ok=True):
             return None
         if self.last_nav_click_name == "kekkai_popup_ok" and (now - self.last_nav_click_at) < 0.45:
             self.inputs.sleep(self.config.poll_interval_seconds)
             return StepOutcome(action="debounce_nav")
 
         px, py, _pbox = popup_ok
-        if self.seal_solver.last_board_seen_at > 0.0:
+        if self.seal_solver.solved:
+            self.seal_solver.reset()
+        elif self.seal_solver.last_board_seen_at > 0.0:
             self.seal_solver.mark_popup_dismissed(now)
+        self._kekkai_last_floor_seal_at = 0.0
+        self._kekkai_last_floor_seal_pos = None
+        self._kekkai_no_seal_since = None
+        self._kekkai_signpost_attempts = 0
         self.unknown_since = None
         self.last_real_progress_at = now
         self.left_main_menu = True
@@ -4477,12 +4933,27 @@ class BossMissionRunner:
         """Navigate Kekkai Seal forest maps: walk onto visible floor seal or follow wooden signpost."""
         if self.in_battle:
             return None
-        if not is_kekkai_seals_hud_visible(frame):
+        if is_pair_card_board_visible(frame):
             return None
+        has_kekkai_hud = is_kekkai_seals_hud_visible(frame)
+        floor_seal: tuple[int, int, tuple[int, int, int, int]] | None = None
+        if not has_kekkai_hud:
+            in_kekkai_context = (
+                self.left_main_menu
+                or self._effective_mission_mode() in ("cat_msn171", "daily_tp_routine")
+                or self._current_tp_routine_key() == "cat_msn171"
+                or self.seal_solver.last_board_seen_at > 0.0
+            )
+            if not in_kekkai_context:
+                return None
+            floor_seal = detect_kekkai_floor_seal(frame, offset_x=ox, offset_y=oy)
+            if floor_seal is None:
+                return None
         if self._is_non_kekkai_menu_visible(frame, ox, oy):
             return None
 
-        floor_seal = detect_kekkai_floor_seal(frame, offset_x=ox, offset_y=oy)
+        if floor_seal is None:
+            floor_seal = detect_kekkai_floor_seal(frame, offset_x=ox, offset_y=oy)
         if floor_seal is not None:
             cx, cy, _fbox = floor_seal
             self._kekkai_last_floor_seal_at = now
@@ -4545,7 +5016,7 @@ class BossMissionRunner:
             self._kekkai_no_seal_since = now
             self.inputs.sleep(self.config.poll_interval_seconds)
             return StepOutcome(action="debounce_nav")
-        if (now - self._kekkai_no_seal_since) < 2.2:
+        if (now - self._kekkai_no_seal_since) < 0.6:
             self.inputs.sleep(self.config.poll_interval_seconds)
             return StepOutcome(action="debounce_nav")
 
@@ -4654,46 +5125,43 @@ class BossMissionRunner:
             return None
 
         st_frame, st_ox, st_oy, st_rect = self._slice_stage_frame(frame, ox, oy)
-        seal_act = self.seal_solver.step(st_frame, now, offset_x=st_ox, offset_y=st_oy)
-        if seal_act is not None:
-            self._kekkai_signpost_attempts = 0
-            self._kekkai_last_floor_seal_at = 0.0
-            self._kekkai_last_floor_seal_pos = None
-            self._kekkai_no_seal_since = None
-            self.unknown_since = None
-            self.last_real_progress_at = now
-            self.left_main_menu = True
-            if seal_act.click_point is not None:
-                cx, cy = seal_act.click_point
-                target = MatchResult(
-                    name=f"seal_{seal_act.kind}",
-                    matched=True,
-                    score=1.0,
-                    box=(cx - 10, cy - 10, 20, 20),
-                    center=(cx, cy),
-                    reason="kekkai_seal_vision",
-                )
-                pt = self._perform_click(target, seal_act.description, unhover=True, allow_self_heal=False)
-                self.last_nav_click_name = f"seal_{seal_act.kind}"
-                self.last_nav_click_at = self.clock()
-                self.inputs.sleep(max(0.01, float(seal_act.wait_seconds)))
-                return StepOutcome(
-                    action=f"seal_{seal_act.kind}",
-                    clicked_template=seal_act.kind,
-                    click_point=pt,
-                )
-            self.inputs.sleep(max(0.01, float(seal_act.wait_seconds)))
-            return StepOutcome(action=f"seal_{seal_act.kind}")
-
-        kekkai_popup_out = self._handle_kekkai_popup(now, st_frame, st_ox, st_oy)
-        if kekkai_popup_out is not None:
-            return kekkai_popup_out
-
-        kekkai_map_out = self._handle_kekkai_map_navigation(now, st_frame, st_ox, st_oy)
-        if kekkai_map_out is not None:
-            return kekkai_map_out
-
         act = self.scroll_card_solver.step(st_frame, now, offset_x=st_ox, offset_y=st_oy)
+        if act is None:
+            kekkai_popup_out = self._handle_kekkai_popup(now, st_frame, st_ox, st_oy)
+            if kekkai_popup_out is not None:
+                return kekkai_popup_out
+
+            seal_act = self.seal_solver.step(st_frame, now, offset_x=st_ox, offset_y=st_oy)
+            if seal_act is not None:
+                self._kekkai_signpost_attempts = 0
+                self._kekkai_last_floor_seal_at = 0.0
+                self._kekkai_last_floor_seal_pos = None
+                self._kekkai_no_seal_since = None
+                self.unknown_since = None
+                self.last_real_progress_at = now
+                self.left_main_menu = True
+                if seal_act.click_point is not None:
+                    cx, cy = seal_act.click_point
+                    target = MatchResult(
+                        name=f"seal_{seal_act.kind}",
+                        matched=True,
+                        score=1.0,
+                        box=(cx - 10, cy - 10, 20, 20),
+                        center=(cx, cy),
+                        reason="kekkai_seal_vision",
+                    )
+                    pt = self._perform_click(target, seal_act.description, unhover=True, allow_self_heal=False)
+                    self.last_nav_click_name = f"seal_{seal_act.kind}"
+                    self.last_nav_click_at = self.clock()
+                    self.inputs.sleep(max(0.01, float(seal_act.wait_seconds)))
+                    return StepOutcome(
+                        action=f"seal_{seal_act.kind}",
+                        clicked_template=seal_act.kind,
+                        click_point=pt,
+                    )
+                self.inputs.sleep(max(0.01, float(seal_act.wait_seconds)))
+                return StepOutcome(action=f"seal_{seal_act.kind}")
+
         active_mode_key = self._current_tp_routine_key() or self._effective_mission_mode()
         learned_mg_prof = self.shadow_teacher.get_profile(active_mode_key)
         pair_eligible = (
@@ -4708,6 +5176,7 @@ class BossMissionRunner:
                 and learned_mg_prof.detected_minigame in ("card_matching", "pair_cards", "scroll_cards", "speed_match")
             )
         )
+        pair_board_visible = is_pair_card_board_visible(st_frame, stage_rect=st_rect)
         if act is None:
             in_lobby_or_menu = (
                 locate_select_character_banner(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None
@@ -4721,7 +5190,7 @@ class BossMissionRunner:
                     "btn_mission_next_page",
                     "btn_mission_confirm_ok",
                 ):
-                    gr = self._inspect(guard_tmpl, frame, ox, oy)
+                    gr = self._inspect(guard_tmpl, frame, ox, oy, allow_scale_probe=False)
                     if gr and (gr.matched or gr.score >= 0.85):
                         in_lobby_or_menu = True
                         break
@@ -4733,7 +5202,11 @@ class BossMissionRunner:
                     offset_y=st_oy,
                     stage_rect=st_rect,
                 )
-                if act is None and (pair_eligible or _detect_pair_grid_origin(st_frame, stage_rect=st_rect)[3]):
+                if act is None and (
+                    pair_eligible
+                    or pair_board_visible
+                    or _detect_pair_grid_origin(st_frame, stage_rect=st_rect)[3]
+                ):
                     act = self.pair_card_solver.step(
                         st_frame,
                         now,
@@ -4742,6 +5215,10 @@ class BossMissionRunner:
                         stage_rect=st_rect,
                     )
         if act is None:
+            if not pair_board_visible:
+                kekkai_map_out = self._handle_kekkai_map_navigation(now, st_frame, st_ox, st_oy)
+                if kekkai_map_out is not None:
+                    return kekkai_map_out
             return None
 
         self.unknown_since = None
@@ -4783,10 +5260,66 @@ class BossMissionRunner:
             or detect_scroll_card_board(st_frame) is not None
             or detect_kekkai_seal_board(st_frame) is not None
             or detect_kekkai_popup_ok(st_frame) is not None
+            or detect_kekkai_floor_seal(st_frame) is not None
             or is_kekkai_seals_hud_visible(st_frame)
         )
         self._step_minigame_active = active
         return active
+
+    _ACTIVE_NAVIGATION_MENU_TEMPLATES: tuple[str, ...] = (
+        "btn_char_play",
+        "btn_play_character",
+        "char_slot_level",
+        "char_edgaar",
+        "btn_mission_room",
+        "btn_hunting_house",
+        "btn_event_turkey",
+        "btn_eudemon_garden",
+        "eudemon_garden_header",
+        "btn_eudemon_page_next",
+        "btn_eudemon_battle",
+        "eudemon_kamaitachi",
+        "eudemon_hell_horse",
+        "eudemon_kabutomushi_musha",
+        "eudemon_kinkaku_ginkaku",
+        "eudemon_thunder_eagle",
+        "btn_grade_a_mission",
+        "btn_mission_next_page",
+        "btn_mission_confirm_ok",
+        "mission_assassins_confirm",
+        "mission_assassins_plot",
+        "mission_blacksmith_trouble",
+        "mission_rock_village",
+        "mission_fierce_cats",
+        "btn_battle_orange",
+        "btn_battle_green",
+        "enemy_pumpkin",
+        "enemy_turkey",
+        "enemy_fairy",
+        "enemy_yam",
+        "enemy_corn",
+        "heart_filled",
+        "heart_empty",
+        "btn_heart_plus",
+        "popup_token_confirm",
+        "btn_token_ok",
+        "btn_attack",
+        "btn_charge",
+    )
+
+    def _is_active_navigation_menu_screen(self, frame: np.ndarray, ox: int, oy: int) -> bool:
+        """Return True when any active Village, Mission, Hunting/Eudemon, Event, Select-Char, Combat, or Minigame UI is visible."""
+        if self.in_battle or self._is_active_minigame_or_kekkai_screen(frame):
+            return True
+        if locate_select_character_banner(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None:
+            return True
+        if locate_eudemon_header(frame, self.matcher, self.templates, offset_x=0, offset_y=0) is not None:
+            return True
+        for menu_tmpl in self._ACTIVE_NAVIGATION_MENU_TEMPLATES:
+            chk = self._inspect(menu_tmpl, frame, ox, oy, allow_scale_probe=False)
+            if chk and chk.matched:
+                return True
+        return False
 
     def _handle_post_mission_share_close(
         self,
@@ -4802,8 +5335,8 @@ class BossMissionRunner:
         if self._is_active_minigame_or_kekkai_screen(frame):
             return None
 
-        suc_popup = self._inspect("popup_mission_success", frame, ox, oy)
-        suc_banner = self._inspect("mission_success_banner", frame, ox, oy)
+        suc_popup = self._inspect("popup_mission_success", frame, ox, oy, allow_scale_probe=False)
+        suc_banner = self._inspect("mission_success_banner", frame, ox, oy, allow_scale_probe=False)
         has_success_banner = bool((suc_popup and suc_popup.matched) or (suc_banner and suc_banner.matched))
         recently_finished = (
             self.last_nav_click_name in ("btn_mission_success_ok", "btn_mission_victory_ok", "post_mission_share_close")
@@ -4812,22 +5345,29 @@ class BossMissionRunner:
         if not (self.left_main_menu or recently_finished or has_success_banner):
             return None
 
-        # Never close normal village, mission room, character select, or active battle menus
-        for menu_tmpl in (
-            "btn_mission_room",
-            "btn_grade_a_mission",
-            "btn_mission_next_page",
-            "btn_char_play",
-            "btn_battle_orange",
-            "btn_battle_green",
-            "btn_event_turkey",
-            "btn_hunting_house",
-        ):
-            chk = self._inspect(menu_tmpl, frame, ox, oy)
-            if chk and chk.matched:
+        # Never close active Village, Mission Room, Hunting/Eudemon, Event, Select-Character, or Combat screens
+        if not has_success_banner:
+            if self._is_active_navigation_menu_screen(frame, ox, oy):
+                return None
+        else:
+            for menu_tmpl in ("btn_mission_room", "btn_hunting_house", "btn_char_play", "btn_play_character"):
+                chk = self._inspect(menu_tmpl, frame, ox, oy, allow_scale_probe=False)
+                if chk and chk.matched:
+                    return None
+
+        canvas_rect = estimate_village_canvas_bounds(frame, stage_rect=self._get_live_cdp_stage_rect(frame))
+        win_close = self._inspect("btn_win_close", frame, ox, oy, allow_scale_probe=False)
+        if win_close and win_close.matched and not (has_success_banner or recently_finished):
+            # Reject outer window-exit 'X' in top-right corner of un-templated menu modals
+            # (e.g., Material Market, Shop, Gear, Profile, Settings at rel_x >= 0.90, rel_y <= 0.18).
+            cx0, cy0, cw, ch = canvas_rect
+            lx = int(win_close.center[0]) - ox
+            ly = int(win_close.center[1]) - oy
+            rel_x = (lx - cx0) / float(max(1, cw))
+            rel_y = (ly - cy0) / float(max(1, ch))
+            if rel_x >= 0.90 and rel_y <= 0.18:
                 return None
 
-        win_close = self._inspect("btn_win_close", frame, ox, oy)
         if not (win_close and win_close.matched):
             # Pure-vision red 'X' fallback requires explicit post-mission evidence (banner or Victory OK)
             recent_ok_click = (
@@ -4836,7 +5376,6 @@ class BossMissionRunner:
             )
             if not (has_success_banner or recent_ok_click):
                 return None
-            canvas_rect = estimate_village_canvas_bounds(frame, stage_rect=self._get_live_cdp_stage_rect(frame))
             x_act = detect_village_popup_close_x(
                 frame,
                 canvas_rect,
@@ -4940,26 +5479,9 @@ class BossMissionRunner:
             "village_popup_close_x",
         )
 
-        # Never trigger on Select Character, open Village buildings/Mission Room, or Battle screens
-        if locate_select_character_banner(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None:
+        # Never trigger on Select Character, open Village buildings/Mission Room, Eudemon/Hunting House, Event, or Battle screens
+        if self._is_active_navigation_menu_screen(frame, ox, oy):
             return None
-        for non_popup_tmpl in (
-            "btn_char_play",
-            "btn_play_character",
-            "btn_mission_room",
-            "btn_grade_a_mission",
-            "btn_mission_next_page",
-            "btn_mission_confirm_ok",
-            "btn_attack",
-            "btn_charge",
-            "btn_battle_orange",
-            "btn_battle_green",
-            "btn_eudemon_garden",
-            "btn_hunting_house",
-        ):
-            chk = self._inspect(non_popup_tmpl, frame, ox, oy)
-            if chk and chk.matched:
-                return None
 
         # Confirm darkened or normal Village HUD / friend bar anchor via shape score
         hud_cp_box: tuple[int, int, int, int] | None = None
@@ -5110,7 +5632,7 @@ class BossMissionRunner:
 
     def _classify_passive_frame_scene(self, frame: np.ndarray, ox: int, oy: int) -> str:
         """Classify live frame scene visually in strict priority order during passive/manual recording."""
-        mroom = self._inspect("btn_mission_room", frame, ox, oy)
+        mroom = self._inspect("btn_mission_room", frame, ox, oy, allow_scale_probe=False)
         if mroom and mroom.matched:
             return "village"
         if locate_select_character_banner(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None:
@@ -5120,34 +5642,49 @@ class BossMissionRunner:
             "btn_mission_victory_ok",
             "mission_success_banner",
             "mission_victory_banner",
-            "btn_win_close",
         ):
-            res = self._inspect(tname, frame, ox, oy)
+            res = self._inspect(tname, frame, ox, oy, allow_scale_probe=False)
             if res and res.matched:
                 return "victory"
+        if locate_eudemon_header(frame, self.matcher, self.templates, offset_x=0, offset_y=0) is not None:
+            return "hunting_menu"
+        for h_tmpl in ("btn_eudemon_garden", "btn_eudemon_page_next", "btn_eudemon_battle"):
+            h_res = self._inspect(h_tmpl, frame, ox, oy, allow_scale_probe=False)
+            if h_res and h_res.matched:
+                return "hunting_menu"
         stage_rect = self._get_stage_rect(frame)
         if is_wolf_defense_arena(frame, stage_rect=stage_rect):
             return "minigame_target"
         if detect_wolf_stage_clear_ok(frame, stage_rect=stage_rect) is not None:
             return "event_menu"
+        atk_chk = self._inspect("btn_attack", frame, ox, oy, allow_scale_probe=False)
+        chg_chk = self._inspect("btn_charge", frame, ox, oy, allow_scale_probe=False)
         if (
             self._has_active_battle_enemy_hud(frame, ox, oy)
-            or (self._inspect("btn_attack", frame, ox, oy) and self._inspect("btn_attack", frame, ox, oy).matched)
-            or (self._inspect("btn_charge", frame, ox, oy) and self._inspect("btn_charge", frame, ox, oy).matched)
-            or inspect_battle_hud(frame, self.matcher, self.templates, offset_x=ox, offset_y=oy) is not None
+            or (atk_chk and atk_chk.matched)
+            or (chg_chk and chg_chk.matched)
+            or inspect_battle_hud(
+                frame,
+                self.matcher,
+                self.templates,
+                offset_x=ox,
+                offset_y=oy,
+                hint_scale=self._cross_pc_scale,
+            )
+            is not None
         ):
             return "battle"
-        cut = self._inspect("banner_click_continue", frame, ox, oy)
+        cut = self._inspect("banner_click_continue", frame, ox, oy, allow_scale_probe=False)
         if cut and cut.matched and cut.score >= 0.85:
             return "cutscene"
-        conf = self._inspect("btn_mission_confirm_ok", frame, ox, oy)
+        conf = self._inspect("btn_mission_confirm_ok", frame, ox, oy, allow_scale_probe=False)
         if conf and conf.matched:
             return "mission_confirm"
-        nxt = self._inspect("btn_mission_next_page", frame, ox, oy)
-        grd = self._inspect("btn_grade_a_mission", frame, ox, oy)
+        nxt = self._inspect("btn_mission_next_page", frame, ox, oy, allow_scale_probe=False)
+        grd = self._inspect("btn_grade_a_mission", frame, ox, oy, allow_scale_probe=False)
         if (nxt and nxt.matched) or (grd and grd.matched):
             return "mission_room"
-        cp_hud = self._inspect("hud_cp_icon", frame, ox, oy)
+        cp_hud = self._inspect("hud_cp_icon", frame, ox, oy, allow_scale_probe=False)
         if cp_hud and cp_hud.matched:
             return "map_walk"
         return "event_menu"
@@ -5846,6 +6383,7 @@ class BossMissionRunner:
                     self._custom_page_flips = 0
                     self._mission_other_tab_clicked = False
                     self._last_grade_a_box = None
+                    self._reset_title_scan_state(reset_backs=True)
                     if self.left_main_menu:
                         self.left_main_menu = False
                         self._reset_recruit_state()
@@ -6115,6 +6653,7 @@ class BossMissionRunner:
                     self._reset_battle_state()
 
                 if nav_name == "btn_mission_room":
+                    self._reset_title_scan_state(reset_backs=True)
                     if self.left_main_menu:
                         self.left_main_menu = False
                         self._reset_recruit_state()
@@ -6341,6 +6880,7 @@ class BossMissionRunner:
                         self.current_run_started_at = now
                 if nav_name in ("btn_battle_orange", "btn_battle_green"):
                     self.recruit_done_this_round = True
+                if nav_name == "btn_battle_green":
                     self.left_main_menu = True
                 if nav_name == "btn_char_play":
                     self.left_main_menu = False
@@ -6537,6 +7077,19 @@ class BossMissionRunner:
                             clicked_template=sug.action_name,
                             click_point=pt,
                         )
+            if unk_elapsed >= 8.0 and (now - self._last_auto_recal_at) >= 25.0:
+                self._last_auto_recal_at = now
+                self._cross_pc_scale = None
+                self._last_scale_probe_at = -10.0
+                self._multiscale_tmpl_cache.clear()
+                self._reset_step_caches(0)
+                recal_fn = getattr(self.screen, "force_recalibrate", None)
+                if callable(recal_fn):
+                    try:
+                        recal_fn()
+                    except Exception:
+                        pass
+                logger.info("Auto-rekalibrasi lintas PC dipicu (layar belum cocok >8d).")
             if (
                 self.config.max_unknown_seconds is not None
                 and unk_elapsed > self.config.max_unknown_seconds
@@ -6556,11 +7109,17 @@ class BossMissionRunner:
         """Run the state machine loop until completion, stop condition, or KeyboardInterrupt."""
         started_at = self.clock()
         target_str = f"{self.config.max_runs} putaran" if self.config.max_runs is not None else "Tanpa Batas"
+        if self.dry_run:
+            start_mode_str = "DRY-RUN"
+        elif self.controller is not None and self.controller.is_paused:
+            start_mode_str = "DIJEDA (klik ON untuk mulai)"
+        else:
+            start_mode_str = "AKTIF"
         logger.info(
             "Memulai Smart Macro '%s' (target=%s, mode=%s, prioritas=%s).",
             self.config.mission_name,
             target_str,
-            "DRY-RUN" if self.dry_run else "AKTIF",
+            start_mode_str,
             " -> ".join(self.config.combat_priority),
         )
         was_paused = False

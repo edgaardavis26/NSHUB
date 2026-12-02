@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 
 import cv2
@@ -27,6 +28,14 @@ class LoadedTemplate:
     coarse_gray: np.ndarray | None = None
     coarse_pad_x: int = 0
     coarse_pad_y: int = 0
+    edge_mag: np.ndarray | None = None
+
+
+def _compute_edge_mag(gray: np.ndarray) -> np.ndarray:
+    """Compute Sobel gradient magnitude map for raster-resilient edge correlation."""
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    return np.ascontiguousarray(cv2.magnitude(gx, gy), dtype=np.float32)
 
 
 @dataclass(frozen=True)
@@ -94,6 +103,10 @@ def load_template_from_array(spec: TemplateSpec, image: np.ndarray) -> LoadedTem
             th = max(10, src_gray.shape[0] // 2)
             coarse_gray = np.ascontiguousarray(cv2.resize(src_gray, (tw, th), interpolation=cv2.INTER_AREA))
 
+    edge_mag: np.ndarray | None = None
+    if min(width, height) >= 16 and float(full_gray.std()) >= 12.0:
+        edge_mag = _compute_edge_mag(full_gray)
+
     return LoadedTemplate(
         spec=spec,
         bgr=bgr,
@@ -107,7 +120,40 @@ def load_template_from_array(spec: TemplateSpec, image: np.ndarray) -> LoadedTem
         coarse_gray=coarse_gray,
         coarse_pad_x=coarse_pad_x,
         coarse_pad_y=coarse_pad_y,
+        edge_mag=edge_mag,
     )
+
+
+def _to_bgr3(image: np.ndarray) -> np.ndarray:
+    """Convert 2D grayscale or 4-channel BGRA template image to 3-channel BGR."""
+    if image.ndim == 2:
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    if image.shape[2] >= 4:
+        return image[:, :, :3]
+    return image
+
+
+def is_valid_local_template_override(
+    local_raw: np.ndarray | None,
+    orig_raw: np.ndarray | None,
+    *,
+    min_ncc: float = 0.65,
+) -> bool:
+    """Return True if a local healed template crop is non-flat and visually matches the canonical template."""
+    if local_raw is None or local_raw.size == 0 or float(local_raw.std()) < 16.0:
+        return False
+    if orig_raw is not None and orig_raw.size > 0:
+        if local_raw.shape[:2] != orig_raw.shape[:2]:
+            return False
+        loc_bgr = _to_bgr3(local_raw)
+        orig_bgr = _to_bgr3(orig_raw)
+        if float(orig_bgr.std()) < 1e-4 or float(loc_bgr.std()) < 1e-4:
+            return False
+        res = cv2.matchTemplate(loc_bgr, orig_bgr, cv2.TM_CCOEFF_NORMED)
+        val = float(res[0, 0]) if res.size > 0 else 0.0
+        if not np.isfinite(val) or val < float(min_ncc):
+            return False
+    return True
 
 
 def load_templates(config: BotConfig, base_dir: Path) -> dict[str, LoadedTemplate]:
@@ -125,9 +171,14 @@ def load_templates(config: BotConfig, base_dir: Path) -> dict[str, LoadedTemplat
                 local_path = local_dir / f"{name}.png"
             if local_path.is_file():
                 local_raw = cv2.imread(str(local_path), cv2.IMREAD_UNCHANGED)
-                if local_raw is not None and float(local_raw.std()) >= 16.0:
-                    if raw is None or local_raw.shape[:2] == raw.shape[:2]:
-                        raw = local_raw
+                if is_valid_local_template_override(local_raw, raw):
+                    raw = local_raw
+                else:
+                    logging.getLogger("ninjasaga_boss_macro").warning(
+                        "Mengabaikan templates_local korup/tidak cocok untuk '%s' (%s).",
+                        name,
+                        local_path.name,
+                    )
         if raw is None:
             if not orig_path.exists():
                 continue
@@ -186,13 +237,29 @@ class TemplateMatcher:
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
         score = float(max_val) if np.isfinite(max_val) else 0.0
 
+        raster_resilient = False
         if score < template.spec.threshold:
-            return MatchResult(
-                name=template.spec.name,
-                matched=False,
-                score=score,
-                reason="below_threshold",
-            )
+            if (
+                template.edge_mag is not None
+                and min(template.width, template.height) >= 24
+                and score >= max(0.78, template.spec.threshold - 0.07)
+            ):
+                ex, ey = int(max_loc[0]), int(max_loc[1])
+                roi_e = screen_bgr[ey : ey + template.height, ex : ex + template.width]
+                roi_gray_img = cv2.cvtColor(roi_e, cv2.COLOR_BGR2GRAY)
+                roi_edge = _compute_edge_mag(roi_gray_img)
+                if float(roi_edge.std()) > 1e-4 and float(template.edge_mag.std()) > 1e-4:
+                    eres = cv2.matchTemplate(roi_edge, template.edge_mag, cv2.TM_CCOEFF_NORMED)
+                    edge_score = float(eres[0, 0]) if eres.size > 0 and np.isfinite(eres[0, 0]) else 0.0
+                    if edge_score >= 0.72:
+                        raster_resilient = True
+            if not raster_resilient:
+                return MatchResult(
+                    name=template.spec.name,
+                    matched=False,
+                    score=score,
+                    reason="below_threshold",
+                )
 
         x, y = int(max_loc[0]), int(max_loc[1])
         w, h = template.width, template.height
@@ -203,10 +270,13 @@ class TemplateMatcher:
         mask_bool = (template.mask[:, :, 0] > 0) if template.mask is not None else None
         roi_gray, roi_sat, roi_ratio = _compute_image_stats(roi, mask_bool)
 
+        bright_tol = template.spec.brightness_tolerance + (0.03 if raster_resilient else 0.0)
+        ratio_tol = 0.15 if raster_resilient else 0.14
+
         # Brightness check distinguishes active vs darkened cooldown/restricted icons.
         if template.mean_gray > 5.0:
             rel_brightness_diff = abs(roi_gray - template.mean_gray) / template.mean_gray
-            if rel_brightness_diff > template.spec.brightness_tolerance:
+            if rel_brightness_diff > bright_tol:
                 return MatchResult(
                     name=template.spec.name,
                     matched=False,
@@ -229,7 +299,7 @@ class TemplateMatcher:
                 )
 
             max_ratio_shift = float(np.max(np.abs(roi_ratio - template.channel_ratio)))
-            if max_ratio_shift > 0.14:
+            if max_ratio_shift > ratio_tol:
                 return MatchResult(
                     name=template.spec.name,
                     matched=False,
@@ -245,7 +315,7 @@ class TemplateMatcher:
             score=score,
             box=abs_box,
             center=abs_center,
-            reason="ok",
+            reason="ok_raster_resilient" if raster_resilient else "ok",
         )
 
     def inspect(

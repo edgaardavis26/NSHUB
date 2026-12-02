@@ -66,7 +66,7 @@ def _normalize_spec(raw: dict[str, object]) -> CustomMissionSpec | None:
     cat = str(raw.get("category") or "grade_a").strip().lower()
     if cat not in VALID_CUSTOM_CATEGORIES:
         cat = "grade_a"
-    page = max(1, min(15, int(raw.get("page") or 1)))
+    page = max(1, min(25, int(raw.get("page") or 1)))
     row = max(1, min(6, int(raw.get("row") or 1)))
     walk = bool(raw.get("has_forest_walk", True))
     script_f = str(raw.get("combat_script_file") or "").strip()

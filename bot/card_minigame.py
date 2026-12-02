@@ -152,26 +152,55 @@ def card_similarity(crop_a: np.ndarray, crop_b: np.ndarray) -> float:
     return score_bgr
 
 
+def pair_card_similarity(crop_a: np.ndarray, crop_b: np.ndarray) -> float:
+    """Symmetric, border-stripped + Lab-chroma similarity in [-1.0, 1.0] for 5x4/5x2 pair faces."""
+    if crop_a is None or crop_b is None or crop_a.shape != crop_b.shape or crop_a.shape[0] < 24 or crop_a.shape[1] < 20:
+        return -1.0
+    if float(crop_a.std()) < 4.0 or float(crop_b.std()) < 4.0:
+        return -1.0
+
+    def _one_way(src: np.ndarray, ref: np.ndarray) -> float:
+        # Strip shared outer card frame (5px inset on 36x44 -> 26x34 inner icon core)
+        core = ref[5:39, 5:31]
+        if float(core.std()) < 4.0:
+            return -1.0
+        res = cv2.matchTemplate(src, core, cv2.TM_CCOEFF_NORMED)
+        _, max_bgr, _, max_loc = cv2.minMaxLoc(res)
+        mx, my = max_loc
+        sub = src[my : my + core.shape[0], mx : mx + core.shape[1]]
+        ch_diff = np.abs(sub.astype(np.float32) - core.astype(np.float32)).max(axis=2)
+        flat = np.sort(ch_diff.ravel())
+        top_k = max(1, len(flat) // 5)
+        fg_color_sim = 1.0 - float(flat[-top_k:].mean()) / 255.0
+        lab_s = cv2.cvtColor(sub, cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab_c = cv2.cvtColor(core, cv2.COLOR_BGR2LAB).astype(np.float32)
+        chroma_diff = np.sqrt((lab_s[:, :, 1] - lab_c[:, :, 1]) ** 2 + (lab_s[:, :, 2] - lab_c[:, :, 2]) ** 2)
+        chroma_flat = np.sort(chroma_diff.ravel())
+        chroma_sim = max(0.0, 1.0 - float(chroma_flat[-top_k:].mean()) / 120.0)
+        return 0.45 * float(max_bgr) + 0.30 * fg_color_sim + 0.25 * chroma_sim
+
+    return 0.5 * (_one_way(crop_a, crop_b) + _one_way(crop_b, crop_a))
+
+
 def match_target_sequence_to_deck(
     target_crops: Sequence[np.ndarray],
     deck_crops: Sequence[np.ndarray],
 ) -> list[int]:
-    """Assign each target card crop cleanly to a distinct deck index [0..len(deck)-1]."""
+    """Assign each target card crop cleanly to its matching deck index [0..len(deck)-1]."""
     m = len(target_crops)
     n = len(deck_crops)
     if m == 0 or n == 0:
         return []
 
     scores = [[card_similarity(t, d) for d in deck_crops] for t in target_crops]
-    if m <= n and m <= 6:
-        memo: dict[tuple[int, int], tuple[float, tuple[int, ...]]] = {}
+    if m <= n and n <= 12:
+        memo: dict[int, tuple[float, tuple[int, ...]]] = {}
 
         def _solve(row: int, used_mask: int) -> tuple[float, tuple[int, ...]]:
             if row == m:
                 return 0.0, ()
-            key = (row, used_mask)
-            if key in memo:
-                return memo[key]
+            if used_mask in memo:
+                return memo[used_mask]
             best_total = -1e9
             best_seq: tuple[int, ...] = ()
             row_scores = scores[row]
@@ -183,19 +212,27 @@ def match_target_sequence_to_deck(
                 if total > best_total:
                     best_total = total
                     best_seq = (col,) + sub_seq
-            memo[key] = (best_total, best_seq)
+            memo[used_mask] = (best_total, best_seq)
             return best_total, best_seq
 
         _tot, best_assign = _solve(0, 0)
-        return list(best_assign)
+        out = list(best_assign)
+    else:
+        used: set[int] = set()
+        out = []
+        for row in range(m):
+            avail = [col for col in range(n) if col not in used] or list(range(n))
+            best_col = max(avail, key=lambda c: scores[row][c])
+            used.add(best_col)
+            out.append(best_col)
 
-    used: set[int] = set()
-    out: list[int] = []
+    # Safeguard for repeated handsigns in an 8/10-card skill: if forcing distinctness
+    # paired a target with a noticeably weaker card while an already-used deck card is
+    # a clear exact match (>= 0.90 and margin >= 0.18), allow reusing that exact card.
     for row in range(m):
-        avail = [col for col in range(n) if col not in used] or list(range(n))
-        best_col = max(avail, key=lambda c: scores[row][c])
-        used.add(best_col)
-        out.append(best_col)
+        best_any = max(range(n), key=lambda c: scores[row][c])
+        if scores[row][best_any] >= 0.90 and (scores[row][best_any] - scores[row][out[row]]) >= 0.18:
+            out[row] = best_any
     return out
 
 
@@ -209,15 +246,21 @@ def detect_scroll_card_board(
         return None
     fh, fw = frame_bgr.shape[:2]
     cream = _is_cream_scroll_mask(frame_bgr)
-    row_thresh = max(160, int(fw * 0.22))
+    row_thresh = max(115, int(fw * 0.15))
     scroll_rows = np.where(cream.sum(axis=1) >= row_thresh)[0]
     runs = _find_contiguous_runs(scroll_rows, max_gap=max(28, int(fh * 0.08)))
     if not runs:
         return None
 
+    candidate_bands: list[tuple[int, int]] = list(runs)
+    bridge_gap = max(115, int(fh * 0.16))
+    for i in range(len(runs) - 1):
+        if runs[i + 1][0] - runs[i][1] <= bridge_gap:
+            candidate_bands.append((runs[i][0], runs[i + 1][1]))
+
     best_rect: tuple[int, int, int, int] | None = None
     best_area = 0
-    for ry0, ry1 in runs:
+    for ry0, ry1 in candidate_bands:
         band_h = ry1 - ry0 + 1
         if band_h < 140:
             continue
@@ -231,6 +274,22 @@ def detect_scroll_card_board(
             continue
         aspect = sw / float(max(1, band_h))
         if 1.75 <= aspect <= 2.65:
+            # Reject split two-parchment screens (e.g. Kekkai Seal puzzle: left scroll + gap + right scroll)
+            col_fill = cream[ry0 : ry1 + 1, rx0 : rx1 + 1].mean(axis=0)
+            mid_start = int(sw * 0.15)
+            mid_end = max(mid_start + 1, int(sw * 0.85))
+            mid_fill = col_fill[mid_start:mid_end]
+            max_gap_cols = 0
+            cur_gap = 0
+            for frac in mid_fill:
+                if frac < 0.04:
+                    cur_gap += 1
+                    if cur_gap > max_gap_cols:
+                        max_gap_cols = cur_gap
+                else:
+                    cur_gap = 0
+            if max_gap_cols >= max(56, int(sw * 0.09)):
+                continue
             area = sw * band_h
             if area > best_area:
                 best_area = area
@@ -297,10 +356,12 @@ class ScrollCardSequenceSolver:
 
     state: str = "idle"
     card_back_ref: np.ndarray | None = None
+    icon_back_ref: np.ndarray | None = None
     observed_targets: dict[int, tuple[float, np.ndarray]] = field(default_factory=dict)
     deck_crops: list[np.ndarray] = field(default_factory=list)
     answer_queue: list[int] = field(default_factory=list)
     round_started_at: float = 0.0
+    last_reveal_at: float = 0.0
     next_click_at: float = 0.0
     cooldown_until: float = 0.0
     last_board_seen_at: float = 0.0
@@ -311,6 +372,7 @@ class ScrollCardSequenceSolver:
         self.deck_crops.clear()
         self.answer_queue.clear()
         self.round_started_at = 0.0
+        self.last_reveal_at = 0.0
         self.next_click_at = 0.0
         self.cooldown_until = 0.0
         self.last_board_seen_at = 0.0
@@ -320,9 +382,18 @@ class ScrollCardSequenceSolver:
         self.deck_crops.clear()
         self.answer_queue.clear()
         self.round_started_at = now
+        self.last_reveal_at = 0.0
         self.next_click_at = 0.0
 
     def _is_back_crop(self, crop: np.ndarray) -> bool:
+        if self.card_back_ref is not None and card_similarity(crop, self.card_back_ref) >= 0.72:
+            return True
+        return _is_card_back_like(crop)
+
+    def _is_icon_back_crop(self, crop: np.ndarray) -> bool:
+        """Recognize upper target card backs, including brightened/glowing card #1."""
+        if self.icon_back_ref is not None and card_similarity(crop, self.icon_back_ref) >= 0.72:
+            return True
         if self.card_back_ref is not None and card_similarity(crop, self.card_back_ref) >= 0.72:
             return True
         return _is_card_back_like(crop)
@@ -350,6 +421,23 @@ class ScrollCardSequenceSolver:
             back_sample = crop_card_face(frame_bgr, d0_x - offset_x, d0_y - offset_y, half_w, half_h)
             if back_sample is not None and float(back_sample.std()) >= 25.0:
                 self.card_back_ref = back_sample
+            fallback_icon_back: np.ndarray | None = None
+            for ix, iy in board.icon_centers:
+                lx, ly = ix - offset_x, iy - offset_y
+                stats = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
+                if stats is None or stats[0] >= 0.55 or stats[1] < 35.0:
+                    continue
+                icon_sample = crop_card_face(frame_bgr, lx, ly, half_w, half_h)
+                if icon_sample is None:
+                    continue
+                if _is_card_back_like(icon_sample):
+                    self.icon_back_ref = icon_sample
+                    break
+                if fallback_icon_back is None and float(icon_sample.std()) >= 45.0:
+                    fallback_icon_back = icon_sample
+            else:
+                if fallback_icon_back is not None and self.icon_back_ref is None:
+                    self.icon_back_ref = fallback_icon_back
             self._clear_round_buffers(now)
             self.state = "observing"
             return CardSolverAction(
@@ -403,8 +491,16 @@ class ScrollCardSequenceSolver:
             self._clear_round_buffers(now)
             self.state = "observing"
 
-        if self.round_started_at > 0.0 and (now - self.round_started_at) > 25.0:
-            self._clear_round_buffers(now)
+        if self.round_started_at > 0.0:
+            if self.observed_targets:
+                stalled_reveal = (
+                    (now - self.round_started_at) > 75.0
+                    and (self.last_reveal_at <= 0.0 or (now - self.last_reveal_at) > 25.0)
+                )
+                if stalled_reveal:
+                    self._clear_round_buffers(now)
+            elif (now - self.round_started_at) > 45.0:
+                self._clear_round_buffers(now)
 
         current_deck: list[np.ndarray] = []
         non_back_count = 0
@@ -428,8 +524,11 @@ class ScrollCardSequenceSolver:
             crop = crop_card_face(frame_bgr, lx, ly, half_w, half_h)
             if crop is None:
                 continue
-            is_back = self._is_back_crop(crop)
+            if self.icon_back_ref is None and _is_card_back_like(crop) and float(crop.std()) >= 65.0:
+                self.icon_back_ref = crop
+            is_back = self._is_icon_back_crop(crop)
             if not is_back:
+                self.last_reveal_at = now
                 sharp = float(crop.std())
                 prev = self.observed_targets.get(idx)
                 if prev is None or sharp > prev[0]:
@@ -445,7 +544,7 @@ class ScrollCardSequenceSolver:
                 cur = crop_card_face(frame_bgr, ix - offset_x, iy - offset_y, half_w, half_h)
                 if cur is None:
                     continue
-                if self._is_back_crop(cur) or card_similarity(cur, stored_crop) < 0.62:
+                if self._is_icon_back_crop(cur) or card_similarity(cur, stored_crop) < 0.62:
                     flipped_count += 1
 
         if (
@@ -532,19 +631,18 @@ def _detect_pair_grid_origin(
     return scale, gx, 0.0, False
 
 
-def is_pair_card_board_visible(
+def _detect_pair_start_button(
     frame_bgr: np.ndarray,
+    gx: float,
+    gy: float,
+    scale: float,
+    offset_x: int,
+    offset_y: int,
     *,
-    stage_rect: tuple[int, int, int, int] | None = None,
-) -> bool:
-    """Return True only when a cream scroll AND either the 5x4 Start button or active card grid are present."""
-    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.shape[0] < 320 or frame_bgr.shape[1] < 480:
-        return False
-    scale, gx, gy, on_cream_scroll = _detect_pair_grid_origin(frame_bgr, stage_rect=stage_rect)
-    if not on_cream_scroll:
-        return False
+    on_cream_scroll: bool,
+) -> tuple[int, int] | None:
+    """Detect the red Start button on a 5x4 or 5x2 cream-scroll pair card minigame."""
     fh, fw = frame_bgr.shape[:2]
-
     sx0 = max(0, int(round(gx + PAIR_START_BOX_REL[0] * scale)))
     sy0 = max(0, int(round(gy + PAIR_START_BOX_REL[1] * scale)))
     sx1 = min(fw, int(round(gx + PAIR_START_BOX_REL[2] * scale)))
@@ -553,7 +651,129 @@ def is_pair_card_board_visible(
         s_roi = frame_bgr[sy0:sy1, sx0:sx1]
         red_btn = (s_roi[:, :, 2] >= 100) & (s_roi[:, :, 1] <= 48) & (s_roi[:, :, 0] <= 42)
         if float(red_btn.mean()) >= 0.22:
-            return True
+            scx = offset_x + int(round(gx + PAIR_START_CENTER_REL[0] * scale))
+            scy = offset_y + int(round(gy + PAIR_START_CENTER_REL[1] * scale))
+            return (scx, scy)
+
+    if on_cream_scroll:
+        rx0 = max(0, int(round(gx + 340.0 * scale)))
+        rx1 = min(fw, int(round(gx + 640.0 * scale)))
+        ry0 = max(0, int(round(gy + 165.0 * scale)))
+        ry1 = min(fh, int(round(gy + 430.0 * scale)))
+        if rx1 > rx0 + 80 and ry1 > ry0 + 28:
+            roi = frame_bgr[ry0:ry1, rx0:rx1]
+            red_mask = ((roi[:, :, 2] >= 100) & (roi[:, :, 1] <= 48) & (roi[:, :, 0] <= 42)).astype(np.uint8) * 255
+            n_lbl, _lbls, stats, _cents = cv2.connectedComponentsWithStats(red_mask, connectivity=8)
+            best_center: tuple[int, int] | None = None
+            best_area = 0
+            for lid in range(1, n_lbl):
+                bw = int(stats[lid, cv2.CC_STAT_WIDTH])
+                bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
+                area = int(stats[lid, cv2.CC_STAT_AREA])
+                if bw < int(round(110.0 * scale)) or bh < int(round(28.0 * scale)):
+                    continue
+                ar = bw / float(max(1, bh))
+                fill = area / float(max(1, bw * bh))
+                if 2.0 <= ar <= 5.5 and fill >= 0.38 and area > best_area:
+                    best_area = area
+                    bx = int(stats[lid, cv2.CC_STAT_LEFT])
+                    by = int(stats[lid, cv2.CC_STAT_TOP])
+                    best_center = (offset_x + rx0 + bx + bw // 2, offset_y + ry0 + by + bh // 2)
+            if best_center is not None:
+                return best_center
+    return None
+
+
+def _detect_dynamic_pair_cards_on_scroll(
+    frame_bgr: np.ndarray,
+    gx: float,
+    gy: float,
+    scale: float,
+    offset_x: int,
+    offset_y: int,
+) -> list[tuple[int, int]]:
+    """Dynamically detect 5x2 (10 cards) or 5x4 (20 cards) active pair tiles inside the cream scroll."""
+    fh, fw = frame_bgr.shape[:2]
+    rx0 = max(0, int(round(gx + 185.0 * scale)))
+    rx1 = min(fw, int(round(gx + 785.0 * scale)))
+    ry0 = max(0, int(round(gy + 140.0 * scale)))
+    ry1 = min(fh, int(round(gy + 510.0 * scale)))
+    if rx1 <= rx0 + 120 or ry1 <= ry0 + 80:
+        return []
+    roi = frame_bgr[ry0:ry1, rx0:rx1]
+    b = roi[:, :, 0]
+    g = roi[:, :, 1]
+    r = roi[:, :, 2]
+    cream = (r >= 230) & (g >= 225) & (b >= 140) & (b <= 232)
+    non_cream = (~cream).astype(np.uint8) * 255
+    n_lbl, _lbls, stats, _cents = cv2.connectedComponentsWithStats(non_cream, connectivity=8)
+
+    raw_centers: list[tuple[int, int]] = []
+    min_w, max_w = int(round(34.0 * scale)), int(round(88.0 * scale))
+    min_h, max_h = int(round(44.0 * scale)), int(round(112.0 * scale))
+    for lid in range(1, n_lbl):
+        bx = int(stats[lid, cv2.CC_STAT_LEFT])
+        by = int(stats[lid, cv2.CC_STAT_TOP])
+        bw = int(stats[lid, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lid, cv2.CC_STAT_AREA])
+        if not (min_w <= bw <= max_w and min_h <= bh <= max_h):
+            continue
+        ar = bw / float(max(1, bh))
+        fill = area / float(max(1, bw * bh))
+        if not (0.50 <= ar <= 1.10 and fill >= 0.50):
+            continue
+        ix0, ix1 = min(roi.shape[1] - 1, bx + 4), max(bx + 5, bx + bw - 4)
+        iy0, iy1 = min(roi.shape[0] - 1, by + 4), max(by + 5, by + bh - 4)
+        interior = roi[iy0:iy1, ix0:ix1]
+        if interior.size == 0 or float(interior.std()) < 22.0:
+            continue
+        raw_centers.append((offset_x + rx0 + bx + bw // 2, offset_y + ry0 + by + bh // 2))
+
+    if not (6 <= len(raw_centers) <= 22):
+        return []
+    raw_centers.sort(key=lambda pt: pt[1])
+    rows: list[list[tuple[int, int]]] = []
+    row_tol = 35.0 * scale
+    for pt in raw_centers:
+        placed = False
+        for row in rows:
+            anchor_y = sum(p[1] for p in row) / float(len(row))
+            if abs(pt[1] - anchor_y) <= row_tol:
+                row.append(pt)
+                placed = True
+                break
+        if not placed:
+            rows.append([pt])
+    if not (2 <= len(rows) <= 4):
+        return []
+    rows_with_cards = sum(1 for row in rows if len(row) >= 3)
+    if rows_with_cards < 2:
+        return []
+    rows.sort(key=lambda row: sum(p[1] for p in row) / float(len(row)))
+    ordered: list[tuple[int, int]] = []
+    for row in rows:
+        row.sort(key=lambda pt: pt[0])
+        ordered.extend(row)
+    return ordered
+
+
+def is_pair_card_board_visible(
+    frame_bgr: np.ndarray,
+    *,
+    stage_rect: tuple[int, int, int, int] | None = None,
+) -> bool:
+    """Return True only when a cream scroll AND either the 5x4/5x2 Start button or active card grid are present."""
+    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.shape[0] < 320 or frame_bgr.shape[1] < 480:
+        return False
+    scale, gx, gy, on_cream_scroll = _detect_pair_grid_origin(frame_bgr, stage_rect=stage_rect)
+    if not on_cream_scroll:
+        return False
+
+    if _detect_pair_start_button(frame_bgr, gx, gy, scale, 0, 0, on_cream_scroll=True) is not None:
+        return True
+    if len(_detect_dynamic_pair_cards_on_scroll(frame_bgr, gx, gy, scale, 0, 0)) >= 6:
+        return True
 
     half_w = max(8, int(round(CARD_CROP_HALF_W_REF * scale)))
     half_h = max(10, int(round(CARD_CROP_HALF_H_REF * scale)))
@@ -570,15 +790,21 @@ def is_pair_card_board_visible(
 
 @dataclass
 class MemoryPairGridSolver:
-    """Pure-vision solver for TP Missions msn170, msn173 & Daily msn225 (5x4 memory pair grid)."""
+    """Pure-vision solver for TP Missions msn170 (5x4), msn173 (5x2), & Daily msn225 (5x4)."""
 
     known_faces: dict[int, np.ndarray] = field(default_factory=dict)
     known_face_sharpness: dict[int, float] = field(default_factory=dict)
     card_back_ref: np.ndarray | None = None
     solved: set[int] = field(default_factory=set)
     paired_until: dict[int, float] = field(default_factory=dict)
+    dynamic_centers: list[tuple[int, int]] = field(default_factory=list)
+    rejected_pairs: set[tuple[int, int]] = field(default_factory=set)
+    empty_seen_counts: dict[int, int] = field(default_factory=dict)
     pending_first_idx: int | None = None
     pending_pair_second: int | None = None
+    last_clicked_idx: int | None = None
+    attempted_pair: tuple[int, int] | None = None
+    pair_first_retries: int = 0
     last_click_at: float = 0.0
 
     def reset(self) -> None:
@@ -586,9 +812,15 @@ class MemoryPairGridSolver:
         self.known_face_sharpness.clear()
         self.solved.clear()
         self.paired_until.clear()
+        self.dynamic_centers.clear()
+        self.rejected_pairs.clear()
+        self.empty_seen_counts.clear()
         self.card_back_ref = None
         self.pending_first_idx = None
         self.pending_pair_second = None
+        self.last_clicked_idx = None
+        self.attempted_pair = None
+        self.pair_first_retries = 0
         self.last_click_at = 0.0
 
     def _slot_centers(
@@ -616,51 +848,94 @@ class MemoryPairGridSolver:
     ) -> CardSolverAction | None:
         if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 320 or frame_bgr.shape[1] < 480:
             return None
-        fh, fw = frame_bgr.shape[:2]
         scale, gx, gy, on_cream_scroll = _detect_pair_grid_origin(frame_bgr, stage_rect=stage_rect)
-        centers = self._slot_centers(scale, gx, gy, offset_x, offset_y)
 
-        sx0 = max(0, int(round(gx + PAIR_START_BOX_REL[0] * scale)))
-        sy0 = max(0, int(round(gy + PAIR_START_BOX_REL[1] * scale)))
-        sx1 = min(fw, int(round(gx + PAIR_START_BOX_REL[2] * scale)))
-        sy1 = min(fh, int(round(gy + PAIR_START_BOX_REL[3] * scale)))
-        if sx1 > sx0 + 20 and sy1 > sy0 + 16:
-            s_roi = frame_bgr[sy0:sy1, sx0:sx1]
-            red_btn = (s_roi[:, :, 2] >= 100) & (s_roi[:, :, 1] <= 48) & (s_roi[:, :, 0] <= 42)
-            if float(red_btn.mean()) >= 0.22:
-                self.reset()
-                scx = offset_x + int(round(gx + PAIR_START_CENTER_REL[0] * scale))
-                scy = offset_y + int(round(gy + PAIR_START_CENTER_REL[1] * scale))
-                self.last_click_at = now
-                return CardSolverAction(
-                    kind="click_start",
-                    click_point=(scx, scy),
-                    description="klik Start misi kartu berpasangan (5x4)",
-                    wait_seconds=0.18,
-                )
+        start_pt = _detect_pair_start_button(
+            frame_bgr,
+            gx,
+            gy,
+            scale,
+            offset_x,
+            offset_y,
+            on_cream_scroll=on_cream_scroll,
+        )
+        if start_pt is not None:
+            self.reset()
+            self.last_click_at = now
+            return CardSolverAction(
+                kind="click_start",
+                click_point=start_pt,
+                description="klik Start misi kartu berpasangan (5x4/5x2)",
+                wait_seconds=0.18,
+            )
 
+        def _compute_centers() -> list[tuple[int, int]]:
+            if not on_cream_scroll:
+                return self._slot_centers(scale, gx, gy, offset_x, offset_y)
+            if self.dynamic_centers:
+                return list(self.dynamic_centers)
+            dyn = _detect_dynamic_pair_cards_on_scroll(
+                frame_bgr, gx, gy, scale, offset_x, offset_y
+            )
+            if len(dyn) in (10, 20):
+                return dyn
+            return dyn if len(dyn) >= 6 else self._slot_centers(scale, gx, gy, offset_x, offset_y)
+
+        centers = _compute_centers()
         half_w = max(8, int(round(CARD_CROP_HALF_W_REF * scale)))
         half_h = max(10, int(round(CARD_CROP_HALF_H_REF * scale)))
 
-        crops: list[np.ndarray | None] = []
-        slot_stats: list[tuple[float, float] | None] = []
-        active_indices: list[int] = []
-        for idx, (cx, cy) in enumerate(centers):
-            lx, ly = cx - offset_x, cy - offset_y
-            st = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
-            crop = crop_card_face(frame_bgr, lx, ly, half_w, half_h)
-            slot_stats.append(st)
-            if crop is not None and st is not None and st[0] < 0.55 and st[1] >= 24.0:
-                active_indices.append(idx)
-            crops.append(crop)
+        def _scan_grid(cur_centers: list[tuple[int, int]]) -> tuple[list[np.ndarray | None], list[tuple[float, float] | None], list[int]]:
+            out_crops: list[np.ndarray | None] = []
+            out_stats: list[tuple[float, float] | None] = []
+            out_active: list[int] = []
+            for idx, (cx, cy) in enumerate(cur_centers):
+                lx, ly = cx - offset_x, cy - offset_y
+                st = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
+                crop = crop_card_face(frame_bgr, lx, ly, half_w, half_h)
+                out_stats.append(st)
+                if crop is not None and st is not None and st[0] < 0.55 and st[1] >= 24.0:
+                    out_active.append(idx)
+                out_crops.append(crop)
+            return out_crops, out_stats, out_active
+
+        crops, slot_stats, active_indices = _scan_grid(centers)
 
         if on_cream_scroll:
-            if any(
-                idx in self.solved and slot_stats[idx] is not None and slot_stats[idx][0] < 0.30 and slot_stats[idx][1] >= 35.0
+            reappeared_solved = [
+                idx
                 for idx in range(len(centers))
-            ):
+                if idx in self.solved and slot_stats[idx] is not None and slot_stats[idx][0] < 0.30 and slot_stats[idx][1] >= 35.0
+            ]
+            if len(reappeared_solved) >= 2:
                 self.reset()
+                centers = _compute_centers()
+                crops, slot_stats, active_indices = _scan_grid(centers)
+            elif len(reappeared_solved) == 1:
+                self.solved.discard(reappeared_solved[0])
+                self.empty_seen_counts.pop(reappeared_solved[0], None)
             if len(active_indices) < 2:
+                if (
+                    self.card_back_ref is not None
+                    and self.last_clicked_idx is not None
+                    and (now - self.last_click_at) < 0.70
+                    and 0 <= self.last_clicked_idx < len(slot_stats)
+                    and slot_stats[self.last_clicked_idx] is not None
+                    and slot_stats[self.last_clicked_idx][0] < 0.85
+                ):
+                    return CardSolverAction(
+                        kind="wait_reveal",
+                        click_point=None,
+                        description="tunggu animasi balik kartu selesai",
+                        wait_seconds=0.06,
+                    )
+                if self.card_back_ref is not None and len(active_indices) == 0:
+                    for idx, st in enumerate(slot_stats):
+                        if st is None or (st[0] >= 0.85 and st[1] < 36.0):
+                            self.solved.add(idx)
+                            self.empty_seen_counts.pop(idx, None)
+                            self.known_faces.pop(idx, None)
+                            self.known_face_sharpness.pop(idx, None)
                 return None
         elif len(active_indices) < 10:
             return None
@@ -673,12 +948,20 @@ class MemoryPairGridSolver:
                     self.pending_first_idx = None if self.pending_first_idx == c0 else c0
                     self.paired_until[c0] = now + 1.35
                     self.paired_until[c1] = now + 1.35
+                    self.last_clicked_idx = target_idx
                     self.last_click_at = now
                     return CardSolverAction(
                         kind="click_card",
                         click_point=centers[target_idx],
                         description=f"pasangkan 2 kartu terakhir #{target_idx + 1}",
                         wait_seconds=0.14,
+                    )
+                if 2 < len(active_indices) < 6 and (now - self.last_click_at) < 0.80:
+                    return CardSolverAction(
+                        kind="wait_reveal",
+                        click_point=None,
+                        description="menunggu kartu dibagikan...",
+                        wait_seconds=0.06,
                     )
                 cand_pool = [idx for idx in active_indices if crops[idx] is not None]
                 min_peers = 2
@@ -707,118 +990,357 @@ class MemoryPairGridSolver:
             if best_back_idx is None or best_peers < min_peers:
                 return None
             self.card_back_ref = crops[best_back_idx]
+            if on_cream_scroll and len(centers) >= 6:
+                self.dynamic_centers = list(centers)
 
         face_up_indices: list[int] = []
+        mid_flip_indices: list[int] = []
         for idx, crop in enumerate(crops):
-            if crop is None:
-                continue
             st = slot_stats[idx]
-            if st is None or st[0] >= 0.55 or st[1] < 24.0:
+            is_pure_empty = (crop is None) or (st is None) or (st[0] >= 0.85 and st[1] < 36.0)
+            if is_pure_empty:
                 self.solved.add(idx)
+                self.empty_seen_counts.pop(idx, None)
+                self.known_faces.pop(idx, None)
+                self.known_face_sharpness.pop(idx, None)
                 continue
+            assert crop is not None and st is not None
+            is_partial_empty = st[0] >= 0.55 or st[1] < 24.0
+            if is_partial_empty:
+                self.empty_seen_counts[idx] = self.empty_seen_counts.get(idx, 0) + 1
+                just_clicked = idx == self.last_clicked_idx and (now - self.last_click_at) < 0.70
+                if just_clicked:
+                    mid_flip_indices.append(idx)
+                elif self.empty_seen_counts[idx] >= 2:
+                    self.solved.add(idx)
+                continue
+            self.empty_seen_counts.pop(idx, None)
+
             if self.card_back_ref is not None:
                 is_back = card_similarity(crop, self.card_back_ref) >= 0.74
             else:
                 is_back = _is_card_back_like(crop)
             if not is_back:
                 face_up_indices.append(idx)
-                sharp = float(crop.std())
-                prev_sharp = self.known_face_sharpness.get(idx, 0.0)
-                if idx not in self.known_faces or sharp >= prev_sharp * 0.92:
+                cream_frac = float(st[0])
+                quality = float(crop.std()) * (1.0 - min(0.85, cream_frac * 2.0))
+                if cream_frac > 0.22 and idx in self.known_faces:
+                    continue
+                prev_quality = self.known_face_sharpness.get(idx, 0.0)
+                if idx not in self.known_faces or quality >= prev_quality * 0.94:
+                    prev_crop = self.known_faces.get(idx)
                     self.known_faces[idx] = crop
-                    self.known_face_sharpness[idx] = sharp
+                    self.known_face_sharpness[idx] = quality
+                    if prev_crop is not None and quality > prev_quality * 1.08 and pair_card_similarity(prev_crop, crop) < 0.88:
+                        self.rejected_pairs = {p for p in self.rejected_pairs if idx not in p}
 
-        if on_cream_scroll and len(face_up_indices) >= 2 and (now - self.last_click_at) < 0.95:
+        if mid_flip_indices and on_cream_scroll:
             return CardSolverAction(
                 kind="wait_reveal",
                 click_point=None,
-                description="tunggu 2 kartu tertutup kembali",
-                wait_seconds=0.08,
+                description="tunggu animasi balik kartu selesai",
+                wait_seconds=0.06,
             )
 
-        if (now - self.last_click_at) < 0.24:
+        # Auto-learn mismatched pairs as soon as both flip back face-down unsolved
+        if len(face_up_indices) == 0 and self.attempted_pair is not None:
+            pa, pb = self.attempted_pair
+            if pa not in self.solved and pb not in self.solved and pa in active_indices and pb in active_indices:
+                self.rejected_pairs.add((min(pa, pb), max(pa, pb)))
+                self.paired_until.pop(pa, None)
+                self.paired_until.pop(pb, None)
+            self.attempted_pair = None
+
+        if len(face_up_indices) >= 2:
+            if self.last_clicked_idx in face_up_indices or self.pending_first_idx in face_up_indices:
+                self.attempted_pair = (
+                    min(face_up_indices[0], face_up_indices[1]),
+                    max(face_up_indices[0], face_up_indices[1]),
+                )
+            self.pending_first_idx = None
+            self.pending_pair_second = None
+            self.pair_first_retries = 0
+            if on_cream_scroll and (now - self.last_click_at) < 1.85:
+                return CardSolverAction(
+                    kind="wait_reveal",
+                    click_point=None,
+                    description="tunggu 2 kartu tertutup kembali",
+                    wait_seconds=0.08,
+                )
+
+        if (now - self.last_click_at) < 0.32:
             return CardSolverAction(kind="wait_reveal", click_point=None, description="jeda balik kartu", wait_seconds=0.05)
+
+        if len(face_up_indices) == 1 and on_cream_scroll:
+            open_idx = face_up_indices[0]
+            open_st = slot_stats[open_idx]
+            if open_st is not None and open_st[0] > 0.22 and (now - self.last_click_at) < 0.60:
+                return CardSolverAction(kind="wait_reveal", click_point=None, description="tunggu kartu terbuka penuh", wait_seconds=0.05)
 
         def _is_unavailable(i: int) -> bool:
             return (i in self.solved) or (now < self.paired_until.get(i, 0.0))
 
-        if self.pending_pair_second is not None:
-            idx2 = self.pending_pair_second
-            self.pending_pair_second = None
-            if self.pending_first_idx is not None:
-                self.paired_until[self.pending_first_idx] = now + 1.35
-                self.paired_until[idx2] = now + 1.35
-                self.pending_first_idx = None
-            self.last_click_at = now
-            return CardSolverAction(
-                kind="click_card",
-                click_point=centers[idx2],
-                description=f"pasangkan kartu #{idx2 + 1}",
-                wait_seconds=0.14,
-            )
+        def _pair_key(a: int, b: int) -> tuple[int, int]:
+            return (min(a, b), max(a, b))
 
-        # If one unknown card just flipped face-up, check if its pair is already known!
-        if self.pending_first_idx is not None and self.pending_first_idx in self.known_faces:
-            first_crop = self.known_faces[self.pending_first_idx]
-            best_idx: int | None = None
-            best_sim = 0.78
-            for k_idx, k_crop in self.known_faces.items():
-                if k_idx == self.pending_first_idx or _is_unavailable(k_idx):
+        def _best_partner_for(target_idx: int, pool: Sequence[int]) -> tuple[int | None, float, float]:
+            t_crop = self.known_faces.get(target_idx)
+            if t_crop is None:
+                return None, -1.0, -1.0
+            scored: list[tuple[float, int]] = []
+            for k_idx in pool:
+                if k_idx == target_idx or _is_unavailable(k_idx) or _pair_key(target_idx, k_idx) in self.rejected_pairs:
                     continue
-                sim = card_similarity(first_crop, k_crop)
-                if sim >= best_sim:
-                    best_sim = sim
-                    best_idx = k_idx
-            first_idx = self.pending_first_idx
-            self.pending_first_idx = None
-            if best_idx is not None:
-                self.paired_until[first_idx] = now + 1.35
-                self.paired_until[best_idx] = now + 1.35
+                k_crop = self.known_faces.get(k_idx)
+                if k_crop is None:
+                    continue
+                scored.append((pair_card_similarity(t_crop, k_crop), k_idx))
+            if not scored:
+                return None, -1.0, -1.0
+            scored.sort(reverse=True)
+            best_s, best_i = scored[0]
+            second_s = scored[1][0] if len(scored) > 1 else -1.0
+            return best_i, best_s, second_s
+
+        def _is_confident(best_s: float, second_s: float) -> bool:
+            return best_s >= 0.82 or (best_s >= 0.78 and (best_s - second_s) >= 0.08)
+
+        def _best_global_pair(pool: Sequence[int]) -> tuple[int, int] | None:
+            pair_scores: list[tuple[float, int, int]] = []
+            best_by_node: dict[int, list[tuple[float, int]]] = {i: [] for i in pool}
+            for pos_a, idx_a in enumerate(pool):
+                for idx_b in pool[pos_a + 1 :]:
+                    if _pair_key(idx_a, idx_b) in self.rejected_pairs:
+                        continue
+                    sim = pair_card_similarity(self.known_faces[idx_a], self.known_faces[idx_b])
+                    pair_scores.append((sim, idx_a, idx_b))
+                    best_by_node[idx_a].append((sim, idx_b))
+                    best_by_node[idx_b].append((sim, idx_a))
+            if not pair_scores:
+                return None
+            for node_list in best_by_node.values():
+                node_list.sort(reverse=True)
+            pair_scores.sort(reverse=True)
+            for sim, idx_a, idx_b in pair_scores:
+                if sim >= 0.82:
+                    return (idx_a, idx_b)
+                la = best_by_node[idx_a]
+                lb = best_by_node[idx_b]
+                mutual = bool(la and lb and la[0][1] == idx_b and lb[0][1] == idx_a)
+                sec_a = la[1][0] if len(la) > 1 else -1.0
+                sec_b = lb[1][0] if len(lb) > 1 else -1.0
+                if mutual and sim >= 0.78 and (sim - max(sec_a, sec_b)) >= 0.08:
+                    return (idx_a, idx_b)
+            return None
+
+        # State B: Exactly 1 card is currently face-up -> finish THIS pair before anything else!
+        if len(face_up_indices) == 1:
+            open_idx = face_up_indices[0]
+            if self.pending_pair_second is not None:
+                idx2 = self.pending_pair_second
+                self.pending_pair_second = None
+                self.pending_first_idx = None
+                self.pair_first_retries = 0
+                if (
+                    idx2 != open_idx
+                    and not _is_unavailable(idx2)
+                    and _pair_key(open_idx, idx2) not in self.rejected_pairs
+                    and (
+                        idx2 not in self.known_faces
+                        or open_idx not in self.known_faces
+                        or pair_card_similarity(self.known_faces[open_idx], self.known_faces[idx2]) >= 0.72
+                    )
+                ):
+                    self.attempted_pair = _pair_key(open_idx, idx2)
+                    self.paired_until[open_idx] = now + 1.85
+                    self.paired_until[idx2] = now + 1.85
+                    self.last_clicked_idx = idx2
+                    self.last_click_at = now
+                    return CardSolverAction(
+                        kind="click_card",
+                        click_point=centers[idx2],
+                        description=f"pasangkan kartu #{idx2 + 1}",
+                        wait_seconds=0.14,
+                    )
+
+            known_pool = [k for k in sorted(self.known_faces) if k != open_idx and not _is_unavailable(k)]
+            avail_others = [k for k in range(len(centers)) if k != open_idx and not _is_unavailable(k)]
+            best_idx, best_sim, second_sim = _best_partner_for(open_idx, known_pool)
+            if best_idx is not None and (_is_confident(best_sim, second_sim) or len(avail_others) == 1):
+                self.pending_first_idx = None
+                self.pending_pair_second = None
+                self.pair_first_retries = 0
+                self.attempted_pair = _pair_key(open_idx, best_idx)
+                self.paired_until[open_idx] = now + 1.85
+                self.paired_until[best_idx] = now + 1.85
+                self.last_clicked_idx = best_idx
                 self.last_click_at = now
                 return CardSolverAction(
                     kind="click_card",
                     click_point=centers[best_idx],
-                    description=f"cocokkan pasangan #{first_idx + 1} -> #{best_idx + 1}",
+                    description=f"cocokkan pasangan #{open_idx + 1} -> #{best_idx + 1}",
                     wait_seconds=0.14,
                 )
 
-        # Look for any known matching pair not yet solved
-        known_unsolved = [i for i in sorted(self.known_faces) if not _is_unavailable(i) and i not in face_up_indices]
-        for i_pos, idx_a in enumerate(known_unsolved):
-            for idx_b in known_unsolved[i_pos + 1 :]:
-                if card_similarity(self.known_faces[idx_a], self.known_faces[idx_b]) >= 0.78:
-                    self.pending_first_idx = idx_a
-                    self.pending_pair_second = idx_b
-                    self.last_click_at = now
-                    return CardSolverAction(
-                        kind="click_card",
-                        click_point=centers[idx_a],
-                        description=f"buka pasangan hafalan #{idx_a + 1}",
-                        wait_seconds=0.08,
-                    )
+            pick: int | None = None
+            unseen_others = [k for k in avail_others if k not in self.known_faces]
+            if unseen_others:
+                pick = unseen_others[0]
+            elif best_idx is not None:
+                pick = best_idx
+            elif avail_others:
+                non_rej = [k for k in avail_others if _pair_key(open_idx, k) not in self.rejected_pairs]
+                pick = non_rej[0] if non_rej else avail_others[0]
+            if pick is not None:
+                self.pending_first_idx = None
+                self.pending_pair_second = None
+                self.pair_first_retries = 0
+                self.attempted_pair = _pair_key(open_idx, pick)
+                self.last_clicked_idx = pick
+                self.last_click_at = now
+                return CardSolverAction(
+                    kind="click_card",
+                    click_point=centers[pick],
+                    description=f"buka kartu #{pick + 1}",
+                    wait_seconds=0.10,
+                )
 
-        # Otherwise probe next unseen unsolved card
+        # State C: 0 cards face-up (or >1 synthetic non-scroll fallback)
+        if self.pending_pair_second is not None:
+            if not on_cream_scroll:
+                idx2 = self.pending_pair_second
+                self.pending_pair_second = None
+                if self.pending_first_idx is not None:
+                    self.paired_until[self.pending_first_idx] = now + 1.35
+                    self.paired_until[idx2] = now + 1.35
+                    self.pending_first_idx = None
+                self.last_clicked_idx = idx2
+                self.last_click_at = now
+                return CardSolverAction(
+                    kind="click_card",
+                    click_point=centers[idx2],
+                    description=f"pasangkan kartu #{idx2 + 1}",
+                    wait_seconds=0.14,
+                )
+            if (
+                self.pending_first_idx is not None
+                and not _is_unavailable(self.pending_first_idx)
+                and self.pair_first_retries < 2
+            ):
+                self.pair_first_retries += 1
+                self.last_clicked_idx = self.pending_first_idx
+                self.last_click_at = now
+                return CardSolverAction(
+                    kind="click_card",
+                    click_point=centers[self.pending_first_idx],
+                    description=f"buka ulang kartu pertama #{self.pending_first_idx + 1}",
+                    wait_seconds=0.10,
+                )
+            self.pending_first_idx = None
+            self.pending_pair_second = None
+            self.pair_first_retries = 0
+
+        avail_all = [i for i in range(len(centers)) if not _is_unavailable(i)]
+        if len(avail_all) == 2 and on_cream_scroll:
+            a0, a1 = avail_all
+            self.pending_first_idx = a0
+            self.pending_pair_second = a1
+            self.pair_first_retries = 0
+            self.last_clicked_idx = a0
+            self.last_click_at = now
+            return CardSolverAction(
+                kind="click_card",
+                click_point=centers[a0],
+                description=f"buka pasangan hafalan #{a0 + 1}",
+                wait_seconds=0.10,
+            )
+
+        known_unsolved = [i for i in sorted(self.known_faces) if not _is_unavailable(i) and i not in face_up_indices]
+        best_pair = _best_global_pair(known_unsolved)
+        if best_pair is not None:
+            idx_a, idx_b = best_pair
+            self.pending_first_idx = idx_a
+            self.pending_pair_second = idx_b
+            self.pair_first_retries = 0
+            self.last_clicked_idx = idx_a
+            self.last_click_at = now
+            return CardSolverAction(
+                kind="click_card",
+                click_point=centers[idx_a],
+                description=f"buka pasangan hafalan #{idx_a + 1}",
+                wait_seconds=0.10,
+            )
+
+        # Probe next unseen unsolved card
         for idx in range(len(centers)):
             if not _is_unavailable(idx) and idx not in self.known_faces and idx not in face_up_indices:
                 self.pending_first_idx = idx
+                self.pending_pair_second = None
+                self.pair_first_retries = 0
+                self.last_clicked_idx = idx
                 self.last_click_at = now
                 return CardSolverAction(
                     kind="click_card",
                     click_point=centers[idx],
                     description=f"buka kartu #{idx + 1}",
-                    wait_seconds=0.08,
+                    wait_seconds=0.10,
                 )
 
-        # Fallback: click any unsolved face-down card
+        # End-game fallback when all remaining cards are already known (none cleared 0.82 yet)
+        if len(known_unsolved) >= 2:
+            fallback_pairs: list[tuple[float, int, int]] = []
+            for p_a, ia in enumerate(known_unsolved):
+                for ib in known_unsolved[p_a + 1 :]:
+                    if _pair_key(ia, ib) in self.rejected_pairs:
+                        continue
+                    sim_fb = pair_card_similarity(self.known_faces[ia], self.known_faces[ib])
+                    if sim_fb >= 0.50:
+                        fallback_pairs.append((sim_fb, ia, ib))
+            if fallback_pairs:
+                fallback_pairs.sort(reverse=True)
+                _s, fa, fb = fallback_pairs[0]
+                self.pending_first_idx = fa
+                self.pending_pair_second = fb
+                self.pair_first_retries = 0
+                self.last_clicked_idx = fa
+                self.last_click_at = now
+                return CardSolverAction(
+                    kind="click_card",
+                    click_point=centers[fa],
+                    description=f"buka pasangan hafalan #{fa + 1}",
+                    wait_seconds=0.10,
+                )
+            # Clear stale rejections involving remaining cards & re-capture lowest-quality card
+            rem_set = set(known_unsolved)
+            self.rejected_pairs = {p for p in self.rejected_pairs if p[0] not in rem_set and p[1] not in rem_set}
+            weakest = min(known_unsolved, key=lambda idx: self.known_face_sharpness.get(idx, 0.0))
+            self.known_faces.pop(weakest, None)
+            self.known_face_sharpness.pop(weakest, None)
+            self.pending_first_idx = weakest
+            self.pending_pair_second = None
+            self.pair_first_retries = 0
+            self.last_clicked_idx = weakest
+            self.last_click_at = now
+            return CardSolverAction(
+                kind="click_card",
+                click_point=centers[weakest],
+                description=f"buka ulang kartu #{weakest + 1}",
+                wait_seconds=0.10,
+            )
+
+        # Final fallback: click any unsolved face-down card
         for idx in range(len(centers)):
             if not _is_unavailable(idx) and idx not in face_up_indices:
                 self.pending_first_idx = idx
+                self.pending_pair_second = None
+                self.pair_first_retries = 0
+                self.last_clicked_idx = idx
                 self.last_click_at = now
                 return CardSolverAction(
                     kind="click_card",
                     click_point=centers[idx],
                     description=f"buka ulang kartu #{idx + 1}",
-                    wait_seconds=0.08,
+                    wait_seconds=0.10,
                 )
 
         return None

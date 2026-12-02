@@ -14,6 +14,7 @@ import numpy as np
 from bot.combat_slots import BattleHudSnapshot, CombatDecision
 from bot.progress import FriendCard
 from bot.village_popups import estimate_village_canvas_bounds
+from bot.vision import is_valid_local_template_override
 
 BRAIN_FILENAME = "nshub_brain.json"
 TEMPLATES_LOCAL_DIRNAME = "templates_local"
@@ -1168,6 +1169,14 @@ class SelfLearningBrain:
         self._marginal_streaks[name] = streak
         if streak < 2 or self.templates_local_dir is None or not self.persist:
             return None
+
+        if self.base_dir is not None:
+            orig_path = self.base_dir / "templates" / f"{name}.png"
+            if orig_path.is_file():
+                orig_raw = cv2.imread(str(orig_path), cv2.IMREAD_UNCHANGED)
+                if orig_raw is not None and not is_valid_local_template_override(crop_bgr, orig_raw):
+                    self._marginal_streaks[name] = 0
+                    return None
 
         try:
             self.templates_local_dir.mkdir(parents=True, exist_ok=True)

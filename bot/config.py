@@ -376,6 +376,18 @@ TEMPLATE_CATALOG: tuple[TemplateCatalogItem, ...] = (
         default_check_color=True,
     ),
     TemplateCatalogItem(
+        name="btn_class_offense",
+        title="7b-1b. Skill Class Offense / Heavy Attack (+150% Damage, 7 Chakra Ball)",
+        required=False,
+        instruction=(
+            "Ikon skill kelas Offense / Heavy Attack (7 Chakra Ball) — aktif 1x per battle setelah "
+            "mengumpulkan 7 bola Chakra (1 bola per turn) untuk +150% Attack Damage selama 1 turn."
+        ),
+        default_threshold=0.80,
+        default_brightness_tolerance=0.22,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
         name="btn_dodge",
         title="7b-2. Tombol Dodge (Saat Stun / Class Skill Cooldown)",
         required=False,

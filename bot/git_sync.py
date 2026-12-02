@@ -407,6 +407,42 @@ def check_update_available(base_dir: Path) -> UpdateCheckResult:
     return UpdateCheckResult(available=False, behind_count=0, latest_commit=_latest_commit_line(base_dir))
 
 
+def _unmerged_paths(base_dir: Path) -> list[str]:
+    res = _run_cmd(["git", "diff", "--name-only", "--diff-filter=U"], base_dir, timeout=10.0)
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def _has_conflict_markers(file_path: Path) -> bool:
+    if not file_path.is_file():
+        return False
+    try:
+        txt = file_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "<<<<<<< " in txt and ">>>>>>> " in txt
+
+
+def _cleanup_stale_git_conflicts(base_dir: Path) -> list[str]:
+    """Clear leftover rebase/merge states and unmerged (`UU`) index entries safely."""
+    git_dir = base_dir / ".git"
+    if (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists():
+        _run_cmd(["git", "rebase", "--abort"], base_dir, timeout=15.0)
+    if (git_dir / "MERGE_HEAD").exists():
+        _run_cmd(["git", "merge", "--abort"], base_dir, timeout=15.0)
+
+    cleared: list[str] = []
+    for rel in _unmerged_paths(base_dir):
+        target = base_dir / rel
+        if _has_conflict_markers(target):
+            _run_cmd(["git", "checkout", "HEAD", "--", rel], base_dir, timeout=15.0)
+        else:
+            _run_cmd(["git", "reset", "--", rel], base_dir, timeout=15.0)
+        cleared.append(rel)
+    return cleared
+
+
 def pull_latest_from_github(base_dir: Path, *, install_requirements: bool = True) -> GitSyncResult:
     """Pull latest updates from GitHub via Git or Zero-Git HTTP without overwriting config.json."""
     base_dir = Path(base_dir)
@@ -423,16 +459,24 @@ def pull_latest_from_github(base_dir: Path, *, install_requirements: bool = True
             commit_line=_latest_commit_line(base_dir),
         )
 
+    _cleanup_stale_git_conflicts(base_dir)
+
     before_head = _head_hash(base_dir)
     pull_res = _run_cmd(["git", "pull", "--rebase", "--autostash", "origin", branch], base_dir, timeout=120.0)
     if pull_res.returncode != 0:
         _run_cmd(["git", "rebase", "--abort"], base_dir, timeout=10.0)
         detail = (pull_res.stderr or pull_res.stdout).strip()
+        git_dir = base_dir / ".git"
+        if (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists():
+            _run_cmd(["git", "rebase", "--abort"], base_dir, timeout=15.0)
+        _cleanup_stale_git_conflicts(base_dir)
         return GitSyncResult(
             ok=False,
             changed=False,
             message=f"Gagal menarik update dari GitHub:\n{detail}",
         )
+
+    post_conflicts = _cleanup_stale_git_conflicts(base_dir)
 
     _run_cmd(["git", "branch", f"--set-upstream-to=origin/{branch}", branch], base_dir, timeout=10.0)
     _ensure_local_config(base_dir)
@@ -444,11 +488,17 @@ def pull_latest_from_github(base_dir: Path, *, install_requirements: bool = True
     if changed and install_requirements and (base_dir / "requirements.txt").is_file():
         _run_cmd([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"], base_dir, timeout=180.0)
 
+    conflict_note = ""
+    if post_conflicts:
+        conflict_note = (
+            f"\n(Konflik pada {', '.join(post_conflicts)} dipulihkan otomatis ke versi update agar aplikasi tetap bisa dibuka; cadangan lokal tersimpan di git stash.)"
+        )
+
     if changed:
         return GitSyncResult(
             ok=True,
             changed=True,
-            message=f"Update terbaru berhasil diunduh dari GitHub ({branch})!",
+            message=f"Update terbaru berhasil diunduh dari GitHub ({branch})!{conflict_note}",
             commit_line=commit_line,
         )
     return GitSyncResult(

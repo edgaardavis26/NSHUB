@@ -4531,7 +4531,11 @@ class CombatScriptEngineTests(unittest.TestCase):
             tmpl_dir = app_dir / "templates"
             tmpl_dir.mkdir(parents=True, exist_ok=True)
             orig_patch = make_distinct_patch(20, 40, (60, 80, 100), (140, 140, 140), "grid")
-            healed_patch = make_distinct_patch(20, 40, (210, 190, 90), (20, 40, 60), "bars")
+            healed_patch = np.clip(
+                orig_patch.astype(np.int16) + np.array([14, 18, 22], dtype=np.int16),
+                0,
+                255,
+            ).astype(np.uint8)
             cv2.imwrite(str(tmpl_dir / "btn_mission_room.png"), orig_patch)
             self.assertIsNone(
                 brain.record_marginal_template_match("btn_mission_room", healed_patch, 0.81, threshold=0.80)
@@ -9380,6 +9384,1340 @@ class V21UpgradeTests(unittest.TestCase):
             out4 = runner.step()
             self.assertEqual(runner.runs_completed, 1)
             self.assertEqual(out4.clicked_template, "learned_patch_1")
+
+    def test_cross_pc_auto_calibration_stage_lock_raster_and_restart_resume(self) -> None:
+        from unittest.mock import patch
+        import run_bot
+        from bot.browser_cdp import CdpBrowserSession, MonitorBounds
+        from bot.combat_slots import locate_battle_anchor_with_scale
+        from bot.scene_engine import ActiveSceneEngine, SceneFingerprint, compute_pc_fingerprint
+        from bot.village_popups import estimate_village_canvas_bounds
+
+        # 1) PC fingerprint & ActiveSceneEngine.ensure_pc_environment + canonical healed crop reload
+        fp1 = compute_pc_fingerprint([MonitorBounds(0, 0, 1920, 1080, True)], browser_hint="browser_cdp")
+        fp2 = compute_pc_fingerprint([MonitorBounds(0, 0, 2560, 1440, True)], browser_hint="browser_cdp")
+        self.assertNotEqual(fp1, fp2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            t_dir = app_dir / "templates"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            orig_patch = make_distinct_patch(36, 100, (50, 150, 220), (240, 240, 240), "bars")
+            cv2.imwrite(str(t_dir / "btn_mission_room.png"), orig_patch)
+
+            eng = ActiveSceneEngine(app_dir)
+            # First migration sets fingerprint without wiping
+            self.assertFalse(eng.ensure_pc_environment(fp1))
+            eng.update_pc_calibration(stage_w=1280, stage_h=720, detected_scale=1.33)
+            scene_fp = SceneFingerprint(scene_type="village", dhash_hex="abcd1234abcd1234", color_sig=(1,) * 48)
+            eng.scenes["sc_1"] = {"dhash_hex": "abcd1234abcd1234", "seen_count": 1}
+            # Record scaled 1.33x heal crop with canonical_size=(100, 36)
+            scaled_heal = cv2.resize(orig_patch, (133, 48), interpolation=cv2.INTER_CUBIC)
+            saved_norm = eng._save_healed_template("btn_mission_room", scaled_heal, canonical_size=(100, 36))
+            self.assertIsNotNone(saved_norm)
+            assert saved_norm is not None
+            self.assertEqual(saved_norm.shape[:2], (36, 100))
+
+            cfg_reload = BotConfig(
+                templates_dir="templates",
+                templates={
+                    "btn_mission_room": TemplateSpec(name="btn_mission_room", filename="btn_mission_room.png")
+                },
+            )
+            reloaded_tmpls = load_templates(cfg_reload, app_dir)
+            self.assertIn("btn_mission_room", reloaded_tmpls)
+            self.assertEqual((reloaded_tmpls["btn_mission_room"].width, reloaded_tmpls["btn_mission_room"].height), (100, 36))
+
+            # Moving to PC 2 resets calibration/healed_templates while keeping scene graph
+            self.assertTrue(eng.ensure_pc_environment(fp2))
+            self.assertEqual(eng.pc_calibration["detected_scale"], 1.0)
+            self.assertEqual(eng.pc_calibration["last_stage_w"], 0)
+            self.assertEqual(eng.healed_templates, [])
+            self.assertIn("sc_1", eng.scenes)
+            self.assertFalse(eng.ensure_pc_environment(fp2))
+            _ = scene_fp
+
+        # 2) Wide pillarbox stage trim (1904x985 wrapper with centered 1200x985 content) & CDP scale guard
+        f_pillar = np.full((985, 1904, 3), 18, dtype=np.uint8)
+        f_pillar[40:940, 352:1552] = (75, 110, 145)
+        cv2.circle(f_pillar, (952, 490), 110, (220, 180, 90), -1)
+        bx, by, bw, bh = estimate_village_canvas_bounds(f_pillar, stage_rect=(0, 0, 1904, 985))
+        self.assertGreaterEqual(bx, 340)
+        self.assertLessEqual(bw, 1220)
+        self.assertGreaterEqual(bw, 1180)
+        self.assertEqual(bh, 985)
+
+        sess = CdpBrowserSession(port=9222, auto_launch=False, normalize_stage_scale=True, canonical_stage_width=960)
+        with patch.object(sess, "call", return_value={"result": {"value": [1904, 985, 1.0, 1904, 0, 0, 985]}}):
+            sess._refresh_css_scale(1904, 985)
+        # Wide pillarbox wrapper 1904x985 must NOT collapse norm_x down to ~0.50!
+        self.assertGreaterEqual(sess._norm_x, 0.55)
+
+        # 3) TemplateMatcher raster-resilient edge fallback accepts slight GPU blur/tint shift, rejects dimmed cooldown
+        matcher = TemplateMatcher()
+        btn_orig = make_distinct_patch(44, 110, (35, 145, 220), (245, 245, 245), "bars")
+        t_btn = load_template_from_array(
+            TemplateSpec(name="btn_test", filename="btn_test.png", threshold=0.88, brightness_tolerance=0.22, check_color=True),
+            btn_orig,
+        )
+        # Subtle Gaussian blur + small channel shift (~GPU raster diff) -> fails strict 0.88 if strong enough, passes edge
+        blurred = cv2.GaussianBlur(btn_orig, (5, 5), 1.4).astype(np.int16)
+        blurred[:, :, 0] = np.clip(blurred[:, :, 0] + 18, 0, 255)
+        blurred[:, :, 2] = np.clip(blurred[:, :, 2] - 12, 0, 255)
+        f_blur = np.full((200, 260, 3), 24, dtype=np.uint8)
+        f_blur[50:94, 70:180] = blurred.astype(np.uint8)
+        r_blur = matcher._inspect_exact(f_blur, t_btn)
+        self.assertTrue(r_blur.matched, msg=f"Expected raster-resilient match, got {r_blur}")
+
+        f_dim = np.full((200, 260, 3), 24, dtype=np.uint8)
+        dim_patch = (btn_orig.astype(np.float32) * 0.35).astype(np.uint8)
+        f_dim[50:94, 70:180] = dim_patch
+        r_dim = matcher._inspect_exact(f_dim, t_btn)
+        self.assertFalse(r_dim.matched)
+
+        # 4) BossMissionRunner calibrates 1.33x scale from nav template, matches non-nav mission row, and 1.40x battle HUD
+        p_room = make_distinct_patch(36, 96, (40, 120, 200), (245, 240, 210), "bars")
+        p_row = make_distinct_patch(34, 150, (80, 140, 70), (250, 245, 220), "cross")
+        tmpls_sc = {
+            "btn_mission_room": load_template_from_array(
+                TemplateSpec(name="btn_mission_room", filename="btn_mission_room.png", threshold=0.82, check_color=False),
+                p_room,
+            ),
+            "mission_fierce_cats": load_template_from_array(
+                TemplateSpec(name="mission_fierce_cats", filename="mission_fierce_cats.png", threshold=0.82, check_color=False),
+                p_row,
+            ),
+        }
+        clk = FakeClock()
+        f_scaled = np.full((800, 1280, 3), 24, dtype=np.uint8)
+        rsz_room = cv2.resize(p_room, (round(96 * 1.33), round(36 * 1.33)), interpolation=cv2.INTER_CUBIC)
+        rsz_row = cv2.resize(p_row, (round(150 * 1.33), round(34 * 1.33)), interpolation=cv2.INTER_CUBIC)
+        f_scaled[200 : 200 + rsz_room.shape[0], 300 : 300 + rsz_room.shape[1]] = rsz_room
+        f_scaled[400 : 400 + rsz_row.shape[0], 500 : 500 + rsz_row.shape[1]] = rsz_row
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            runner_sc = BossMissionRunner(
+                BotConfig(mission_mode="fierce_cats", auto_recruit_friends=False, auto_login_enabled=False),
+                tmpls_sc,
+                FakeScreenBackend([f_scaled]),
+                FakeInputBackend(clk),
+                clock=clk,
+                base_dir=Path(tmp2),
+            )
+            res_room = runner_sc._inspect("btn_mission_room", f_scaled, 0, 0)
+            self.assertIsNotNone(res_room)
+            assert res_room is not None
+            self.assertTrue(res_room.matched)
+            self.assertAlmostEqual(float(runner_sc._cross_pc_scale or 0.0), 1.33, places=2)
+            # Non-nav template MUST now match automatically via persisted/calibrated scale
+            res_row = runner_sc._inspect("mission_fierce_cats", f_scaled, 0, 0)
+            self.assertIsNotNone(res_row)
+            assert res_row is not None
+            self.assertTrue(res_row.matched)
+
+        # 1.40x battle HUD detection with hint_scale=1.40
+        atk_52 = make_distinct_patch(53, 52, (40, 100, 210), (245, 245, 245), "triangle")
+        chg_52 = make_distinct_patch(53, 52, (200, 140, 30), (245, 245, 245), "circle")
+        t_atk = load_template_from_array(TemplateSpec("btn_attack", "btn_attack.png", threshold=0.80, check_color=False), atk_52)
+        t_chg = load_template_from_array(TemplateSpec("btn_charge", "btn_charge.png", threshold=0.80, check_color=False), chg_52)
+        sc_b = 1.40
+        f_b140 = np.full((900, 1400, 3), 24, dtype=np.uint8)
+        ax0, ay0 = int(round(436 * sc_b)), int(round(358 * sc_b))
+        cx0, cy0 = ax0, ay0 + int(round(55 * sc_b))
+        atk_140 = cv2.resize(atk_52, (int(round(52 * sc_b)), int(round(53 * sc_b))), interpolation=cv2.INTER_CUBIC)
+        chg_140 = cv2.resize(chg_52, (int(round(52 * sc_b)), int(round(53 * sc_b))), interpolation=cv2.INTER_CUBIC)
+        f_b140[ay0 : ay0 + atk_140.shape[0], ax0 : ax0 + atk_140.shape[1]] = atk_140
+        f_b140[cy0 : cy0 + chg_140.shape[0], cx0 : cx0 + chg_140.shape[1]] = chg_140
+        # Draw vivid skill slot textures around the bar so _has_battle_bar_slots passes at 1.40x
+        slot_sz = int(round(47 * sc_b))
+        for dx, dy in ((-217, 35), (274, 35)):
+            sx = ax0 + int(round(dx * sc_b))
+            sy = ay0 + int(round(dy * sc_b))
+            f_b140[sy : sy + slot_sz, sx : sx + slot_sz] = make_distinct_patch(
+                slot_sz, slot_sz, (50, 160, 190), (240, 230, 140), "bars"
+            )
+        found_b140 = locate_battle_anchor_with_scale(
+            f_b140,
+            matcher,
+            {"btn_attack": t_atk, "btn_charge": t_chg},
+            hint_scale=1.40,
+        )
+        self.assertIsNotNone(found_b140)
+        assert found_b140 is not None
+        self.assertAlmostEqual(found_b140[2], 1.40, places=2)
+
+        # 5) build_restart_argv auto-resumes ON when active, preserves --start-paused when paused
+        self.assertEqual(
+            run_bot.build_restart_argv(["run_bot.py", "--browser-bg", "--start-paused", "--countdown", "3"], was_active=True),
+            ["run_bot.py", "--browser-bg", "--countdown", "0"],
+        )
+        self.assertEqual(
+            run_bot.build_restart_argv(["run_bot.py", "--browser-bg", "--start-paused"], was_active=False),
+            ["run_bot.py", "--browser-bg", "--start-paused"],
+        )
+
+    def test_corrupted_local_template_rejection_select_char_guard_and_cdp_iframe_tier(self) -> None:
+        from bot.browser_cdp import CdpBrowserSession
+        from bot.combat_slots import CHAR_PLAY_FALLBACK_REL, detect_character_play_button
+        from bot.scene_engine import ActiveSceneEngine
+        from bot.vision import is_valid_local_template_override
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            t_dir = app_dir / "templates"
+            tl_dir = app_dir / "templates_local"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            tl_dir.mkdir(parents=True, exist_ok=True)
+
+            orig_play = make_distinct_patch(39, 120, (20, 145, 25), (255, 255, 255), "cross")
+            cv2.imwrite(str(t_dir / "btn_play_character.png"), orig_play)
+
+            # Poisoned border strip with high variance (green top + brown bottom, no white Play text)
+            poison_play = np.zeros((39, 120, 3), dtype=np.uint8)
+            poison_play[:12, :] = (20, 140, 50)
+            poison_play[12:, :] = (10, 45, 95)
+            self.assertGreaterEqual(float(poison_play.std()), 16.0)
+            self.assertFalse(is_valid_local_template_override(poison_play, orig_play))
+            cv2.imwrite(str(tl_dir / "btn_play_character.png"), poison_play)
+
+            # 1) load_templates rejects poisoned override and keeps canonical orig_play
+            cfg = BotConfig(
+                templates_dir="templates",
+                templates={
+                    "btn_play_character": TemplateSpec(
+                        name="btn_play_character",
+                        filename="btn_play_character.png",
+                        threshold=0.78,
+                    ),
+                    "popup_select_character": TemplateSpec(
+                        name="popup_select_character",
+                        filename="popup_select_character.png",
+                        threshold=0.78,
+                    ),
+                },
+            )
+            hdr_patch = make_distinct_patch(40, 220, (120, 90, 40), (240, 240, 240), "bars")
+            cv2.imwrite(str(t_dir / "popup_select_character.png"), hdr_patch)
+
+            tmpls = load_templates(cfg, app_dir)
+            loaded_play = tmpls["btn_play_character"].bgr
+            ncc_loaded = float(cv2.matchTemplate(loaded_play, orig_play, cv2.TM_CCOEFF_NORMED)[0, 0])
+            self.assertGreater(ncc_loaded, 0.99)
+
+            # 2) ActiveSceneEngine refuses low-NCC heal crop & purges templates_local/*.png on PC switch
+            eng = ActiveSceneEngine(app_dir)
+            self.assertFalse(eng.ensure_pc_environment("pc_alpha_001"))
+            self.assertIsNone(eng._save_healed_template("btn_play_character", poison_play, canonical_size=(120, 39)))
+            (tl_dir / "stale_extra.png").write_bytes(b"stale")
+            self.assertTrue(eng.ensure_pc_environment("pc_beta_002"))
+            self.assertFalse((tl_dir / "btn_play_character.png").exists())
+            self.assertFalse((tl_dir / "stale_extra.png").exists())
+
+            # 3) detect_character_play_button rejects out-of-region match & honors prefer_anchor_fallback
+            matcher = TemplateMatcher()
+            frame = np.full((600, 960, 3), 28, dtype=np.uint8)
+            hx, hy = 100, 30
+            frame[hy : hy + 40, hx : hx + 220] = hdr_patch
+            # Out-of-region decoy Play patch at (10, 10)
+            frame[10 : 10 + 39, 10 : 10 + 120] = orig_play
+            expected_anchor = (
+                hx + CHAR_PLAY_FALLBACK_REL[0],
+                hy + CHAR_PLAY_FALLBACK_REL[1],
+                CHAR_PLAY_FALLBACK_REL[2],
+                CHAR_PLAY_FALLBACK_REL[3],
+            )
+            res_guarded = detect_character_play_button(
+                frame, matcher, tmpls, header_box=(hx, hy, 220, 40)
+            )
+            self.assertIsNotNone(res_guarded)
+            assert res_guarded is not None
+            self.assertEqual(res_guarded.reason, "select_char_play_anchor")
+            self.assertEqual(res_guarded.box, expected_anchor)
+
+            # Now place valid Play patch near expected anchor; normal mode finds template, fallback forces anchor
+            frame2 = frame.copy()
+            frame2[10 : 10 + 39, 10 : 10 + 120] = 28
+            frame2[492 : 492 + 39, 745 : 745 + 120] = orig_play
+            res_normal = detect_character_play_button(
+                frame2, matcher, tmpls, header_box=(hx, hy, 220, 40), prefer_anchor_fallback=False
+            )
+            self.assertIsNotNone(res_normal)
+            assert res_normal is not None
+            self.assertEqual(res_normal.box, (745, 492, 120, 39))
+
+            res_forced = detect_character_play_button(
+                frame2, matcher, tmpls, header_box=(hx, hy, 220, 40), prefer_anchor_fallback=True
+            )
+            self.assertIsNotNone(res_forced)
+            assert res_forced is not None
+            self.assertEqual(res_forced.reason, "select_char_play_anchor")
+            self.assertEqual(res_forced.box, expected_anchor)
+
+            # 4) CdpBrowserSession.ensure_connected never hijacks saved_port with require_hint_match=False
+            sess = CdpBrowserSession(port=9224, auto_launch=True, profile_dir=app_dir / "prof")
+            connect_calls: list[tuple[int | None, bool]] = []
+
+            class _DeadProc:
+                returncode = 0
+
+                def poll(self) -> int:
+                    return 0
+
+            def fake_connect(port: int | None = None, *, require_hint_match: bool = True) -> bool:
+                connect_calls.append((port, require_hint_match))
+                if port == 9223 and require_hint_match:
+                    sess._ws = object()  # type: ignore[assignment]
+                    return True
+                return False
+
+            sess._read_saved_port = lambda: 9222  # type: ignore[method-assign]
+            sess._connect_existing = fake_connect  # type: ignore[method-assign]
+            sess._launch_browser = lambda *, safe_gpu=False: setattr(sess, "_launched_proc", _DeadProc())  # type: ignore[method-assign]
+            sess._navigate_tab_if_needed_locked = lambda: None  # type: ignore[method-assign]
+            sess._schedule_startup_scroll = lambda: None  # type: ignore[method-assign]
+            sess.ensure_connected(wait_seconds=1.0)
+            self.assertNotIn((9222, False), connect_calls)
+            self.assertIn((9224, False), connect_calls)
+            self.assertIn((9223, True), connect_calls)
+
+    def test_scroll_card_start_not_hijacked_by_kekkai_seal_on_tall_friendbar_frame(self) -> None:
+        from bot.card_minigame import (
+            SCROLL_DECK_XS_REL,
+            SCROLL_DECK_Y_REL,
+            SCROLL_START_BOX_REL,
+            detect_scroll_card_board,
+        )
+        from bot.seal_minigame import detect_kekkai_seal_board
+
+        frame = np.full((846, 960, 3), 48, dtype=np.uint8)
+        # Wide cream scroll (100..873, 44..404) + orange wooden scroll rollers
+        cv2.rectangle(frame, (100, 44), (873, 404), (205, 250, 250), -1)
+        cv2.rectangle(frame, (60, 35), (100, 412), (10, 145, 235), -1)
+        cv2.rectangle(frame, (873, 35), (915, 412), (10, 145, 235), -1)
+        # Red [Start] button
+        sx0, sy0, sx1, sy1 = (int(v) for v in SCROLL_START_BOX_REL)
+        cv2.rectangle(frame, (sx0, sy0), (sx1, sy1), (10, 15, 190), -1)
+        # 10 patterned dark-orange cards along y=476
+        card_back = np.full((64, 52, 3), 24, dtype=np.uint8)
+        cv2.rectangle(card_back, (3, 3), (48, 60), (40, 110, 210), 4)
+        cv2.circle(card_back, (26, 32), 14, (30, 150, 235), -1)
+        cv2.line(card_back, (8, 8), (44, 56), (15, 15, 15), 3)
+        cy = int(round(SCROLL_DECK_Y_REL))
+        for dx in SCROLL_DECK_XS_REL:
+            cx = int(round(dx))
+            frame[cy - 32 : cy + 32, cx - 26 : cx + 26] = card_back
+        # Orange/brown Friend Bar region at y=550..840
+        cv2.rectangle(frame, (0, 550), (960, 840), (35, 95, 165), -1)
+
+        self.assertIsNone(detect_kekkai_seal_board(frame))
+        board = detect_scroll_card_board(frame)
+        self.assertIsNotNone(board)
+        assert board is not None
+        self.assertTrue(board.start_visible)
+
+        clock = FakeClock()
+        cfg = BotConfig(
+            mission_mode="cat_msn172",
+            auto_recruit_friends=False,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        runner = BossMissionRunner(cfg, {}, FakeScreenBackend([frame]), FakeInputBackend(clock), clock=clock)
+        out = runner.step()
+        self.assertEqual(out.action, "card_click_start")
+        assert out.click_point is not None
+        self.assertTrue(sx0 <= out.click_point[0] <= sx1)
+        self.assertTrue(sy0 <= out.click_point[1] <= sy1)
+
+    def test_mission_title_ocr_dynamic_tp_selection_confirm_guard_and_5x2_pair_cards(self) -> None:
+        import sys
+        from unittest.mock import patch
+        from bot.card_minigame import MemoryPairGridSolver, is_pair_card_board_visible
+        from bot.mission_ocr import (
+            is_mission_title_match,
+            match_mission_row_by_title,
+            ocr_title_crops_batch,
+            preprocess_outlined_title_crop,
+        )
+
+        # 1) Real WinRT OCR on real Mission Room title templates
+        real_samples = [
+            ("templates/mission_assassins_plot.png", "The Assassins' Plot"),
+            ("templates/mission_fierce_cats.png", "Fierce Cats Gone Wild"),
+            ("templates/mission_blacksmith_trouble.png", "Blacksmith's Trouble"),
+            ("templates/mission_rock_village.png", "Request from the Rock Village"),
+        ]
+        repo_root = Path(__file__).resolve().parent.parent
+        loaded_crops = []
+        for rel_p, expected_title in real_samples:
+            img_c = cv2.imread(str(repo_root / rel_p))
+            self.assertIsNotNone(img_c, f"Missing template fixture {rel_p}")
+            assert img_c is not None
+            self.assertIsNotNone(preprocess_outlined_title_crop(img_c), f"Preprocess failed on {rel_p}")
+            loaded_crops.append((img_c, expected_title))
+        if sys.platform == "win32":
+            ocr_outs = ocr_title_crops_batch([c for c, _ in loaded_crops], timeout=10.0)
+            for ocr_txt, (_, expected_title) in zip(ocr_outs, loaded_crops):
+                self.assertTrue(
+                    is_mission_title_match(ocr_txt, expected_title),
+                    f"Real WinRT OCR failed: got={ocr_txt!r}, expected={expected_title!r}",
+                )
+
+        # 2) Disambiguation & distinguishing-token guard
+        self.assertFalse(is_mission_title_match("Secret TP Scroll", "Another TP Scroll"))
+        self.assertFalse(is_mission_title_match("Weird Potion", "Dangerous Potion"))
+        self.assertFalse(is_mission_title_match("Dangerous Potion", "Weird Potion"))
+        self.assertTrue(is_mission_title_match("Lv40 An0ther TP Scro11", "Another TP Scroll"))
+        hit_row = match_mission_row_by_title(
+            ["The Kekkai in the Forest", "Another TP Scroll", "Weird Potion"],
+            "[TP] Lv 40 · Another TP Scroll (Hal 2·B1)",
+        )
+        self.assertIsNotNone(hit_row)
+        assert hit_row is not None
+        self.assertEqual(hit_row[0], 1)
+
+        # 3) Dynamic TP Title Picker (shifted row + confirm Back guard + missing-mission stop)
+        grade_patch = make_distinct_patch(65, 307, (220, 120, 30), (245, 235, 190), "bars")
+        ok_patch = make_distinct_patch(44, 43, (40, 200, 60), (245, 245, 245), "circle")
+        tmpls = {
+            "btn_grade_a_mission": load_template_from_array(
+                TemplateSpec("btn_grade_a_mission", "btn_grade_a_mission.png", threshold=0.80, check_color=True),
+                grade_patch,
+            ),
+            "btn_mission_confirm_ok": load_template_from_array(
+                TemplateSpec("btn_mission_confirm_ok", "btn_mission_confirm_ok.png", threshold=0.80, check_color=True),
+                ok_patch,
+            ),
+        }
+
+        def _draw_outlined_text(canvas: np.ndarray, x0: int, y0: int, text: str) -> None:
+            cv2.putText(canvas, text, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (10, 10, 10), 4, cv2.LINE_AA)
+            cv2.putText(canvas, text, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (250, 250, 250), 2, cv2.LINE_AA)
+
+        f_story = np.full((780, 960, 3), 36, dtype=np.uint8)
+        f_story[260:325, 520:827] = grade_patch  # acx=673, acy=292
+
+        f_tp_1page = np.full((780, 960, 3), 90, dtype=np.uint8)
+        cv2.rectangle(f_tp_1page, (350, 145), (720, 390), (85, 105, 130), -1)
+        _draw_outlined_text(f_tp_1page, 370, 185, "The Kekkai in the Forest")
+        _draw_outlined_text(f_tp_1page, 370, 274, "Another TP Scroll")
+        _draw_outlined_text(f_tp_1page, 370, 363, "Weird Potion")
+
+        f_confirm = np.full((780, 960, 3), 90, dtype=np.uint8)
+        f_confirm[500:544, 780:823] = ok_patch  # ok center = (801, 522)
+        cv2.rectangle(f_confirm, (380, 250), (750, 305), (90, 110, 135), -1)
+        _draw_outlined_text(f_confirm, 410, 288, "Mission Confirm Title")
+
+        clock = FakeClock()
+        cfg_tp = BotConfig(
+            mission_mode="cat_msn173",
+            auto_recruit_friends=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        # Flow: f_story (Other tab) -> f_tp_1page (TP list) -> f_tp_1page (select Row 2)
+        # -> f_confirm (wrong title Back!) -> f_tp_1page (reselect Row 2) -> f_confirm (OK!)
+        ocr_seq = [
+            ["The Kekkai in the Forest", "Another TP Scroll", "Weird Potion"],
+            ["Weird Potion"],
+            ["The Kekkai in the Forest", "Another TP Scroll", "Weird Potion"],
+            ["Another TP Scroll"],
+        ]
+
+        def _fake_ocr(crops, *, timeout: float = 5.0):
+            return ocr_seq.pop(0) if ocr_seq else [""] * len(crops)
+
+        with patch("bot.runner.ocr_title_crops_batch", side_effect=_fake_ocr):
+            r_pick = BossMissionRunner(
+                cfg_tp,
+                tmpls,
+                FakeScreenBackend([f_story, f_tp_1page, f_tp_1page, f_confirm, f_tp_1page, f_confirm]),
+                FakeInputBackend(clock),
+                clock=clock,
+            )
+            out1 = r_pick.step()
+            self.assertEqual(out1.action, "click_mission_other_tab")
+            clock.advance(0.4)
+            out2 = r_pick.step()
+            self.assertEqual(out2.action, "click_grade_a_mission")
+            clock.advance(0.2)
+            out3 = r_pick.step()
+            self.assertEqual(out3.action, "select_cat_msn173")
+            self.assertEqual(out3.clicked_template, "custom_row_2")
+            clock.advance(0.2)
+            out4 = r_pick.step()
+            self.assertEqual(out4.action, "reject_wrong_mission_confirm")
+            clock.advance(0.2)
+            out5 = r_pick.step()
+            self.assertEqual(out5.action, "select_cat_msn173")
+            self.assertEqual(out5.clicked_template, "custom_row_2")
+            clock.advance(0.2)
+            out6 = r_pick.step()
+            self.assertEqual(out6.action, "confirm_cat_msn173")
+
+            # Missing TP mission on 1-page list stops safely after double check
+            r_miss = BossMissionRunner(
+                cfg_tp,
+                tmpls,
+                FakeScreenBackend([f_story, f_tp_1page, f_tp_1page, f_tp_1page]),
+                FakeInputBackend(clock),
+                clock=clock,
+            )
+            with patch("bot.runner.ocr_title_crops_batch", return_value=["Weird Potion", "Dangerous Potion", ""]):
+                r_miss.step()
+                clock.advance(0.4)
+                r_miss.step()
+                clock.advance(0.2)
+                m_out1 = r_miss.step()
+                self.assertEqual(m_out1.action, "debounce_nav")
+                clock.advance(0.2)
+                m_out2 = r_miss.step()
+                self.assertEqual(m_out2.action, "mission_not_found_completed_stop")
+                self.assertEqual(m_out2.stop_reason, StopReason.MAX_RUNS_REACHED)
+
+        # 4) 5x2 (Another TP Scroll) Dynamic Pair Grid + Shifted Start Button
+        card_back = np.full((64, 52, 3), 24, dtype=np.uint8)
+        cv2.rectangle(card_back, (3, 3), (48, 60), (40, 110, 210), 4)
+        cv2.circle(card_back, (26, 32), 14, (30, 150, 235), -1)
+        cv2.line(card_back, (8, 8), (44, 56), (15, 15, 15), 3)
+        face_a = make_distinct_patch(64, 52, (40, 200, 80), (245, 245, 245), "circle")
+        face_b = make_distinct_patch(64, 52, (220, 80, 40), (245, 245, 245), "cross")
+
+        def _make_5x2_base() -> np.ndarray:
+            f = np.full((780, 960, 3), 46, dtype=np.uint8)
+            cv2.rectangle(f, (176, 134), (792, 514), (205, 250, 250), -1)
+            return f
+
+        f_5x2_start = _make_5x2_base()
+        # Shifted red [Start] button at y=190..242 (above classic 5x4 Start box y=285..365!)
+        cv2.rectangle(f_5x2_start, (390, 190), (590, 242), (10, 15, 195), -1)
+        solver_5x2 = MemoryPairGridSolver()
+        self.assertTrue(is_pair_card_board_visible(f_5x2_start))
+        s_act = solver_5x2.step(f_5x2_start, 1.0)
+        self.assertIsNotNone(s_act)
+        assert s_act is not None
+        self.assertEqual(s_act.kind, "click_start")
+        assert s_act.click_point is not None
+        self.assertTrue(390 <= s_act.click_point[0] <= 590)
+        self.assertTrue(190 <= s_act.click_point[1] <= 242)
+
+        xs_5x2 = (250, 340, 430, 520, 610)
+        ys_5x2 = (255, 380)
+        centers_5x2 = [(x, y) for y in ys_5x2 for x in xs_5x2]
+
+        f_5x2_backs = _make_5x2_base()
+        for cx, cy in centers_5x2:
+            f_5x2_backs[cy - 32 : cy + 32, cx - 26 : cx + 26] = card_back
+
+        act1 = solver_5x2.step(f_5x2_backs, 2.0)
+        self.assertIsNotNone(act1)
+        assert act1 is not None
+        self.assertEqual(len(solver_5x2.dynamic_centers), 10)
+        self.assertEqual(act1.kind, "click_card")
+        self.assertEqual(act1.click_point, centers_5x2[0])
+
+        # Flip card #0 -> face_a; solver probes card #1
+        f_flip1 = f_5x2_backs.copy()
+        c0x, c0y = centers_5x2[0]
+        f_flip1[c0y - 32 : c0y + 32, c0x - 26 : c0x + 26] = face_a
+        act2 = solver_5x2.step(f_flip1, 2.5)
+        self.assertIsNotNone(act2)
+        assert act2 is not None
+        self.assertEqual(act2.click_point, centers_5x2[1])
+
+        # Card #1 reveals face_b (mismatch), then flips close; probe card #2 = face_a -> immediately matches #0!
+        f_flip2 = f_flip1.copy()
+        c1x, c1y = centers_5x2[1]
+        f_flip2[c1y - 32 : c1y + 32, c1x - 26 : c1x + 26] = face_b
+        solver_5x2.step(f_flip2, 3.0)  # waits for 2 cards to close or advances
+        act_c3 = solver_5x2.step(f_5x2_backs, 4.5)
+        self.assertIsNotNone(act_c3)
+        assert act_c3 is not None
+        self.assertEqual(act_c3.click_point, centers_5x2[2])
+
+        f_flip3 = f_5x2_backs.copy()
+        c2x, c2y = centers_5x2[2]
+        f_flip3[c2y - 32 : c2y + 32, c2x - 26 : c2x + 26] = face_a
+        act_match = solver_5x2.step(f_flip3, 5.0)
+        self.assertIsNotNone(act_match)
+        assert act_match is not None
+        self.assertEqual(act_match.click_point, centers_5x2[0])
+
+    def test_scroll_card_skill5_8cards_glow_and_long_reveal(self) -> None:
+        from bot.card_minigame import (
+            CARD_CROP_HALF_H_REF,
+            CARD_CROP_HALF_W_REF,
+            SCROLL_DECK_XS_REL,
+            SCROLL_DECK_Y_REL,
+            SCROLL_H_REF,
+            SCROLL_ICON_XS_REL,
+            SCROLL_ICON_Y_REL,
+            SCROLL_START_BOX_REL,
+            SCROLL_W_REF,
+            SCROLL_X0_REL,
+            SCROLL_Y0_REL,
+            ScrollCardSequenceSolver,
+            detect_scroll_card_board,
+            match_target_sequence_to_deck,
+        )
+
+        # Distinct dark/orange upper card back (like black+flame Skill 5/5 icon back) vs brown deck back
+        upper_back = np.full((80, 66, 3), 24, dtype=np.uint8)
+        cv2.rectangle(upper_back, (4, 4), (61, 75), (45, 45, 55), 3)
+        cv2.circle(upper_back, (33, 62), 18, (25, 130, 240), -1)  # flame glow bottom
+        cv2.putText(upper_back, "NS", (14, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (240, 240, 240), 2)
+
+        # Glowing / brightened first card back in answering phase (fails _is_card_back_like dark_frac!)
+        upper_back_glow = np.clip(upper_back.astype(np.int16) + np.array([82, 82, 82]), 0, 255).astype(np.uint8)
+
+        lower_back = np.full((80, 66, 3), 50, dtype=np.uint8)
+        cv2.rectangle(lower_back, (3, 3), (62, 76), (35, 95, 155), 4)
+        cv2.line(lower_back, (10, 10), (56, 70), (20, 140, 235), 4)
+        cv2.line(lower_back, (56, 10), (10, 70), (18, 25, 45), 3)
+
+        # 10 distinct blue-gloved handsign crops on brown wooden cards
+        patterns = ("circle", "cross", "diag", "bars", "tri", "stripes", "border", "circle", "cross", "diag")
+        base_colors = (
+            (180, 110, 60),
+            (160, 130, 50),
+            (190, 95, 70),
+            (150, 115, 85),
+            (200, 120, 45),
+            (175, 140, 65),
+            (165, 100, 95),
+            (210, 105, 55),
+            (155, 145, 75),
+            (185, 125, 80),
+        )
+        deck_faces = [
+            make_distinct_patch(80, 66, base_colors[i], (225, 90, 25), patterns[i])
+            for i in range(10)
+        ]
+        # Differentiate indices 4..9 clearly using non-overlapping geometric shapes
+        cv2.circle(deck_faces[4], (20, 20), 12, (240, 235, 30), -1)
+        cv2.line(deck_faces[5], (10, 62), (56, 18), (30, 240, 60), 6)
+        cv2.rectangle(deck_faces[6], (38, 12), (58, 42), (40, 220, 245), -1)
+        cv2.rectangle(deck_faces[7], (14, 14), (52, 66), (30, 220, 220), -1)
+        cv2.circle(deck_faces[8], (33, 40), 18, (220, 220, 30), -1)
+        cv2.line(deck_faces[9], (8, 40), (58, 40), (235, 40, 180), 6)
+
+        # Exact 8-card assignment + duplicate handsign safeguard check
+        target_seq_indices = [4, 1, 9, 0, 7, 3, 8, 2]
+        assigned = match_target_sequence_to_deck([deck_faces[i] for i in target_seq_indices], deck_faces)
+        self.assertEqual(assigned, target_seq_indices)
+
+        dup_seq = [4, 1, 4, 0, 7, 3, 8, 2]
+        assigned_dup = match_target_sequence_to_deck([deck_faces[i] for i in dup_seq], deck_faces)
+        self.assertEqual(assigned_dup, dup_seq)
+
+        def _place_card(canvas: np.ndarray, patch: np.ndarray, cx: int, cy: int) -> None:
+            ph, pw = patch.shape[:2]
+            x0, y0 = cx - pw // 2, cy - ph // 2
+            canvas[y0 : y0 + ph, x0 : x0 + pw] = patch
+
+        def _make_skill5_frame(
+            *,
+            start_btn: bool = False,
+            deck_revealed: bool = False,
+            slot_states: dict[int, np.ndarray] | None = None,
+            slots_present: tuple[int, ...] = tuple(range(1, 9)),
+        ) -> np.ndarray:
+            frame = np.full((880, 987, 3), 42, dtype=np.uint8)
+            gx, gy = 17.0, 36.0
+            # Outer orange scroll parchment + inner cream scroll area
+            sx0, sy0 = int(gx + SCROLL_X0_REL), int(gy + SCROLL_Y0_REL)
+            sw, sh = int(SCROLL_W_REF), int(SCROLL_H_REF)
+            cv2.rectangle(frame, (sx0, sy0), (sx0 + sw, sy0 + sh), (210, 248, 250), -1)
+            # Large training dummy with 3 red bullseye targets + Earth Spines banner
+            cv2.rectangle(frame, (445, 75), (560, 268), (110, 145, 165), -1)
+            cv2.circle(frame, (502, 110), 18, (30, 30, 225), -1)
+            cv2.circle(frame, (502, 200), 22, (30, 30, 225), -1)
+            cv2.rectangle(frame, (320, 278), (690, 334), (130, 160, 185), -1)
+            if start_btn:
+                sbx0, sby0, sbx1, sby1 = SCROLL_START_BOX_REL
+                cv2.rectangle(frame, (int(gx + sbx0 + 25), int(gy + sby0 + 8)), (int(gx + sbx1 - 25), int(gy + sby1 - 8)), (18, 22, 195), -1)
+            for idx in slots_present:
+                cx = int(round(gx + SCROLL_ICON_XS_REL[idx]))
+                cy = int(round(gy + SCROLL_ICON_Y_REL))
+                patch = (slot_states or {}).get(idx, upper_back)
+                _place_card(frame, patch, cx, cy)
+            for idx, bx in enumerate(SCROLL_DECK_XS_REL):
+                cx = int(round(gx + bx))
+                cy = int(round(gy + SCROLL_DECK_Y_REL))
+                patch = deck_faces[idx] if deck_revealed else lower_back
+                _place_card(frame, patch, cx, cy)
+            return frame
+
+        f_start = _make_skill5_frame(start_btn=True, deck_revealed=False)
+        board = detect_scroll_card_board(f_start)
+        self.assertIsNotNone(board)
+        assert board is not None
+        self.assertTrue(board.start_visible)
+
+        # Also check 10-card row (zero cream left across entire middle card row) bridges runs cleanly
+        f_10cards = _make_skill5_frame(start_btn=False, deck_revealed=True, slots_present=tuple(range(10)))
+        self.assertIsNotNone(detect_scroll_card_board(f_10cards))
+
+        solver = ScrollCardSequenceSolver()
+        a0 = solver.step(f_start, 100.0)
+        self.assertIsNotNone(a0)
+        assert a0 is not None
+        self.assertEqual(a0.kind, "click_start")
+        self.assertIsNotNone(solver.icon_back_ref)
+
+        # Simulate a slow 33-second Skill 5/5 reveal sequence (past the old 25s cutoff!)
+        revealed_slots = list(range(1, 9))
+        for step_i, slot_idx in enumerate(revealed_slots):
+            t_now = 102.0 + step_i * 4.5  # reaches 133.5s (33.5s after round start!)
+            f_rev = _make_skill5_frame(
+                start_btn=False,
+                deck_revealed=True,
+                slot_states={slot_idx: deck_faces[target_seq_indices[step_i]]},
+            )
+            a_wait = solver.step(f_rev, t_now)
+            self.assertIsNotNone(a_wait)
+            assert a_wait is not None
+            self.assertEqual(a_wait.kind, "wait_reveal")
+            self.assertEqual(len(solver.observed_targets), step_i + 1)
+
+        # All 8 cards flip face-down, with card #1 (slot 1) glowing/brightened like real Skill 5/5 screenshot!
+        f_answer = _make_skill5_frame(
+            start_btn=False,
+            deck_revealed=True,
+            slot_states={1: upper_back_glow},
+        )
+        self.assertIsNotNone(detect_scroll_card_board(f_answer))
+        a_ready = solver.step(f_answer, 134.5)
+        self.assertIsNotNone(a_ready)
+        assert a_ready is not None
+        self.assertEqual(solver.state, "answering")
+        self.assertEqual(len(solver.answer_queue), 8)
+
+        clicked_order: list[tuple[int, int]] = []
+        t_click = 135.0
+        for _ in range(16):
+            act = solver.step(f_answer, t_click)
+            if act and act.kind == "click_card" and act.click_point is not None:
+                clicked_order.append(act.click_point)
+            t_click += 0.30
+        self.assertEqual(len(clicked_order), 8)
+        for seq_i, deck_idx in enumerate(target_seq_indices):
+            self.assertAlmostEqual(clicked_order[seq_i][0], board.deck_centers[deck_idx][0], delta=4)
+            self.assertAlmostEqual(clicked_order[seq_i][1], board.deck_centers[deck_idx][1], delta=4)
+
+    def test_eudemon_garden_red_x_not_clicked_and_selects_monster(self) -> None:
+        from bot.scene_engine import _is_safe_recovery_action
+
+        self.assertFalse(_is_safe_recovery_action("btn_win_close"))
+        self.assertFalse(_is_safe_recovery_action("post_mission_share_close"))
+        self.assertFalse(_is_safe_recovery_action("village_popup_close_x"))
+        self.assertFalse(_is_safe_recovery_action("card_click_start"))
+        self.assertFalse(_is_safe_recovery_action("seal_click_rune"))
+        self.assertTrue(_is_safe_recovery_action("btn_eudemon_garden"))
+        self.assertTrue(_is_safe_recovery_action("btn_mission_room"))
+
+        patches = {
+            "btn_hunting_house": make_distinct_patch(36, 144, (40, 120, 40), (220, 220, 80), "bars"),
+            "btn_eudemon_garden": make_distinct_patch(46, 220, (30, 160, 50), (220, 180, 60), "circle"),
+            "eudemon_garden_header": make_distinct_patch(34, 256, (100, 90, 60), (230, 210, 140), "bars"),
+            "btn_eudemon_page_next": make_distinct_patch(46, 56, (180, 130, 40), (240, 240, 240), "cross"),
+            "eudemon_kamaitachi": make_distinct_patch(31, 134, (70, 110, 150), (240, 230, 210), "diag"),
+            "btn_eudemon_battle": make_distinct_patch(33, 112, (35, 195, 55), (240, 240, 240), "circle"),
+            "btn_win_close": make_distinct_patch(32, 31, (25, 30, 220), (245, 245, 245), "cross"),
+            "btn_recruit": make_distinct_patch(24, 70, (25, 135, 235), (245, 245, 245), "bars"),
+        }
+        tmpls = {
+            name: load_template_from_array(
+                TemplateSpec(name=name, filename=f"{name}.png", threshold=0.78, brightness_tolerance=0.28, check_color=True),
+                img,
+            )
+            for name, img in patches.items()
+        }
+
+        # Construct realistic Eudemon Garden screen with:
+        # - eudemon_garden_header + kamaitachi row + next page arrow
+        # - green Material Market button (must NEVER be clicked by VillagePopupHandler!)
+        # - grey disabled Battle button
+        # - Friend Bar btn_recruit at bottom
+        # - top-right red X (btn_win_close) at (902, 68) -> rel_x=0.94, rel_y=0.12!
+        f_eud = np.full((600, 960, 3), 24, dtype=np.uint8)
+        place_patch(f_eud, patches["eudemon_garden_header"], 94, 13)
+        place_patch(f_eud, patches["eudemon_kamaitachi"], 140, 92)
+        place_patch(f_eud, patches["btn_eudemon_page_next"], 296, 461)
+        grey_battle = cv2.cvtColor(cv2.cvtColor(patches["btn_eudemon_battle"], cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+        place_patch(f_eud, grey_battle, 742, 488)
+        # Green "Material Market" button (similar hue to village claim buttons)
+        cv2.rectangle(f_eud, (585, 485), (735, 520), (30, 175, 45), -1)
+        place_patch(f_eud, patches["btn_win_close"], 886, 52)
+        place_patch(f_eud, patches["btn_recruit"], 440, 560)
+
+        f_menu = np.full((600, 960, 3), 24, dtype=np.uint8)
+        place_patch(f_menu, patches["btn_eudemon_garden"], 360, 260)
+
+        cfg = BotConfig(
+            mission_mode="eudemon_garden",
+            eudemon_monster="kamaitachi",
+            max_runs=1,
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            post_action_wait_seconds=0.01,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+        )
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        runner = BossMissionRunner(cfg, tmpls, FakeScreenBackend([f_menu, f_eud, f_eud]), inp, clock=clk, base_dir=PROJECT_DIR)
+
+        out1 = runner.step()
+        self.assertEqual(out1.action, "click_eudemon_garden")
+        self.assertFalse(runner.left_main_menu)
+
+        clk.advance(0.5)
+        # Even if left_main_menu were somehow True, Eudemon Garden red X must NEVER be clicked!
+        runner.left_main_menu = True
+        self.assertIsNone(runner._handle_post_mission_share_close(clk(), f_eud, 0, 0))
+        self.assertIsNone(runner._handle_village_login_popup(clk(), f_eud, 0, 0))
+
+        out2 = runner.step()
+        self.assertEqual(out2.action, "select_monster_kamaitachi")
+        self.assertNotEqual(out2.action, "click_share_close_x")
+        self.assertNotEqual(out2.action, "village_popup_close_x")
+        self.assertNotEqual(out2.action, "village_popup_claim")
+
+    def test_scroll_card_rejects_kekkai_two_scroll_board_and_routes_to_seal_solver(self) -> None:
+        from bot.card_minigame import detect_scroll_card_board
+        from bot.seal_minigame import (
+            LEFT_SCROLL_H_REF,
+            LEFT_SCROLL_W_REF,
+            LEFT_SCROLL_X0_REL,
+            LEFT_SCROLL_Y0_REL,
+            RUNE_BTN_CENTERS_REL,
+            SEAL_SOCKET_CENTERS_BY_LEVEL,
+            SEAL_SUBMIT_CENTER_REL,
+            detect_kekkai_seal_board,
+        )
+
+        # Two-scroll Kekkai Seal screen + Friend Bar below (like live 977x751 frame)
+        f = np.full((751, 977, 3), 48, dtype=np.uint8)
+        gx, gy = 9, 44
+        # Left parchment scroll (cream)
+        lx0 = gx + int(round(LEFT_SCROLL_X0_REL))
+        ly0 = gy + int(round(LEFT_SCROLL_Y0_REL))
+        lw = int(round(LEFT_SCROLL_W_REF))
+        lh = int(round(LEFT_SCROLL_H_REF))
+        cv2.rectangle(f, (lx0, ly0), (lx0 + lw, ly0 + lh), (205, 240, 248), -1)
+        # 3 socket circles + center dark submit disc
+        for rx, ry in SEAL_SOCKET_CENTERS_BY_LEVEL[3]:
+            cv2.circle(f, (gx + int(round(rx)), gy + int(round(ry))), 22, (35, 35, 200), 3)
+        sx, sy = gx + int(round(SEAL_SUBMIT_CENTER_REL[0])), gy + int(round(SEAL_SUBMIT_CENTER_REL[1]))
+        cv2.circle(f, (sx, sy), 34, (65, 65, 65), -1)
+
+        # Right history wooden border + cream sheet (separated by ~120px gray gap from left scroll)
+        cv2.rectangle(f, (550, 62), (955, 575), (42, 85, 145), -1)
+        cv2.rectangle(f, (592, 96), (924, 550), (205, 240, 248), -1)
+        for row_i in range(10):
+            ry = 136 + row_i * 44
+            cv2.circle(f, (633, ry), 14, (45, 165, 55), -1)
+            cv2.circle(f, (675, ry), 14, (45, 185, 225), -1)
+            cv2.putText(f, "0", (627, ry + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (20, 20, 20), 2)
+            cv2.putText(f, "0", (669, ry + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (20, 20, 20), 2)
+
+        # Bottom-left tray with 6 rune circles (same visual richness as lower card deck)
+        cv2.rectangle(f, (30, 465), (510, 565), (55, 85, 120), -1)
+        rune_colors = (
+            (55, 175, 55),
+            (55, 55, 190),
+            (195, 95, 45),
+            (35, 35, 35),
+            (55, 195, 215),
+            (225, 225, 225),
+        )
+        for idx, (rx, ry) in enumerate(RUNE_BTN_CENTERS_REL):
+            cv2.circle(f, (gx + int(round(rx)), gy + int(round(ry))), 26, rune_colors[idx], -1)
+            cv2.circle(f, (gx + int(round(rx)), gy + int(round(ry))), 10, (25, 25, 25), 2)
+
+        self.assertIsNone(detect_scroll_card_board(f))
+        kb = detect_kekkai_seal_board(f)
+        self.assertIsNotNone(kb)
+        assert kb is not None
+        self.assertEqual(kb.detected_level, 3)
+
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        cfg = BotConfig(
+            mission_mode="cat_msn171",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            post_action_wait_seconds=0.01,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            templates=default_templates_dict(),
+        )
+        runner = BossMissionRunner(cfg, {}, FakeScreenBackend([f]), inp, clock=clk, base_dir=PROJECT_DIR)
+        out = runner._handle_card_minigame(clk(), f, 0, 0)
+        self.assertIsNotNone(out)
+        assert out is not None
+        self.assertEqual(out.action, "seal_click_rune")
+
+    def test_kekkai_break_popup_topbar_hud_4dir_signposts_and_floor_seals(self) -> None:
+        from bot.seal_minigame import (
+            detect_kekkai_floor_seal,
+            detect_kekkai_map_signpost,
+            detect_kekkai_popup_ok,
+            is_kekkai_seals_hud_visible,
+        )
+
+        # 1) 'You break the seal!' modal over dimmed board with 45px browser top bar AND real OK templates loaded
+        f_break = np.full((600, 960, 3), 38, dtype=np.uint8)
+        # Browser header bar (45px)
+        cv2.rectangle(f_break, (0, 0), (960, 45), (28, 32, 38), -1)
+        # Centered wooden modal popup
+        cv2.rectangle(f_break, (220, 200), (740, 420), (35, 82, 148), -1)
+        cv2.putText(f_break, "You break the seal!", (360, 265), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (235, 235, 235), 2)
+        # Green circular checkmark OK button near bottom center of popup
+        cv2.circle(f_break, (480, 378), 22, (35, 175, 45), -1)
+        cv2.circle(f_break, (480, 378), 22, (15, 15, 15), 2)
+        cv2.line(f_break, (470, 378), (477, 386), (245, 245, 245), 3)
+        cv2.line(f_break, (477, 386), (492, 369), (245, 245, 245), 3)
+
+        self.assertIsNotNone(detect_kekkai_popup_ok(f_break))
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        cfg = BotConfig(
+            mission_mode="cat_msn171",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            post_action_wait_seconds=0.01,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            templates=default_templates_dict(),
+        )
+        loaded_ok = load_templates(cfg, PROJECT_DIR)
+        r_break = BossMissionRunner(cfg, loaded_ok, FakeScreenBackend([f_break]), inp, clock=clk, base_dir=PROJECT_DIR)
+        r_break.left_main_menu = True
+        r_break.seal_solver.solved = True
+        r_break.seal_solver.solved_at = clk()
+        r_break.seal_solver.last_board_seen_at = clk()
+        out_break = r_break._handle_card_minigame(clk(), f_break, 0, 0)
+        self.assertIsNotNone(out_break)
+        assert out_break is not None
+        self.assertEqual(out_break.action, "kekkai_popup_ok")
+        self.assertFalse(r_break.seal_solver.solved)
+
+        # 2) Top bar + 'Seals: 1 / 2' HUD + 4-direction wooden signposts (right / left / up / down)
+        def _make_map_frame(side: str, with_floor_seal: bool = False) -> np.ndarray:
+            f_map = np.full((600, 960, 3), 88, dtype=np.uint8)
+            f_map[:, :] = (92, 98, 112)
+            # Browser header (45px) shifting HUD downward
+            cv2.rectangle(f_map, (0, 0), (960, 45), (30, 34, 42), -1)
+            cv2.putText(f_map, "Seals: 1 / 2", (415, 86), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (245, 245, 245), 2, cv2.LINE_AA)
+            # Draw T-shaped wooden signpost in requested direction
+            if side == "right":
+                px0, py0 = 850, 95
+            elif side == "left":
+                px0, py0 = 95, 165
+            elif side == "up":
+                px0, py0 = 450, 125
+            else:  # down
+                px0, py0 = 450, 415
+            # Vertical post + horizontal wood plank
+            cv2.rectangle(f_map, (px0 + 22, py0 + 28), (px0 + 38, py0 + 102), (38, 88, 152), -1)
+            cv2.rectangle(f_map, (px0, py0), (px0 + 62, py0 + 36), (42, 96, 168), -1)
+            if with_floor_seal:
+                cv2.ellipse(f_map, (640, 340), (75, 42), 0, 0, 360, (42, 42, 225), 4)
+                cv2.ellipse(f_map, (640, 340), (38, 22), 0, 0, 360, (190, 220, 238), -1)
+                cv2.circle(f_map, (640, 286), 16, (185, 225, 240), -1)
+                cv2.circle(f_map, (640, 286), 16, (42, 42, 225), 3)
+            return f_map
+
+        for side in ("right", "left", "up", "down"):
+            fm = _make_map_frame(side, with_floor_seal=False)
+            self.assertTrue(is_kekkai_seals_hud_visible(fm), f"HUD failed for side={side}")
+            sp = detect_kekkai_map_signpost(fm)
+            self.assertIsNotNone(sp, f"Signpost missing for side={side}")
+            assert sp is not None
+            self.assertEqual(sp.side, side)
+
+        # Empty map after popup: transitions to kekkai_walk_signpost quickly (~0.6s)
+        f_right = _make_map_frame("right", with_floor_seal=False)
+        clk2 = FakeClock()
+        r_nav = BossMissionRunner(cfg, loaded_ok, FakeScreenBackend([f_right]), FakeInputBackend(clk2), clock=clk2, base_dir=PROJECT_DIR)
+        r_nav.left_main_menu = True
+        out_deb = r_nav._handle_kekkai_map_navigation(clk2(), f_right, 0, 0)
+        self.assertIsNotNone(out_deb)
+        assert out_deb is not None
+        self.assertEqual(out_deb.action, "debounce_nav")
+        clk2.advance(0.7)
+        out_sp = r_nav._handle_kekkai_map_navigation(clk2(), f_right, 0, 0)
+        self.assertIsNotNone(out_sp)
+        assert out_sp is not None
+        self.assertEqual(out_sp.action, "kekkai_walk_signpost")
+
+        # Map 2 with BOTH left signpost AND visible floor seal -> MUST approach floor seal first!
+        f_both = _make_map_frame("left", with_floor_seal=True)
+        self.assertIsNotNone(detect_kekkai_floor_seal(f_both))
+        r_both = BossMissionRunner(cfg, loaded_ok, FakeScreenBackend([f_both]), FakeInputBackend(clk2), clock=clk2, base_dir=PROJECT_DIR)
+        r_both.left_main_menu = True
+        out_seal = r_both._handle_kekkai_map_navigation(clk2(), f_both, 0, 0)
+        self.assertIsNotNone(out_seal)
+        assert out_seal is not None
+        self.assertEqual(out_seal.action, "kekkai_walk_seal")
+
+    def test_offense_class_jutsu_7_chakra_balls_once_per_battle_and_manual_class_skill(self) -> None:
+        from bot.config import CATALOG_BY_NAME
+        from bot.scene_engine import _is_safe_recovery_action
+
+        tmpl_path = PROJECT_DIR / "templates" / "btn_class_offense.png"
+        self.assertTrue(tmpl_path.is_file())
+        self.assertEqual(CATALOG_BY_NAME["btn_class_offense"].name, "btn_class_offense")
+        self.assertFalse(_is_safe_recovery_action("btn_class_offense"))
+
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        cfg = BotConfig(
+            combat_skill_mode="classic",
+            combat_priority=("attack", "charge"),
+            manual_attack_override=False,
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            post_action_wait_seconds=0.01,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            templates=default_templates_dict(),
+        )
+        loaded = load_templates(cfg, PROJECT_DIR)
+        self.assertIn("btn_class_offense", loaded)
+
+        off_tmpl = loaded["btn_class_offense"].bgr
+        sens_tmpl = loaded["btn_class_sensor"].bgr
+        atk_patch = make_distinct_patch(36, 36, (210, 120, 30), (245, 220, 120), "box")
+        chg_patch = make_distinct_patch(36, 36, (220, 90, 40), (140, 210, 240), "bars")
+        loaded["btn_attack"] = load_template_from_array(
+            TemplateSpec(name="btn_attack", filename="btn_attack.png", threshold=0.84, check_color=True),
+            atk_patch,
+        )
+        loaded["btn_charge"] = load_template_from_array(
+            TemplateSpec(name="btn_charge", filename="btn_charge.png", threshold=0.84, check_color=True),
+            chg_patch,
+        )
+
+        def _make_battle_frame(*, offense_mode: str = "bright", enemy_hp_ratio: float = 0.90) -> np.ndarray:
+            f = np.full((550, 960, 3), 24, dtype=np.uint8)
+            f[480:516, 120:156] = atk_patch
+            f[480:516, 170:206] = chg_patch
+            # Enemy red HP bar near top-right so detect_battle_enemies_with_hp sees 1 alive enemy
+            bar_w = 110
+            fill_w = max(4, int(round(bar_w * enemy_hp_ratio)))
+            cv2.rectangle(f, (730, 82), (730 + bar_w, 92), (18, 18, 22), -1)
+            cv2.rectangle(f, (730, 82), (730 + fill_w, 92), (35, 35, 225), -1)
+            if offense_mode == "bright":
+                f[480 : 480 + off_tmpl.shape[0], 220 : 220 + off_tmpl.shape[1]] = off_tmpl
+            elif offense_mode == "dim":
+                f[480 : 480 + off_tmpl.shape[0], 220 : 220 + off_tmpl.shape[1]] = (
+                    off_tmpl.astype(np.float32) * 0.55
+                ).astype(np.uint8)
+            elif offense_mode == "sensor_only":
+                f[480 : 480 + sens_tmpl.shape[0], 220 : 220 + sens_tmpl.shape[1]] = sens_tmpl
+            return f
+
+        runner = BossMissionRunner(
+            cfg,
+            loaded,
+            FakeScreenBackend([_make_battle_frame()]),
+            inp,
+            clock=clk,
+            base_dir=PROJECT_DIR,
+        )
+
+        # Verify matcher rejects dimmed & sensor icons
+        f_sensor = _make_battle_frame(offense_mode="sensor_only")
+        res_sens = runner._inspect_multiscale("btn_class_offense", f_sensor, 0, 0)
+        self.assertIsNotNone(res_sens)
+        assert res_sens is not None
+        self.assertFalse(res_sens.matched)
+
+        f_dim = _make_battle_frame(offense_mode="dim")
+        res_dim = runner._inspect_multiscale("btn_class_offense", f_dim, 0, 0)
+        self.assertIsNotNone(res_dim)
+        assert res_dim is not None
+        self.assertFalse(res_dim.matched)
+
+        # 1) Collecting < 7 Chakra balls (dimmed): skips Offense Class and attacks normally
+        out_dim = runner._handle_combat_turn(clk(), f_dim, 0, 0)
+        self.assertIsNotNone(out_dim)
+        assert out_dim is not None
+        self.assertEqual(out_dim.action, "basic_attack")
+        self.assertFalse(runner._offense_class_used_this_battle)
+
+        # Advance to next turn; now 7 Chakra balls collected -> bright icon!
+        runner._reset_turn_flags()
+        clk.advance(0.6)
+        f_low_hp = _make_battle_frame(offense_mode="bright", enemy_hp_ratio=0.10)
+        out_save = runner._handle_combat_turn(clk(), f_low_hp, 0, 0)
+        self.assertIsNotNone(out_save)
+        assert out_save is not None
+        self.assertEqual(out_save.action, "basic_attack")
+
+        # Turn with healthy enemy (> 18% HP) and bright 7-ball Offense Class -> activates once!
+        runner._reset_turn_flags()
+        clk.advance(0.6)
+        f_bright = _make_battle_frame(offense_mode="bright", enemy_hp_ratio=0.90)
+        out_off = runner._handle_combat_turn(clk(), f_bright, 0, 0)
+        self.assertIsNotNone(out_off)
+        assert out_off is not None
+        self.assertEqual(out_off.action, "cast_class_offense")
+        self.assertEqual(out_off.clicked_template, "btn_class_offense")
+
+        # Same-turn follow-up right after activation (icon dimmed/gone, Attack stays visible): immediately attacks!
+        clk.advance(0.1)
+        out_follow = runner._handle_combat_turn(clk(), _make_battle_frame(offense_mode="dim", enemy_hp_ratio=0.90), 0, 0)
+        self.assertIsNotNone(out_follow)
+        assert out_follow is not None
+        self.assertTrue(runner._offense_class_used_this_battle)
+        self.assertEqual(out_follow.action, "basic_attack")
+
+        # Even on a later turn in the SAME battle, NEVER use Offense Class a second time!
+        runner._reset_turn_flags()
+        clk.advance(0.6)
+        out_again = runner._handle_combat_turn(clk(), f_bright, 0, 0)
+        self.assertIsNotNone(out_again)
+        assert out_again is not None
+        self.assertEqual(out_again.action, "basic_attack")
+
+        # After battle resets -> Offense Class is available again in the next battle!
+        runner._reset_battle_state()
+        self.assertFalse(runner._offense_class_used_this_battle)
+        clk.advance(0.6)
+        out_next_battle = runner._handle_combat_turn(clk(), f_bright, 0, 0)
+        self.assertIsNotNone(out_next_battle)
+        assert out_next_battle is not None
+        self.assertEqual(out_next_battle.action, "cast_class_offense")
+
+        # Manual Attack Override ('class_skill', 'attack') also triggers btn_class_offense!
+        cfg_man = BotConfig(
+            combat_skill_mode="universal",
+            manual_attack_override=True,
+            manual_attack_order=("class_skill", "attack"),
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            post_action_wait_seconds=0.01,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+        )
+        r_man = BossMissionRunner(cfg_man, loaded, FakeScreenBackend([f_bright]), inp, clock=clk, base_dir=PROJECT_DIR)
+        out_man = r_man._handle_combat_turn(clk(), f_bright, 0, 0)
+        self.assertIsNotNone(out_man)
+        assert out_man is not None
+        self.assertEqual(out_man.action, "cast_class_offense")
+        self.assertEqual(out_man.clicked_template, "btn_class_offense")
+
+    def test_pair_cards_5x4_and_5x2_full_memory_no_kekkai_hijack_and_rejected_pair_learning(self) -> None:
+        from bot.card_minigame import (
+            MemoryPairGridSolver,
+            PAIR_GRID_XS_REL,
+            PAIR_GRID_YS_REL,
+            is_pair_card_board_visible,
+            pair_card_similarity,
+        )
+        from bot.seal_minigame import detect_kekkai_floor_seal
+
+        # Shared dark-flame Ninja Saga card back (48x60)
+        card_back = np.full((60, 48, 3), 24, dtype=np.uint8)
+        cv2.rectangle(card_back, (2, 2), (45, 57), (32, 95, 205), 3)
+        cv2.circle(card_back, (24, 30), 13, (25, 130, 230), -1)
+        cv2.line(card_back, (7, 9), (40, 51), (12, 12, 12), 3)
+
+        def _make_icon_face(sym_id: int) -> np.ndarray:
+            face = np.full((60, 48, 3), 235, dtype=np.uint8)
+            # Identical brown/teal card border across all cards to verify inner-core separation
+            cv2.rectangle(face, (0, 0), (47, 59), (42, 72, 118), 4)
+            palette = (
+                (40, 175, 45),
+                (40, 45, 215),
+                (215, 115, 35),
+                (35, 195, 215),
+                (195, 55, 185),
+                (180, 165, 35),
+                (55, 105, 235),
+                (155, 50, 75),
+                (65, 145, 95),
+                (120, 65, 210),
+            )
+            fg = palette[sym_id % len(palette)]
+            mode = sym_id % 5
+            if mode == 0:
+                cv2.circle(face, (24, 30), 11, fg, -1)
+                cv2.line(face, (13, 19), (35, 41), (20, 20, 20), 2)
+            elif mode == 1:
+                cv2.rectangle(face, (13, 18), (35, 42), fg, -1)
+                cv2.circle(face, (24, 30), 5, (250, 250, 250), -1)
+            elif mode == 2:
+                pts = np.array([[24, 15], [37, 42], [11, 42]], dtype=np.int32)
+                cv2.fillPoly(face, [pts], fg)
+            elif mode == 3:
+                cv2.line(face, (12, 16), (36, 44), fg, 5)
+                cv2.line(face, (36, 16), (12, 44), fg, 5)
+            else:
+                pts = np.array([[24, 14], [36, 30], [24, 46], [12, 30]], dtype=np.int32)
+                cv2.fillPoly(face, [pts], fg)
+            if sym_id >= 5:
+                cv2.circle(face, (24, 30), 4, (15, 15, 15), -1)
+            return face
+
+        # 1) No Kekkai floor seal hijack on a 5x4 cream scroll even when active TP key == cat_msn171!
+        f_5x4_backs = np.full((780, 960, 3), 38, dtype=np.uint8)
+        cv2.rectangle(f_5x4_backs, (176, 134), (792, 514), (204, 248, 250), -1)
+        centers_5x4 = [(int(round(rx)), int(round(ry))) for ry in PAIR_GRID_YS_REL for rx in PAIR_GRID_XS_REL]
+        for cx, cy in centers_5x4:
+            f_5x4_backs[cy - 30 : cy + 30, cx - 24 : cx + 24] = card_back
+
+        self.assertIsNone(detect_kekkai_floor_seal(f_5x4_backs))
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        cfg_tp = BotConfig(
+            mission_mode="daily_tp_routine",
+            auto_recruit_friends=False,
+            auto_login_enabled=False,
+            post_action_wait_seconds=0.01,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            templates=default_templates_dict(),
+        )
+        runner_tp = BossMissionRunner(cfg_tp, {}, FakeScreenBackend([f_5x4_backs]), inp, clock=clk, base_dir=PROJECT_DIR)
+        runner_tp.left_main_menu = True
+        self.assertIsNone(runner_tp._handle_kekkai_map_navigation(clk(), f_5x4_backs, 0, 0))
+        out_minigame = runner_tp._handle_card_minigame(clk(), f_5x4_backs, 0, 0)
+        self.assertIsNotNone(out_minigame)
+        assert out_minigame is not None
+        self.assertEqual(out_minigame.action, "card_click_card")
+
+        # 2) Full realistic simulation on BOTH 5x4 (20 cards) and 5x2 (10 cards)
+        def _simulate_board(centers: list[tuple[int, int]], deck_ids: list[int], ys_count: int) -> tuple[int, int, MemoryPairGridSolver]:
+            solver = MemoryPairGridSolver()
+            t = 10.0
+            face_up: dict[int, bool] = {}
+            removed: set[int] = set()
+            open_pair_at: float = 0.0
+            card_clicks = 0
+            repeated_wrong_pairs = 0
+            tried_mismatch_pairs: set[tuple[int, int]] = set()
+            midflip_bleed_next: int | None = None
+
+            def _render(bleed_idx: int | None = None) -> np.ndarray:
+                img = np.full((780, 960, 3), 38, dtype=np.uint8)
+                cv2.rectangle(img, (176, 134), (792, 514), (204, 248, 250), -1)
+                for idx, (cx, cy) in enumerate(centers):
+                    if idx in removed:
+                        continue
+                    if idx == bleed_idx:
+                        # Narrow mid-flip sliver (62% cream around margins -> triggers naive false solved!)
+                        narrow = cv2.resize(_make_icon_face(deck_ids[idx]), (18, 60))
+                        img[cy - 30 : cy + 30, cx - 9 : cx + 9] = narrow
+                    elif face_up.get(idx, False):
+                        img[cy - 30 : cy + 30, cx - 24 : cx + 24] = _make_icon_face(deck_ids[idx])
+                    else:
+                        img[cy - 30 : cy + 30, cx - 24 : cx + 24] = card_back
+                return img
+
+            for _ in range(180):
+                if len(removed) == len(centers):
+                    break
+                # Resolve open 2-card state after Flash reveal/close delay
+                open_now = [i for i, v in face_up.items() if v]
+                if len(open_now) == 2 and (t - open_pair_at) >= 1.25:
+                    a, b = open_now
+                    if deck_ids[a] == deck_ids[b]:
+                        removed.add(a)
+                        removed.add(b)
+                    else:
+                        pk = (min(a, b), max(a, b))
+                        if pk in tried_mismatch_pairs:
+                            repeated_wrong_pairs += 1
+                        tried_mismatch_pairs.add(pk)
+                    face_up.clear()
+
+                frame = _render(bleed_idx=midflip_bleed_next)
+                act = solver.step(frame, t)
+                midflip_bleed_next = None
+                if act is None:
+                    break
+                if act.kind == "click_card":
+                    assert act.click_point is not None
+                    clicked = min(
+                        range(len(centers)),
+                        key=lambda i: abs(centers[i][0] - act.click_point[0]) + abs(centers[i][1] - act.click_point[1]),
+                    )
+                    card_clicks += 1
+                    if clicked not in removed and not face_up.get(clicked, False):
+                        face_up[clicked] = True
+                        # Inject mid-flip cream bleed on every 3rd flip to stress-test flip safety
+                        if card_clicks % 3 == 1:
+                            midflip_bleed_next = clicked
+                        if sum(1 for v in face_up.values() if v) == 2:
+                            open_pair_at = t
+                t += 0.40 if act.kind == "click_card" else 0.25
+
+            # Observe final all-empty board
+            solver.step(_render(), t + 0.5)
+            return card_clicks, repeated_wrong_pairs, solver
+
+        # 5x4 shuffled 10 pairs
+        deck_5x4 = [0, 3, 7, 1, 9, 2, 0, 5, 8, 4, 3, 6, 9, 1, 7, 2, 5, 4, 8, 6]
+        clicks_20, rep_20, solver_20 = _simulate_board(centers_5x4, deck_5x4, 4)
+        self.assertEqual(len(solver_20.solved), 20)
+        self.assertEqual(rep_20, 0)
+        self.assertLessEqual(clicks_20, 36)
+
+        # 5x2 shuffled 5 pairs
+        centers_5x2 = [(x, y) for y in (255, 380) for x in (250, 340, 430, 520, 610)]
+        deck_5x2 = [0, 2, 4, 1, 3, 2, 0, 3, 4, 1]
+        clicks_10, rep_10, solver_10 = _simulate_board(centers_5x2, deck_5x2, 2)
+        self.assertEqual(len(solver_10.solved), 10)
+        self.assertEqual(rep_10, 0)
+        self.assertLessEqual(clicks_10, 18)
+
+        # 3) Look-alike mismatch anti-loop test: rejected_pairs prevents retrying failed pair!
+        f_loop_base = np.full((780, 960, 3), 38, dtype=np.uint8)
+        cv2.rectangle(f_loop_base, (176, 134), (792, 514), (204, 248, 250), -1)
+        loop_faces = {}
+        twin_a = _make_icon_face(0)
+        # Nearly identical fake twin (slight extra mark) that still scores high enough to trigger initial attempt
+        twin_fake = twin_a.copy()
+        cv2.circle(twin_fake, (18, 22), 2, (25, 25, 245), -1)
+        for i in range(10):
+            loop_faces[i] = card_back
+        loop_solver = MemoryPairGridSolver()
+        loop_solver.dynamic_centers = list(centers_5x2)
+        loop_solver.card_back_ref = cv2.resize(card_back[3:57, 3:45], (36, 44), interpolation=cv2.INTER_AREA)
+        crop_0 = cv2.resize(twin_a[3:57, 3:45], (36, 44), interpolation=cv2.INTER_AREA)
+        crop_1 = cv2.resize(twin_fake[3:57, 3:45], (36, 44), interpolation=cv2.INTER_AREA)
+        crop_2 = cv2.resize(_make_icon_face(1)[3:57, 3:45], (36, 44), interpolation=cv2.INTER_AREA)
+        crop_3 = crop_2.copy()
+        crop_4 = cv2.resize(twin_a[3:57, 3:45], (36, 44), interpolation=cv2.INTER_AREA)
+        loop_solver.known_faces = {0: crop_0, 1: crop_1, 2: crop_2, 3: crop_3, 4: crop_4}
+        loop_solver.known_face_sharpness = {k: 45.0 for k in loop_solver.known_faces}
+        self.assertGreaterEqual(pair_card_similarity(crop_0, crop_1), 0.80)
+
+        f_all_back_5x2 = f_loop_base.copy()
+        for cx, cy in centers_5x2:
+            f_all_back_5x2[cy - 30 : cy + 30, cx - 24 : cx + 24] = card_back
+        # Simulate card 0 + 1 failing once (0 & 1 were opened together then flipped back down unsolved)
+        f_two_up_01 = f_all_back_5x2.copy()
+        f_two_up_01[centers_5x2[0][1] - 30 : centers_5x2[0][1] + 30, centers_5x2[0][0] - 24 : centers_5x2[0][0] + 24] = twin_a
+        f_two_up_01[centers_5x2[1][1] - 30 : centers_5x2[1][1] + 30, centers_5x2[1][0] - 24 : centers_5x2[1][0] + 24] = twin_fake
+        loop_solver.last_clicked_idx = 1
+        loop_solver.last_click_at = 20.0
+        loop_solver.step(f_two_up_01, 20.5)
+        self.assertEqual(loop_solver.attempted_pair, (0, 1))
+        # Both flip back down -> learned (0, 1) rejected & moves on cleanly instead of repeating (0, 1)!
+        act_after_reject = loop_solver.step(f_all_back_5x2, 22.2)
+        self.assertIn((0, 1), loop_solver.rejected_pairs)
+        self.assertIsNotNone(act_after_reject)
+        assert act_after_reject is not None
+        self.assertEqual(act_after_reject.kind, "click_card")
+        # Must NOT propose (0, 1) again!
+        self.assertNotEqual((loop_solver.pending_first_idx, loop_solver.pending_pair_second), (0, 1))
 
 
 if __name__ == "__main__":

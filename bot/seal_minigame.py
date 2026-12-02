@@ -107,7 +107,7 @@ class SealSolverAction:
 class KekkaiSignpostTarget:
     """Detected wooden signpost arrow portal destination on a Kekkai mission map."""
 
-    side: str  # "left" | "right"
+    side: str  # "left" | "right" | "up" | "down"
     click_point: tuple[int, int]
     box: tuple[int, int, int, int]
 
@@ -333,6 +333,14 @@ def _detect_kekkai_seal_board_core(
         rw = cx1 - cx0 + 1
         if rw < int(ref_w * 0.25):
             continue
+        full_col_counts = cream[y0 : y1 + 1, x_off : min(fw, x_off + ref_w)].sum(axis=0)
+        full_active_cols = np.where(full_col_counts >= col_thresh)[0]
+        full_runs = _find_contiguous_runs(full_active_cols, max_gap=max(12, int(round(ref_w * 0.025))))
+        matched_full = [fr for fr in full_runs if fr[0] <= cx0 <= fr[1]]
+        if matched_full:
+            full_rw = matched_full[0][1] - matched_full[0][0] + 1
+            if full_rw >= int(round(ref_w * 0.66)) and (full_rw / float(max(1, rh))) >= 1.65:
+                continue
         aspect = rw / float(max(1, rh))
         center_frac_x = (cx0 + rw * 0.5) / float(ref_w)
         if not (1.02 <= aspect <= 1.56):
@@ -381,6 +389,17 @@ def _detect_kekkai_seal_board_core(
 
     is_real_cream_scroll = False
     if wood_cream_frac_r >= 0.35:
+        gap_x0, gap_y0, gap_x1, gap_y1 = _stage_to_frame_box(
+            (472.0, 80.0, 528.0, 340.0),
+            stage_x0_r,
+            stage_y0_r,
+            scale_x_r,
+            scale_y_r,
+            fw,
+            fh,
+        )
+        if gap_x1 > gap_x0 and gap_y1 > gap_y0 and float(cream[gap_y0:gap_y1, gap_x0:gap_x1].mean()) >= 0.35:
+            return None
         bx0, by0, bx1, by1 = _stage_to_frame_box(
             (585.0, 55.0, 650.0, 515.0),
             stage_x0_r,
@@ -574,7 +593,7 @@ def _is_kekkai_open_scroll_or_board(frame_bgr: np.ndarray, sx0: int, sy0: int, s
     stage_roi = frame_bgr[sy0 : sy0 + sh, sx0 : sx0 + sw]
     if stage_roi.size == 0:
         return True
-    if float(_is_seal_cream_mask(stage_roi).mean()) > 0.35:
+    if float(_is_seal_cream_mask(stage_roi).mean()) > 0.16:
         return True
     sb = stage_roi[:, :, 0]
     sg = stage_roi[:, :, 1]
@@ -594,37 +613,59 @@ def is_kekkai_seals_hud_visible(frame_bgr: np.ndarray) -> bool:
     if _is_kekkai_open_scroll_or_board(frame_bgr, sx0, sy0, sw, sh):
         return False
     scale = sw / STAGE_W_REF
-    hx0 = max(0, sx0 + int(round(sw * 0.36)))
-    hx1 = min(fw, sx0 + int(round(sw * 0.64)))
-    hy0 = max(0, sy0 + int(round(sh * 0.01)))
-    hy1 = min(fh, sy0 + int(round(sh * 0.10)))
-    if hx1 <= hx0 + 40 or hy1 <= hy0 + 12:
+    hx0 = max(0, sx0 + int(round(sw * 0.35)))
+    hx1 = min(fw, sx0 + int(round(sw * 0.65)))
+    if hx1 <= hx0 + 40:
         return False
 
-    top_roi = frame_bgr[hy0:hy1, hx0:hx1]
-    b = top_roi[:, :, 0].astype(np.int16)
-    g = top_roi[:, :, 1].astype(np.int16)
-    r = top_roi[:, :, 2].astype(np.int16)
+    min_wc = int(round(220 * scale * scale))
+    max_wc = int(round(3800 * scale * scale))
+    min_bw = int(round(75 * scale))
+    max_bw = int(round(260 * scale))
+    min_bh = int(round(10 * scale))
+    max_bh = int(round(46 * scale))
+    min_blob_area = max(6, int(round(10 * scale * scale)))
 
-    bg_frac = float(((r <= 155) & (g <= 165) & (b <= 165)).mean())
-    if bg_frac < 0.55:
-        return False
+    # Scan overlapping upper strips to handle both clean stage crops and frames with top web bars
+    for y_start_f in (0.00, 0.04, 0.08, 0.12):
+        hy0 = max(0, sy0 + int(round(sh * y_start_f)))
+        hy1 = min(fh, sy0 + int(round(sh * (y_start_f + 0.10))))
+        if hy1 <= hy0 + 12:
+            continue
 
-    white_mask = (r >= 210) & (g >= 210) & (b >= 210) & (np.abs(r - b) <= 28)
-    white_count = int(white_mask.sum())
-    if not (int(round(220 * scale * scale)) <= white_count <= int(round(3800 * scale * scale))):
-        return False
+        top_roi = frame_bgr[hy0:hy1, hx0:hx1]
+        b = top_roi[:, :, 0].astype(np.int16)
+        g = top_roi[:, :, 1].astype(np.int16)
+        r = top_roi[:, :, 2].astype(np.int16)
 
-    ys, xs = np.where(white_mask)
-    if len(xs) == 0:
-        return False
-    bw = int(xs.max() - xs.min() + 1)
-    bh = int(ys.max() - ys.min() + 1)
-    if not (int(round(75 * scale)) <= bw <= int(round(240 * scale))):
-        return False
-    if not (int(round(10 * scale)) <= bh <= int(round(44 * scale))):
-        return False
-    return (bw / float(max(1, bh))) >= 2.8
+        bg_frac = float(((r <= 155) & (g <= 165) & (b <= 165)).mean())
+        if bg_frac < 0.55:
+            continue
+
+        white_mask = (r >= 210) & (g >= 210) & (b >= 210) & (np.abs(r - b) <= 28)
+        white_count = int(white_mask.sum())
+        if not (min_wc <= white_count <= max_wc):
+            continue
+
+        ys, xs = np.where(white_mask)
+        if len(xs) == 0:
+            continue
+        bw = int(xs.max() - xs.min() + 1)
+        bh = int(ys.max() - ys.min() + 1)
+        if not (min_bw <= bw <= max_bw and min_bh <= bh <= max_bh):
+            continue
+        if (bw / float(max(1, bh))) < 2.8:
+            continue
+        fill = white_count / float(max(1, bw * bh))
+        if not (0.08 <= fill <= 0.48):
+            continue
+
+        num_lbl, _lbl, stats, _cents = cv2.connectedComponentsWithStats(white_mask.astype(np.uint8), connectivity=8)
+        blobs = sum(1 for lid in range(1, num_lbl) if int(stats[lid, cv2.CC_STAT_AREA]) >= min_blob_area)
+        if blobs >= 5:
+            return True
+
+    return False
 
 
 def detect_kekkai_floor_seal(
@@ -646,7 +687,7 @@ def detect_kekkai_floor_seal(
     rx0 = max(0, sx0 + int(round(sw * 0.04)))
     rx1 = min(fw, sx0 + int(round(sw * 0.96)))
     ry0 = max(0, sy0 + int(round(sh * 0.22)))
-    ry1 = min(fh, sy0 + int(round(sh * 0.88)))
+    ry1 = min(fh, sy0 + int(round(sh * 0.96)))
     if rx1 <= rx0 + 60 or ry1 <= ry0 + 40:
         return None
 
@@ -710,7 +751,7 @@ def detect_kekkai_map_signpost(
     attempt: int = 0,
     prefer_side: str | None = None,
 ) -> KekkaiSignpostTarget | None:
-    """Detect the wooden signpost arrow marking the map transition portal on Kekkai maps."""
+    """Detect standing wooden signpost arrows on Kekkai maps and return walkable path target (right/left/up/down)."""
     if frame_bgr is None or frame_bgr.ndim != 3:
         return None
     fh, fw = frame_bgr.shape[:2]
@@ -729,44 +770,62 @@ def detect_kekkai_map_signpost(
     g = stage[:, :, 1].astype(np.int16)
     r = stage[:, :, 2].astype(np.int16)
     wood = (
-        (r >= 95)
-        & (r <= 205)
-        & (g >= 50)
-        & (g <= 145)
-        & (b >= 15)
-        & (b <= 85)
-        & ((r - g) >= 18)
-        & ((g - b) >= 18)
+        (r >= 90)
+        & (r <= 210)
+        & (g >= 46)
+        & (g <= 150)
+        & (b >= 12)
+        & (b <= 88)
+        & ((r - g) >= 16)
+        & ((g - b) >= 16)
     )
-    # Exclude top-left player HUD and bottom border/XP strip
-    wood[: int(round(sh * 0.18)), : int(round(sw * 0.34))] = False
+    # Exclude browser nav header, top-left player HUD, and bottom UI strip
+    wood[: int(round(sh * 0.09)), :] = False
+    wood[: int(round(sh * 0.18)), : int(round(sw * 0.30))] = False
     wood[int(round(sh * 0.88)) :, :] = False
 
-    num_lbl, _lbl, stats, _cents = cv2.connectedComponentsWithStats(wood.astype(np.uint8), connectivity=8)
-    min_area = max(300, int(round(450.0 * scale * scale)))
+    dk = max(3, int(round(5.0 * scale)))
+    dil = cv2.dilate(wood.astype(np.uint8), np.ones((dk, dk), dtype=np.uint8))
+    num_lbl, _lbl, stats, _cents = cv2.connectedComponentsWithStats(dil, connectivity=8)
+    min_raw = max(320, int(round(450.0 * scale * scale)))
     candidates: list[tuple[float, str, int, int, int, int]] = []
 
     for lid in range(1, num_lbl):
-        area = int(stats[lid, cv2.CC_STAT_AREA])
-        if area < min_area:
-            continue
         bx = int(stats[lid, cv2.CC_STAT_LEFT])
         by = int(stats[lid, cv2.CC_STAT_TOP])
         bw = int(stats[lid, cv2.CC_STAT_WIDTH])
         bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
-        if not (int(round(32 * scale)) <= bw <= int(round(140 * scale))):
+        raw_p = int(wood[by : by + bh, bx : bx + bw].sum())
+        if raw_p < min_raw:
             continue
-        if not (int(round(38 * scale)) <= bh <= int(round(150 * scale))):
+        if not (int(round(32 * scale)) <= bw <= int(round(145 * scale))):
             continue
-        cx_rel = bx + bw * 0.5
-        if cx_rel >= sw * 0.70:
+        if not (int(round(36 * scale)) <= bh <= int(round(160 * scale))):
+            continue
+        if (bw / float(max(1, bh))) > 1.45:
+            continue
+        cx_rel = (bx + bw * 0.5) / float(max(1, sw))
+        cy_rel = (by + bh * 0.5) / float(max(1, sh))
+        if cx_rel >= 0.68:
             side = "right"
-        elif cx_rel <= sw * 0.30:
+        elif cx_rel <= 0.32:
             side = "left"
+        elif cy_rel <= 0.36:
+            side = "up"
+        elif cy_rel >= 0.64:
+            side = "down"
         else:
             continue
+
+        top_w = wood[by : by + max(1, int(bh * 0.55)), bx : bx + bw]
+        bot_w = wood[by + int(bh * 0.62) : by + bh, bx : bx + bw]
+        top_cols = np.where(top_w.any(axis=0))[0]
+        bot_cols = np.where(bot_w.any(axis=0))[0]
+        t_span = (int(top_cols[-1] - top_cols[0] + 1)) if len(top_cols) else 0
+        b_span = (int(bot_cols[-1] - bot_cols[0] + 1)) if len(bot_cols) else bw
+        t_shape_bonus = 5000.0 if (t_span > 0 and b_span <= t_span * 0.65) else 0.0
         side_bonus = 100000.0 if (prefer_side is not None and side == prefer_side) else 0.0
-        candidates.append((side_bonus + float(area), side, bx, by, bw, bh))
+        candidates.append((side_bonus + t_shape_bonus + float(raw_p), side, bx, by, bw, bh))
 
     if not candidates:
         return None
@@ -779,17 +838,31 @@ def detect_kekkai_map_signpost(
 
     idx = int(attempt) % 4
     if side == "right":
-        base_x = min(sx0 + sw - int(round(16 * scale)), sign_x1 + int(round(22 * scale)))
-        base_y = min(sy0 + sh - int(round(36 * scale)), sign_y1 + int(round(36 * scale)))
-        jitter_tbl = ((0, 0), (-12, 24), (6, -12), (-24, 40))
-    else:
-        base_x = max(sx0 + int(round(16 * scale)), sign_x0 - int(round(22 * scale)))
-        base_y = min(sy0 + sh - int(round(36 * scale)), sign_y1 + int(round(36 * scale)))
-        jitter_tbl = ((0, 0), (12, 24), (-6, -12), (24, 40))
+        base_x = sx0 + sw - int(round(18 * scale))
+        base_y = max(
+            sy0 + int(round(sh * 0.40)),
+            min(sy0 + int(round(sh * 0.68)), sign_y1 + int(round(110 * scale))),
+        )
+        jitter_tbl = ((0, 0), (-16, 40), (-8, -32), (-24, 75))
+    elif side == "left":
+        base_x = sx0 + int(round(18 * scale))
+        base_y = max(
+            sy0 + int(round(sh * 0.40)),
+            min(sy0 + int(round(sh * 0.68)), sign_y1 + int(round(95 * scale))),
+        )
+        jitter_tbl = ((0, 0), (16, 40), (8, -32), (24, 75))
+    elif side == "up":
+        base_x = sign_x0 + bw // 2
+        base_y = max(sy0 + int(round(sh * 0.16)), sign_y0 - int(round(24 * scale)))
+        jitter_tbl = ((0, 0), (-24, 12), (24, 12), (0, -12))
+    else:  # "down"
+        base_x = sign_x0 + bw // 2
+        base_y = min(sy0 + int(round(sh * 0.86)), sign_y1 + int(round(55 * scale)))
+        jitter_tbl = ((0, 0), (-24, -12), (24, -12), (0, 20))
 
     jx, jy = jitter_tbl[idx]
     wx = max(sx0 + int(round(12 * scale)), min(sx0 + sw - int(round(12 * scale)), base_x + int(round(jx * scale))))
-    wy = max(sy0 + int(round(90 * scale)), min(sy0 + sh - int(round(28 * scale)), base_y + int(round(jy * scale))))
+    wy = max(sy0 + int(round(90 * scale)), min(sy0 + sh - int(round(24 * scale)), base_y + int(round(jy * scale))))
     return KekkaiSignpostTarget(
         side=side,
         click_point=(offset_x + wx, offset_y + wy),
@@ -812,8 +885,8 @@ def detect_kekkai_popup_ok(
     scale = sw / STAGE_W_REF
     rx0 = max(0, sx0 + int(round(sw * 0.18)))
     rx1 = min(fw, sx0 + int(round(sw * 0.82)))
-    ry0 = max(0, sy0 + int(round(sh * 0.20)))
-    ry1 = min(fh, sy0 + int(round(sh * 0.78)))
+    ry0 = max(0, sy0 + int(round(sh * 0.10)))
+    ry1 = min(fh, sy0 + int(round(sh * 0.96)))
     if rx1 <= rx0 + 80 or ry1 <= ry0 + 60:
         return None
 
@@ -857,7 +930,7 @@ def detect_kekkai_popup_ok(
     gx0 = rx0 + bx + int(round(bw * 0.30))
     gx1 = rx0 + bx + int(round(bw * 0.70))
     gy0 = ry0 + by + int(round(bh * 0.55))
-    gy1 = min(fh, ry0 + by + int(round(bh * 0.98)))
+    gy1 = min(fh, ry0 + by + int(round(bh * 1.02)))
     if gx1 <= gx0 + 20 or gy1 <= gy0 + 20:
         return None
 
