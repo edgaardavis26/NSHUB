@@ -3,10 +3,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+import json
+from pathlib import Path
+import re
 from typing import Sequence
 
 import cv2
 import numpy as np
+
+# 10 Canonical Ninja Saga hand seals (user-verified order 1..10)
+CANONICAL_HAND_SEALS: tuple[tuple[int, str, str, str, str], ...] = (
+    (1, "Hare", "卯", "U", "01_hare.png"),
+    (2, "Dragon", "辰", "Tatsu", "02_dragon.png"),
+    (3, "Ram", "未", "Hitsuji", "03_ram.png"),
+    (4, "Bird", "酉", "Tori", "04_bird.png"),
+    (5, "Dog", "戌", "Inu", "05_dog.png"),
+    (6, "Boar", "亥", "I", "06_boar.png"),
+    (7, "Snake", "巳", "Mi", "07_snake.png"),
+    (8, "Ox", "丑", "Ushi", "08_ox.png"),
+    (9, "Rat", "子", "Ne", "09_rat.png"),
+    (10, "Tiger", "寅", "Tora", "10_tiger.png"),
+)
+_HAND_SEALS_DIR = Path(__file__).resolve().parent.parent / "data" / "hand_seals"
+_CANONICAL_SEALS_CACHE: list[tuple[str, np.ndarray]] | None = None
+_JUTSU_SEALS_PATH = Path(__file__).resolve().parent.parent / "data" / "tp_jutsu_seals.json"
+_JUTSU_SEALS_CACHE: list[tuple[str, int, tuple[str, ...]]] | None = None
 
 # Exact 960x780 stage geometry extracted from 94_mission_174.swf (MemoryTestBase3: msn172, msn174)
 SCROLL_X0_REL = 100.0
@@ -228,6 +250,184 @@ def seal_card_similarity(target_bgr: np.ndarray, deck_bgr: np.ndarray) -> float:
     return best if best > -1.0 else card_similarity(target_bgr, deck_bgr)
 
 
+def load_canonical_hand_seals() -> list[tuple[str, np.ndarray]]:
+    """Load and cache the 10 canonical 36x44 Ninja Saga hand-seal sprites (Hare..Tiger)."""
+    global _CANONICAL_SEALS_CACHE
+    if _CANONICAL_SEALS_CACHE is not None:
+        return _CANONICAL_SEALS_CACHE
+    out: list[tuple[str, np.ndarray]] = []
+    if _HAND_SEALS_DIR.is_dir():
+        for _num, name, _kanji, _romaji, fname in CANONICAL_HAND_SEALS:
+            p = _HAND_SEALS_DIR / fname
+            if not p.is_file():
+                continue
+            img = cv2.imread(str(p))
+            if img is not None and img.size > 0:
+                out.append((name, cv2.resize(img, (36, 44), interpolation=cv2.INTER_AREA)))
+    _CANONICAL_SEALS_CACHE = out
+    return out
+
+
+def _symmetric_seal_similarity(crop_a: np.ndarray, crop_b: np.ndarray) -> float:
+    return 0.5 * (seal_card_similarity(crop_a, crop_b) + seal_card_similarity(crop_b, crop_a))
+
+
+def classify_canonical_seal_names(
+    crops: Sequence[np.ndarray],
+) -> list[str] | None:
+    """Identify each crop's Ninja Saga seal name ('Hare'..'Tiger') when canonical sprites match cleanly."""
+    seals = load_canonical_hand_seals()
+    if len(seals) != 10 or not crops:
+        return None
+    scores = [[_symmetric_seal_similarity(c, s_img) for _nm, s_img in seals] for c in crops]
+    best_per_crop = [max(row) for row in scores]
+    if (sum(best_per_crop) / float(len(best_per_crop))) < 0.45:
+        return None
+    return [seals[max(range(10), key=lambda j: row[j])][0] for row in scores]
+
+
+def load_tp_jutsu_seals() -> list[tuple[str, int, tuple[str, ...]]]:
+    """Load and cache all official TP Seal jutsu -> hand-seal sequences from data/tp_jutsu_seals.json."""
+    global _JUTSU_SEALS_CACHE
+    if _JUTSU_SEALS_CACHE is not None:
+        return _JUTSU_SEALS_CACHE
+    out: list[tuple[str, int, tuple[str, ...]]] = []
+    if _JUTSU_SEALS_PATH.is_file():
+        try:
+            raw = json.loads(_JUTSU_SEALS_PATH.read_text(encoding="utf-8"))
+            for item in raw.get("jutsus") or []:
+                nm = " ".join(str(item.get("name") or "").split())
+                seals_tup = tuple(str(s).strip() for s in (item.get("seals") or []) if str(s).strip())
+                cnt = int(item.get("seal_count") or len(seals_tup))
+                if nm and seals_tup and len(seals_tup) == cnt:
+                    out.append((nm, cnt, seals_tup))
+        except Exception:
+            out = []
+    _JUTSU_SEALS_CACHE = out
+    return out
+
+
+def _normalize_jutsu_name(text: str) -> str:
+    s = str(text or "").strip().lower()
+    if not s:
+        return ""
+    s = s.replace("’", "'").replace("'", "")
+    # Trim trailing shuriken pin OCR noise like 'Dual Water Sphere 1' / 'I' / '|'
+    s = re.sub(r"[\s:|\-]+(?:1|l|i|\d+)$", "", s)
+    s = re.sub(r"[^a-z\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def match_jutsu_name_from_ocr(
+    raw_text: str,
+    *,
+    seal_count: int | None = None,
+) -> tuple[str, tuple[str, ...]] | None:
+    """Match an OCR'd Ninjutsu banner string to `(canonical_name, seals_tuple)` cleanly."""
+    norm_obs = _normalize_jutsu_name(raw_text)
+    if len(norm_obs) < 4:
+        return None
+    entries = load_tp_jutsu_seals()
+    if not entries:
+        return None
+    candidates = [e for e in entries if seal_count is None or e[1] == int(seal_count)]
+    if not candidates:
+        return None
+
+    obs_joined = norm_obs.replace(" ", "")
+    scored: list[tuple[float, str, tuple[str, ...]]] = []
+    for nm, _cnt, seals_tup in candidates:
+        norm_cand = _normalize_jutsu_name(nm)
+        if norm_obs == norm_cand or obs_joined == norm_cand.replace(" ", ""):
+            return nm, seals_tup
+        sim = max(
+            SequenceMatcher(None, norm_obs, norm_cand).ratio(),
+            SequenceMatcher(None, obs_joined, norm_cand.replace(" ", "")).ratio(),
+        )
+        scored.append((sim, nm, seals_tup))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_sim, best_nm, best_seals = scored[0]
+    second_sim = scored[1][0] if len(scored) > 1 else 0.0
+    if best_sim >= 0.84 and (best_sim - second_sim) >= 0.06:
+        return best_nm, best_seals
+    return None
+
+
+def resolve_deck_indices_from_seal_names(
+    seal_names: Sequence[str],
+    deck_crops: Sequence[np.ndarray],
+) -> list[int] | None:
+    """Map canonical seal names ('Hare'..'Tiger') to exact 0-based deck indices via 1-to-1 DP."""
+    seals = load_canonical_hand_seals()
+    if len(seals) != 10 or len(deck_crops) != 10 or not seal_names:
+        return None
+    name_to_seal_idx = {nm: i for i, (nm, _im) in enumerate(seals)}
+    if any(sn not in name_to_seal_idx for sn in seal_names):
+        return None
+
+    deck_canon = [[seal_card_similarity(d, s_img) for _nm, s_img in seals] for d in deck_crops]
+    avg_best = sum(max(row) for row in deck_canon) / 10.0
+    if avg_best < 0.72:
+        return None
+
+    memo: dict[int, tuple[float, tuple[int, ...]]] = {}
+
+    def _solve(r: int, mask: int) -> tuple[float, tuple[int, ...]]:
+        if r == 10:
+            return 0.0, ()
+        if mask in memo:
+            return memo[mask]
+        best_t = -1e9
+        best_s: tuple[int, ...] = ()
+        row = deck_canon[r]
+        for c in range(10):
+            if mask & (1 << c):
+                continue
+            sub_t, sub_s = _solve(r + 1, mask | (1 << c))
+            tot = row[c] + sub_t
+            if tot > best_t:
+                best_t = tot
+                best_s = (c,) + sub_s
+        memo[mask] = (best_t, best_s)
+        return best_t, best_s
+
+    _, deck_to_seal = _solve(0, 0)
+    seal_to_deck = {s_idx: d_idx for d_idx, s_idx in enumerate(deck_to_seal)}
+    return [seal_to_deck[name_to_seal_idx[sn]] for sn in seal_names]
+
+
+def detect_scroll_jutsu_from_frame(
+    frame_bgr: np.ndarray,
+    board: ScrollCardBoard,
+    *,
+    seal_count: int | None = None,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[str, tuple[str, ...]] | None:
+    """OCR the tan Ninjutsu name banner inside ScrollCardBoard and look up its seals."""
+    if frame_bgr is None or frame_bgr.ndim != 3:
+        return None
+    fh, fw = frame_bgr.shape[:2]
+    x0 = max(0, int(round((board.gx - offset_x) + 372.0 * board.scale)))
+    x1 = min(fw, int(round((board.gx - offset_x) + 640.0 * board.scale)))
+    y0 = max(0, int(round((board.gy - offset_y) + 245.0 * board.scale)))
+    y1 = min(fh, int(round((board.gy - offset_y) + 295.0 * board.scale)))
+    if x1 <= x0 + 30 or y1 <= y0 + 12:
+        return None
+    roi = frame_bgr[y0:y1, x0:x1]
+    try:
+        from bot.mission_ocr import ocr_dark_banner_crops_batch
+
+        texts = ocr_dark_banner_crops_batch([roi], timeout=2.0)
+    except Exception:
+        return None
+    raw = texts[0] if texts else ""
+    if not raw:
+        return None
+    return match_jutsu_name_from_ocr(raw, seal_count=seal_count)
+
+
 def match_target_sequence_to_deck(
     target_crops: Sequence[np.ndarray],
     deck_crops: Sequence[np.ndarray],
@@ -239,6 +439,43 @@ def match_target_sequence_to_deck(
         return []
 
     scores = [[seal_card_similarity(t, d) for d in deck_crops] for t in target_crops]
+
+    # When 10 canonical Ninja Saga seal sprites match this deck cleanly (>= 0.72 avg),
+    # fuse canonical prototype classification (Hare..Tiger) with direct target-vs-deck similarity.
+    seals = load_canonical_hand_seals()
+    if len(seals) == 10 and n == 10:
+        deck_canon = [[seal_card_similarity(d, s_img) for _nm, s_img in seals] for d in deck_crops]
+        avg_deck_best = sum(max(row) for row in deck_canon) / 10.0
+        if avg_deck_best >= 0.72:
+            # Solve 1-to-1 canonical assignment for the 10-card deck via bitmask DP
+            d_memo: dict[int, tuple[float, tuple[int, ...]]] = {}
+
+            def _solve_deck(r: int, mask: int) -> tuple[float, tuple[int, ...]]:
+                if r == 10:
+                    return 0.0, ()
+                if mask in d_memo:
+                    return d_memo[mask]
+                best_t = -1e9
+                best_s: tuple[int, ...] = ()
+                d_row = deck_canon[r]
+                for c in range(10):
+                    if mask & (1 << c):
+                        continue
+                    sub_t, sub_s = _solve_deck(r + 1, mask | (1 << c))
+                    tot = d_row[c] + sub_t
+                    if tot > best_t:
+                        best_t = tot
+                        best_s = (c,) + sub_s
+                d_memo[mask] = (best_t, best_s)
+                return best_t, best_s
+
+            _, deck_to_seal = _solve_deck(0, 0)
+            target_canon = [[_symmetric_seal_similarity(t, s_img) for _nm, s_img in seals] for t in target_crops]
+            for r in range(m):
+                for col in range(10):
+                    seal_idx = deck_to_seal[col]
+                    scores[r][col] = 0.45 * scores[r][col] + 0.55 * target_canon[r][seal_idx]
+
     if m <= n and n <= 12:
         memo: dict[int, tuple[float, tuple[int, ...]]] = {}
 
@@ -407,6 +644,10 @@ class ScrollCardSequenceSolver:
     last_answered_targets: dict[int, np.ndarray] = field(default_factory=dict)
     deck_crops: list[np.ndarray] = field(default_factory=list)
     answer_queue: list[int] = field(default_factory=list)
+    answer_labels: list[str] = field(default_factory=list)
+    detected_jutsu_name: str = ""
+    detected_jutsu_seals: list[str] = field(default_factory=list)
+    ocr_checked_for_count: int = 0
     round_started_at: float = 0.0
     last_reveal_at: float = 0.0
     next_click_at: float = 0.0
@@ -422,6 +663,10 @@ class ScrollCardSequenceSolver:
         self.last_answered_targets.clear()
         self.deck_crops.clear()
         self.answer_queue.clear()
+        self.answer_labels.clear()
+        self.detected_jutsu_name = ""
+        self.detected_jutsu_seals.clear()
+        self.ocr_checked_for_count = 0
         self.round_started_at = 0.0
         self.last_reveal_at = 0.0
         self.next_click_at = 0.0
@@ -433,6 +678,10 @@ class ScrollCardSequenceSolver:
         self.observed_targets.clear()
         self.deck_crops.clear()
         self.answer_queue.clear()
+        self.answer_labels.clear()
+        self.detected_jutsu_name = ""
+        self.detected_jutsu_seals.clear()
+        self.ocr_checked_for_count = 0
         self.round_started_at = now
         self.last_reveal_at = 0.0
         self.next_click_at = 0.0
@@ -561,15 +810,17 @@ class ScrollCardSequenceSolver:
                     wait_seconds=0.12,
                 )
             deck_idx = self.answer_queue.pop(0)
+            seal_lbl = self.answer_labels.pop(0) if self.answer_labels else ""
             self.next_click_at = now + 0.22
             if not self.answer_queue:
                 self.state = "cooldown"
                 self.cooldown_started_at = now
                 self.cooldown_until = now + 1.50
+            lbl_suffix = f" [{seal_lbl}]" if seal_lbl else ""
             return CardSolverAction(
                 kind="click_card",
                 click_point=board.deck_centers[deck_idx],
-                description=f"klik kartu urutan #{deck_idx + 1}",
+                description=f"klik kartu urutan #{deck_idx + 1}{lbl_suffix}",
                 wait_seconds=0.06,
             )
 
@@ -624,7 +875,21 @@ class ScrollCardSequenceSolver:
 
         # Pass 2: record target seals vs count flipped face-down backs.
         active_upper_slots = len(upper_slots)
+        if active_upper_slots in (2, 4, 6, 8, 10) and self.ocr_checked_for_count != active_upper_slots:
+            self.ocr_checked_for_count = active_upper_slots
+            ocr_hit = detect_scroll_jutsu_from_frame(
+                frame_bgr,
+                board,
+                seal_count=active_upper_slots,
+                offset_x=offset_x,
+                offset_y=offset_y,
+            )
+            if ocr_hit is not None:
+                self.detected_jutsu_name = ocr_hit[0]
+                self.detected_jutsu_seals = list(ocr_hit[1])
+
         flipped_count = 0
+        face_down_upper_count = 0
         for idx, lx, ly, crop in upper_slots:
             is_back = self._is_icon_back_crop(crop)
             if not is_back:
@@ -635,8 +900,10 @@ class ScrollCardSequenceSolver:
                 prev = self.observed_targets.get(idx)
                 if prev is None or sharp > prev[0]:
                     self.observed_targets[idx] = (sharp, match_crop)
-            elif idx in self.observed_targets:
-                flipped_count += 1
+            else:
+                face_down_upper_count += 1
+                if idx in self.observed_targets:
+                    flipped_count += 1
 
         # Also count slots that visually shifted far from their stored face-up crop as flipped.
         if self.observed_targets and flipped_count < len(self.observed_targets):
@@ -651,31 +918,67 @@ class ScrollCardSequenceSolver:
                 if self._is_icon_back_crop(cur) or card_similarity(cur_match, stored_crop) < 0.62:
                     flipped_count += 1
 
+        # Check if deck is colored active (answering phase vs greyscale preview phase)
+        deck_is_active_colored = False
+        if len(self.deck_crops) == 10 and non_back_count >= 8 and len(current_deck) == 10:
+            avg_sat = sum(float(cv2.cvtColor(dc, cv2.COLOR_BGR2HSV)[:, :, 1].mean()) for dc in current_deck) / 10.0
+            deck_is_active_colored = avg_sat >= 20.0
+
+        ocr_midround_ready = (
+            len(self.detected_jutsu_seals) == active_upper_slots >= 2
+            and face_down_upper_count == active_upper_slots
+            and deck_is_active_colored
+        )
         all_upper_captured = len(self.observed_targets) >= max(2, active_upper_slots)
         reveal_settled = self.last_reveal_at > 0.0 and (now - self.last_reveal_at) >= 1.50
-        if (
+        normal_ready = (
             len(self.observed_targets) >= 2
             and len(self.deck_crops) == 10
             and flipped_count >= len(self.observed_targets)
             and (all_upper_captured or reveal_settled)
-        ):
-            ordered_keys = sorted(self.observed_targets.keys())
-            targets = [self.observed_targets[k][1] for k in ordered_keys]
-            self.last_answered_targets = {k: self.observed_targets[k][1] for k in ordered_keys}
-            self.answer_queue = match_target_sequence_to_deck(targets, self.deck_crops)
+        )
+        if normal_ready or ocr_midround_ready:
+            ocr_queue: list[int] | None = None
+            if len(self.detected_jutsu_seals) == active_upper_slots and len(self.deck_crops) == 10:
+                ocr_queue = resolve_deck_indices_from_seal_names(self.detected_jutsu_seals, self.deck_crops)
+
+            if ocr_queue is not None and len(ocr_queue) == active_upper_slots:
+                self.answer_queue = ocr_queue
+                self.answer_labels = list(self.detected_jutsu_seals)
+                if self.observed_targets:
+                    self.last_answered_targets = {k: self.observed_targets[k][1] for k in sorted(self.observed_targets)}
+                else:
+                    self.last_answered_targets = {
+                        upper_slots[pos][0]: self.deck_crops[d_idx]
+                        for pos, d_idx in enumerate(ocr_queue)
+                        if pos < len(upper_slots)
+                    }
+                src_note = f" (Kamus OCR: {self.detected_jutsu_name})"
+            else:
+                ordered_keys = sorted(self.observed_targets.keys())
+                targets = [self.observed_targets[k][1] for k in ordered_keys]
+                self.last_answered_targets = {k: self.observed_targets[k][1] for k in ordered_keys}
+                self.answer_queue = match_target_sequence_to_deck(targets, self.deck_crops)
+                self.answer_labels = classify_canonical_seal_names(targets) or []
+                src_note = ""
+
             self.state = "answering"
             self.next_click_at = now + 0.12
+            seq_desc = f" [{' -> '.join(self.answer_labels)}]" if self.answer_labels else ""
             return CardSolverAction(
                 kind="wait_reveal",
                 click_point=None,
-                description=f"kartu siap! menjawab {len(self.answer_queue)} urutan kartu...",
+                description=f"kartu siap! menjawab {len(self.answer_queue)} urutan kartu{src_note}{seq_desc}...",
                 wait_seconds=0.05,
             )
 
         return CardSolverAction(
             kind="wait_reveal",
             click_point=None,
-            description=f"menghafal {len(self.observed_targets)} simbol kartu (deck={'OK' if len(self.deck_crops)==10 else '...'})",
+            description=(
+                f"menghafal {len(self.observed_targets)} simbol kartu "
+                f"(jutsu={self.detected_jutsu_name or '...'}, deck={'OK' if len(self.deck_crops)==10 else '...'})"
+            ),
             wait_seconds=0.08,
         )
 

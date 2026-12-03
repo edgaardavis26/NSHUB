@@ -1,0 +1,926 @@
+{
+  "version": 1,
+  "source": "Brain Hand Seal.xlsx",
+  "seals_order": [
+    "Hare",
+    "Dragon",
+    "Ram",
+    "Bird",
+    "Dog",
+    "Boar",
+    "Snake",
+    "Ox",
+    "Rat",
+    "Tiger"
+  ],
+  "jutsus": [
+    {
+      "name": "Twister",
+      "seal_count": 2,
+      "seals": [
+        "Bird",
+        "Snake"
+      ]
+    },
+    {
+      "name": "Wind Cannon",
+      "seal_count": 2,
+      "seals": [
+        "Ox",
+        "Ram"
+      ]
+    },
+    {
+      "name": "Fiery Spike Wheel",
+      "seal_count": 2,
+      "seals": [
+        "Rat",
+        "Dog"
+      ]
+    },
+    {
+      "name": "Fire Ball",
+      "seal_count": 2,
+      "seals": [
+        "Boar",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Lightning Edge",
+      "seal_count": 2,
+      "seals": [
+        "Snake",
+        "Hare"
+      ]
+    },
+    {
+      "name": "Lightning Spark",
+      "seal_count": 2,
+      "seals": [
+        "Dog",
+        "Tiger"
+      ]
+    },
+    {
+      "name": "Earth Smash",
+      "seal_count": 2,
+      "seals": [
+        "Hare",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Earth Strangle",
+      "seal_count": 2,
+      "seals": [
+        "Dragon",
+        "Boar"
+      ]
+    },
+    {
+      "name": "Refresh",
+      "seal_count": 2,
+      "seals": [
+        "Tiger",
+        "Ram"
+      ]
+    },
+    {
+      "name": "Water Burst",
+      "seal_count": 2,
+      "seals": [
+        "Dog",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Dual Twister",
+      "seal_count": 2,
+      "seals": [
+        "Rat",
+        "Ox"
+      ]
+    },
+    {
+      "name": "Whirlwind Spin",
+      "seal_count": 2,
+      "seals": [
+        "Hare",
+        "Snake"
+      ]
+    },
+    {
+      "name": "Fiery Flame",
+      "seal_count": 2,
+      "seals": [
+        "Boar",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Lightning Strike",
+      "seal_count": 2,
+      "seals": [
+        "Dog",
+        "Ram"
+      ]
+    },
+    {
+      "name": "Earth Fist",
+      "seal_count": 2,
+      "seals": [
+        "Bird",
+        "Rat"
+      ]
+    },
+    {
+      "name": "Earth Wall",
+      "seal_count": 2,
+      "seals": [
+        "Rat",
+        "Ram"
+      ]
+    },
+    {
+      "name": "Water Ball",
+      "seal_count": 2,
+      "seals": [
+        "Ram",
+        "Tiger"
+      ]
+    },
+    {
+      "name": "Water Prison",
+      "seal_count": 2,
+      "seals": [
+        "Boar",
+        "Dog"
+      ]
+    },
+    {
+      "name": "Water Shark Missile",
+      "seal_count": 2,
+      "seals": [
+        "Snake",
+        "Boar"
+      ]
+    },
+    {
+      "name": "Wind Assault",
+      "seal_count": 4,
+      "seals": [
+        "Bird",
+        "Boar",
+        "Ox",
+        "Tiger"
+      ]
+    },
+    {
+      "name": "Wind Gust",
+      "seal_count": 4,
+      "seals": [
+        "Dragon",
+        "Rat",
+        "Ram",
+        "Hare"
+      ]
+    },
+    {
+      "name": "Wind Rush",
+      "seal_count": 4,
+      "seals": [
+        "Ram",
+        "Bird",
+        "Tiger",
+        "Boar"
+      ]
+    },
+    {
+      "name": "Wind Vortex",
+      "seal_count": 4,
+      "seals": [
+        "Bird",
+        "Ram",
+        "Boar",
+        "Snake"
+      ]
+    },
+    {
+      "name": "Explosive Giant Kunai",
+      "seal_count": 4,
+      "seals": [
+        "Ram",
+        "Hare",
+        "Tiger",
+        "Rat"
+      ]
+    },
+    {
+      "name": "Fiery Bird Missile",
+      "seal_count": 4,
+      "seals": [
+        "Dog",
+        "Boar",
+        "Rat",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Fiery Bird Strike",
+      "seal_count": 4,
+      "seals": [
+        "Tiger",
+        "Bird",
+        "Snake",
+        "Hare"
+      ]
+    },
+    {
+      "name": "Fire Vortex",
+      "seal_count": 4,
+      "seals": [
+        "Dragon",
+        "Tiger",
+        "Ox",
+        "Rat"
+      ]
+    },
+    {
+      "name": "Dual Lightning Strike",
+      "seal_count": 4,
+      "seals": [
+        "Bird",
+        "Tiger",
+        "Ox",
+        "Boar"
+      ]
+    },
+    {
+      "name": "Lightning Golem",
+      "seal_count": 4,
+      "seals": [
+        "Boar",
+        "Bird",
+        "Rat",
+        "Ram"
+      ]
+    },
+    {
+      "name": "Lightning Scatter",
+      "seal_count": 4,
+      "seals": [
+        "Tiger",
+        "Ram",
+        "Snake",
+        "Dog"
+      ]
+    },
+    {
+      "name": "Lightning Storm",
+      "seal_count": 4,
+      "seals": [
+        "Rat",
+        "Ram",
+        "Bird",
+        "Snake"
+      ]
+    },
+    {
+      "name": "Earth Blast",
+      "seal_count": 4,
+      "seals": [
+        "Ram",
+        "Hare",
+        "Snake",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Earth Erosion",
+      "seal_count": 4,
+      "seals": [
+        "Tiger",
+        "Dog",
+        "Ram",
+        "Hare"
+      ]
+    },
+    {
+      "name": "Earth Spike",
+      "seal_count": 4,
+      "seals": [
+        "Bird",
+        "Boar",
+        "Hare",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Mud Golem",
+      "seal_count": 4,
+      "seals": [
+        "Boar",
+        "Dragon",
+        "Rat",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Water Dragon Vortex",
+      "seal_count": 4,
+      "seals": [
+        "Dog",
+        "Tiger",
+        "Hare",
+        "Ox"
+      ]
+    },
+    {
+      "name": "Water Impale",
+      "seal_count": 4,
+      "seals": [
+        "Ox",
+        "Hare",
+        "Dog",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Water Jet Cannon",
+      "seal_count": 4,
+      "seals": [
+        "Snake",
+        "Boar",
+        "Tiger",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Water Shark Missile",
+      "seal_count": 4,
+      "seals": [
+        "Hare",
+        "Boar",
+        "Snake",
+        "Ox"
+      ]
+    },
+    {
+      "name": "Dagger of Wind",
+      "seal_count": 6,
+      "seals": [
+        "Bird",
+        "Boar",
+        "Hare",
+        "Tiger",
+        "Ox",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Dual Wind Assault",
+      "seal_count": 6,
+      "seals": [
+        "Ox",
+        "Dog",
+        "Boar",
+        "Rat",
+        "Ram",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Wind Storm",
+      "seal_count": 6,
+      "seals": [
+        "Rat",
+        "Snake",
+        "Boar",
+        "Ox",
+        "Dog",
+        "Hare"
+      ]
+    },
+    {
+      "name": "Double Fire Arrows",
+      "seal_count": 6,
+      "seals": [
+        "Dog",
+        "Tiger",
+        "Ram",
+        "Boar",
+        "Rat",
+        "Ox"
+      ]
+    },
+    {
+      "name": "Double Fireball",
+      "seal_count": 6,
+      "seals": [
+        "Rat",
+        "Dog",
+        "Boar",
+        "Snake",
+        "Ram",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Fire Whirl",
+      "seal_count": 6,
+      "seals": [
+        "Snake",
+        "Tiger",
+        "Hare",
+        "Ox",
+        "Ram",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Pillar of Flame",
+      "seal_count": 6,
+      "seals": [
+        "Snake",
+        "Dog",
+        "Hare",
+        "Rat",
+        "Tiger",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Empowered Lightning Edge",
+      "seal_count": 6,
+      "seals": [
+        "Ox",
+        "Snake",
+        "Hare",
+        "Rat",
+        "Tiger",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Lightning Arrow Strike",
+      "seal_count": 6,
+      "seals": [
+        "Dog",
+        "Rat",
+        "Hare",
+        "Snake",
+        "Ram",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Lightning Rays",
+      "seal_count": 6,
+      "seals": [
+        "Tiger",
+        "Boar",
+        "Dog",
+        "Bird",
+        "Ram",
+        "Rat"
+      ]
+    },
+    {
+      "name": "Lightning Shock",
+      "seal_count": 6,
+      "seals": [
+        "Boar",
+        "Ram",
+        "Dragon",
+        "Dog",
+        "Ox",
+        "Snake"
+      ]
+    },
+    {
+      "name": "Double Earth Smash",
+      "seal_count": 6,
+      "seals": [
+        "Bird",
+        "Dog",
+        "Tiger",
+        "Snake",
+        "Ram",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Earth Boulder",
+      "seal_count": 6,
+      "seals": [
+        "Ox",
+        "Ram",
+        "Hare",
+        "Dog",
+        "Tiger",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Earth Rock Boulder",
+      "seal_count": 6,
+      "seals": [
+        "Ram",
+        "Dragon",
+        "Boar",
+        "Snake",
+        "Rat",
+        "Dog"
+      ]
+    },
+    {
+      "name": "Earthen Fist",
+      "seal_count": 6,
+      "seals": [
+        "Rat",
+        "Hare",
+        "Boar",
+        "Bird",
+        "Snake",
+        "Ox"
+      ]
+    },
+    {
+      "name": "Double Water Burst",
+      "seal_count": 6,
+      "seals": [
+        "Boar",
+        "Ram",
+        "Hare",
+        "Dragon",
+        "Tiger",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Twin Shark Missile",
+      "seal_count": 6,
+      "seals": [
+        "Bird",
+        "Dragon",
+        "Boar",
+        "Snake",
+        "Hare",
+        "Rat"
+      ]
+    },
+    {
+      "name": "Water Shark Burst",
+      "seal_count": 6,
+      "seals": [
+        "Dog",
+        "Hare",
+        "Ox",
+        "Boar",
+        "Tiger",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Water Spear",
+      "seal_count": 6,
+      "seals": [
+        "Dragon",
+        "Rat",
+        "Bird",
+        "Ox",
+        "Boar",
+        "Dog"
+      ]
+    },
+    {
+      "name": "Flash Wind Chop",
+      "seal_count": 8,
+      "seals": [
+        "Bird",
+        "Dog",
+        "Rat",
+        "Snake",
+        "Ram",
+        "Dragon",
+        "Boar",
+        "Tiger"
+      ]
+    },
+    {
+      "name": "Wind Cutter",
+      "seal_count": 8,
+      "seals": [
+        "Boar",
+        "Hare",
+        "Bird",
+        "Dragon",
+        "Ox",
+        "Snake",
+        "Rat",
+        "Ram"
+      ]
+    },
+    {
+      "name": "Wind Edge Chop",
+      "seal_count": 8,
+      "seals": [
+        "Boar",
+        "Bird",
+        "Ox",
+        "Snake",
+        "Rat",
+        "Ram",
+        "Dragon",
+        "Tiger"
+      ]
+    },
+    {
+      "name": "Wind Piercing Strike",
+      "seal_count": 8,
+      "seals": [
+        "Ram",
+        "Dragon",
+        "Boar",
+        "Bird",
+        "Dog",
+        "Rat",
+        "Snake",
+        "Ox"
+      ]
+    },
+    {
+      "name": "Fire Fist Explosion",
+      "seal_count": 8,
+      "seals": [
+        "Dragon",
+        "Tiger",
+        "Ox",
+        "Dog",
+        "Ram",
+        "Rat",
+        "Bird",
+        "Boar"
+      ]
+    },
+    {
+      "name": "Multi Fireball",
+      "seal_count": 8,
+      "seals": [
+        "Tiger",
+        "Rat",
+        "Dragon",
+        "Snake",
+        "Dog",
+        "Ram",
+        "Ox",
+        "Hare"
+      ]
+    },
+    {
+      "name": "Piercing Fire Dance",
+      "seal_count": 8,
+      "seals": [
+        "Tiger",
+        "Snake",
+        "Dog",
+        "Rat",
+        "Ram",
+        "Ox",
+        "Dragon",
+        "Hare"
+      ]
+    },
+    {
+      "name": "Raising Fire Fist",
+      "seal_count": 8,
+      "seals": [
+        "Dog",
+        "Ram",
+        "Rat",
+        "Bird",
+        "Dragon",
+        "Tiger",
+        "Ox",
+        "Boar"
+      ]
+    },
+    {
+      "name": "Dual Lightning Spear",
+      "seal_count": 8,
+      "seals": [
+        "Dragon",
+        "Tiger",
+        "Rat",
+        "Snake",
+        "Ram",
+        "Bird",
+        "Boar",
+        "Dog"
+      ]
+    },
+    {
+      "name": "Lightning Hammer",
+      "seal_count": 8,
+      "seals": [
+        "Ox",
+        "Bird",
+        "Snake",
+        "Dog",
+        "Dragon",
+        "Boar",
+        "Rat",
+        "Ram"
+      ]
+    },
+    {
+      "name": "Lightning Spear",
+      "seal_count": 8,
+      "seals": [
+        "Ox",
+        "Tiger",
+        "Snake",
+        "Bird",
+        "Boar",
+        "Dog",
+        "Ram",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Scatter Storm",
+      "seal_count": 8,
+      "seals": [
+        "Ox",
+        "Dog",
+        "Dragon",
+        "Boar",
+        "Bird",
+        "Snake",
+        "Rat",
+        "Ram"
+      ]
+    },
+    {
+      "name": "Earthen Strike Fist",
+      "seal_count": 8,
+      "seals": [
+        "Dog",
+        "Bird",
+        "Boar",
+        "Tiger",
+        "Dog",
+        "Ram",
+        "Ox",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Earth Fist Combo",
+      "seal_count": 8,
+      "seals": [
+        "Dog",
+        "Rat",
+        "Boar",
+        "Ox",
+        "Bird",
+        "Snake",
+        "Ram",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Earth Spines",
+      "seal_count": 8,
+      "seals": [
+        "Ram",
+        "Bird",
+        "Dragon",
+        "Rat",
+        "Tiger",
+        "Snake",
+        "Boar",
+        "Dog"
+      ]
+    },
+    {
+      "name": "Rock Dumplings",
+      "seal_count": 8,
+      "seals": [
+        "Dog",
+        "Boar",
+        "Ox",
+        "Bird",
+        "Snake",
+        "Rat",
+        "Ram",
+        "Dragon"
+      ]
+    },
+    {
+      "name": "Dual Water Edge",
+      "seal_count": 8,
+      "seals": [
+        "Tiger",
+        "Hare",
+        "Dog",
+        "Snake",
+        "Dragon",
+        "Ram",
+        "Ox",
+        "Rat"
+      ]
+    },
+    {
+      "name": "Dual Water Sphere",
+      "seal_count": 8,
+      "seals": [
+        "Dog",
+        "Boar",
+        "Rat",
+        "Dragon",
+        "Tiger",
+        "Ram",
+        "Snake",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Water Sphere",
+      "seal_count": 8,
+      "seals": [
+        "Dog",
+        "Boar",
+        "Rat",
+        "Dragon",
+        "Tiger",
+        "Ram",
+        "Snake",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Water Swallow",
+      "seal_count": 8,
+      "seals": [
+        "Hare",
+        "Dog",
+        "Dragon",
+        "Ram",
+        "Ox",
+        "Tiger",
+        "Snake",
+        "Rat"
+      ]
+    },
+    {
+      "name": "Earth Arm Combo",
+      "seal_count": 10,
+      "seals": [
+        "Rat",
+        "Dragon",
+        "Ox",
+        "Tiger",
+        "Hare",
+        "Ram",
+        "Boar",
+        "Bird",
+        "Snake",
+        "Dog"
+      ]
+    },
+    {
+      "name": "Hexagonal Rock Hill",
+      "seal_count": 10,
+      "seals": [
+        "Tiger",
+        "Ox",
+        "Rat",
+        "Hare",
+        "Ram",
+        "Dog",
+        "Dragon",
+        "Snake",
+        "Boar",
+        "Bird"
+      ]
+    },
+    {
+      "name": "Water Pressure Cannon",
+      "seal_count": 10,
+      "seals": [
+        "Dragon",
+        "Bird",
+        "Ox",
+        "Dog",
+        "Ram",
+        "Snake",
+        "Tiger",
+        "Hare",
+        "Boar",
+        "Ram"
+      ]
+    }
+  ]
+}

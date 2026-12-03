@@ -11767,6 +11767,48 @@ class V21UpgradeTests(unittest.TestCase):
         self.assertEqual(seq_solver.state, "answering")
         self.assertEqual(seq_solver.answer_queue, seq2)
 
+        # 4) Verify all 10 canonical Ninja Saga hand seals (1. Hare .. 10. Tiger) load and self-classify 10/10
+        from bot.card_minigame import classify_canonical_seal_names, load_canonical_hand_seals
+
+        canon_seals = load_canonical_hand_seals()
+        self.assertEqual(len(canon_seals), 10)
+        expected_names = ["Hare", "Dragon", "Ram", "Bird", "Dog", "Boar", "Snake", "Ox", "Rat", "Tiger"]
+        self.assertEqual([nm for nm, _ in canon_seals], expected_names)
+        shuffled_idx = [7, 9, 6, 3, 5, 4, 2, 1, 0, 8]
+        deck_canon_crops = [canon_seals[i][1] for i in shuffled_idx]
+        self.assertEqual(classify_canonical_seal_names(deck_canon_crops), [expected_names[i] for i in shuffled_idx])
+        target_idxs = [0, 3, 9, 4, 6]
+        self.assertEqual(
+            match_target_sequence_to_deck([canon_seals[i][1] for i in target_idxs], deck_canon_crops),
+            [shuffled_idx.index(i) for i in target_idxs],
+        )
+
+        # 5) Verify 81-entry TP Jutsu OCR dictionary (including Water Shark Missile 2-seal & 4-seal variants)
+        from bot.card_minigame import (
+            load_tp_jutsu_seals,
+            match_jutsu_name_from_ocr,
+            resolve_deck_indices_from_seal_names,
+        )
+
+        jutsu_entries = load_tp_jutsu_seals()
+        self.assertEqual(len(jutsu_entries), 81)
+        m_tw = match_jutsu_name_from_ocr("Twister", seal_count=2)
+        self.assertEqual(m_tw, ("Twister", ("Bird", "Snake")))
+        m_wsm2 = match_jutsu_name_from_ocr("Water Shark Missile", seal_count=2)
+        m_wsm4 = match_jutsu_name_from_ocr("Water Shark Missile", seal_count=4)
+        self.assertEqual(m_wsm2, ("Water Shark Missile", ("Snake", "Boar")))
+        self.assertEqual(m_wsm4, ("Water Shark Missile", ("Hare", "Boar", "Snake", "Ox")))
+        m_dws = match_jutsu_name_from_ocr("Dual Water Sphere 1", seal_count=8)
+        self.assertIsNotNone(m_dws)
+        assert m_dws is not None
+        self.assertEqual(m_dws[0], "Dual Water Sphere")
+        self.assertEqual(len(m_dws[1]), 8)
+        resolved = resolve_deck_indices_from_seal_names(m_dws[1], deck_canon_crops)
+        self.assertIsNotNone(resolved)
+        assert resolved is not None
+        self.assertEqual([deck_canon_crops[idx].shape for idx in resolved], [(44, 36, 3)] * 8)
+        self.assertEqual([classify_canonical_seal_names([deck_canon_crops[idx]])[0] for idx in resolved], list(m_dws[1]))
+
 
 if __name__ == "__main__":
     unittest.main()

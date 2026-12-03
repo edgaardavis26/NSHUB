@@ -189,6 +189,21 @@ def preprocess_outlined_title_crop(crop_bgr: np.ndarray | None) -> np.ndarray | 
     return None
 
 
+def preprocess_dark_banner_crop(crop_bgr: np.ndarray | None) -> np.ndarray | None:
+    """Upscale dark-on-tan/cream Ninjutsu banner text into a crisp grayscale WinRT OCR crop."""
+    if crop_bgr is None or crop_bgr.ndim != 3:
+        return None
+    ch, cw = crop_bgr.shape[:2]
+    if ch < 12 or cw < 30 or float(crop_bgr.std()) < 8.0:
+        return None
+    gray_small = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    # Require clear dark text ink against lighter background so solid synthetic rectangles skip OCR cleanly.
+    if int(gray_small.min()) > 120 or float((gray_small < 100).mean()) < 0.008:
+        return None
+    big = cv2.resize(gray_small, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    return cv2.copyMakeBorder(big, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=240)
+
+
 _PS_WINRT_WORKER_SCRIPT = r"""
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -346,11 +361,12 @@ class _WinRtOcrWorker:
         crops: Sequence[np.ndarray | None],
         *,
         timeout: float = 5.0,
+        preprocess_fn=preprocess_outlined_title_crop,
     ) -> list[str]:
         results = [""] * len(crops)
         encoded_items: list[tuple[int, str]] = []
         for idx, crop in enumerate(crops):
-            pre = preprocess_outlined_title_crop(crop)
+            pre = preprocess_fn(crop)
             if pre is None:
                 continue
             ok, buf = cv2.imencode(".png", pre)
@@ -409,6 +425,17 @@ def ocr_title_crops_batch(crops: Sequence[np.ndarray | None], *, timeout: float 
     if not crops:
         return []
     return _GLOBAL_OCR_WORKER.recognize_batch(crops, timeout=timeout)
+
+
+def ocr_dark_banner_crops_batch(crops: Sequence[np.ndarray | None], *, timeout: float = 5.0) -> list[str]:
+    """Run batch Windows WinRT OCR over dark-text-on-tan Ninjutsu banner crops."""
+    if not crops:
+        return []
+    return _GLOBAL_OCR_WORKER.recognize_batch(
+        crops,
+        timeout=timeout,
+        preprocess_fn=preprocess_dark_banner_crop,
+    )
 
 
 def compute_mission_list_row_title_boxes(
