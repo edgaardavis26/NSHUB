@@ -28,7 +28,7 @@ TEMPLATES_LOCAL_DIRNAME = "templates_local"
 MAX_STORED_SCENES = 160
 MAX_STORED_TRANSITIONS = 320
 
-SELF_HEAL_EXCLUDED_PREFIXES: tuple[str, ...] = ("npc_", "enemy_", "slot_", "char_slot_")
+SELF_HEAL_EXCLUDED_PREFIXES: tuple[str, ...] = ("npc_", "enemy_", "slot_", "char_slot_", "btn_grade_")
 
 _UNSAFE_RECOVERY_EXACT: frozenset[str] = frozenset(
     {

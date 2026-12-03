@@ -1572,6 +1572,10 @@ class CdpBrowserSession:
         self._norm_x = 1.0
         self._norm_y = 1.0
         try:
+            self.call("HeapProfiler.collectGarbage", {}, timeout=1.5)
+        except Exception:
+            pass
+        try:
             self.call("Page.reload", {"ignoreCache": ignore_cache})
             logger.info("Tab browser CDP berhasil di-refresh (ignore_cache=%s).", ignore_cache)
             if self.low_resource_browser_mode:
@@ -1766,7 +1770,7 @@ class CdpBrowserSession:
 
     def capture_frame_with_offset(self) -> tuple[np.ndarray, int, int]:
         """Capture game canvas crop (when enabled) or full tab viewport as BGR + pixel offset."""
-        jpeg_quality = 45 if self._fast_capture_mode else 88
+        jpeg_quality = 45 if self._fast_capture_mode else 62
         crop = self._detect_game_crop_css()
         if crop is not None:
             cx, cy, cw, ch = crop

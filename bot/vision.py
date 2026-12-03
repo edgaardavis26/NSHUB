@@ -137,9 +137,9 @@ def is_valid_local_template_override(
     local_raw: np.ndarray | None,
     orig_raw: np.ndarray | None,
     *,
-    min_ncc: float = 0.65,
+    min_ncc: float = 0.78,
 ) -> bool:
-    """Return True if a local healed template crop is non-flat and visually matches the canonical template."""
+    """Return True if a local healed template crop is non-flat and matches canonical template & color."""
     if local_raw is None or local_raw.size == 0 or float(local_raw.std()) < 16.0:
         return False
     if orig_raw is not None and orig_raw.size > 0:
@@ -153,6 +153,9 @@ def is_valid_local_template_override(
         val = float(res[0, 0]) if res.size > 0 else 0.0
         if not np.isfinite(val) or val < float(min_ncc):
             return False
+        mean_diff = float(np.max(np.abs(loc_bgr.mean(axis=(0, 1)) - orig_bgr.mean(axis=(0, 1)))))
+        if mean_diff > 22.0:
+            return False
     return True
 
 
@@ -160,7 +163,7 @@ def load_templates(config: BotConfig, base_dir: Path) -> dict[str, LoadedTemplat
     """Load all existing template files configured in BotConfig (preferring valid templates_local/)."""
     templates_dir = config.resolve_templates_dir(base_dir)
     local_dir = Path(base_dir) / "templates_local"
-    excluded_prefixes = ("npc_", "enemy_", "slot_", "char_slot_")
+    excluded_prefixes = ("npc_", "enemy_", "slot_", "char_slot_", "btn_grade_")
     loaded: dict[str, LoadedTemplate] = {}
     for name, spec in config.templates.items():
         orig_path = templates_dir / spec.filename

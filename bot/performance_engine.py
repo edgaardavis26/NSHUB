@@ -49,6 +49,7 @@ class PerformanceWatchdog:
     mission_histories: dict[str, deque[float]] = field(default_factory=dict)
     mission_baselines: dict[str, float] = field(default_factory=dict)
     mission_slow_streaks: dict[str, int] = field(default_factory=dict)
+    runs_since_refresh: int = 0
     last_proactive_refresh_at: float = 0.0
     last_telemetry: dict[str, object] = field(default_factory=dict)
 
@@ -102,6 +103,7 @@ class PerformanceWatchdog:
             slow_streak = 0
 
         self.mission_slow_streaks[key] = slow_streak
+        self.runs_since_refresh += 1
         hist.append(dur)
         telemetry = {
             "mission_mode": key,
@@ -120,11 +122,21 @@ class PerformanceWatchdog:
         mission_mode: str,
         now: float | None = None,
         *,
-        min_cooldown_sec: float = 1200.0,
+        min_cooldown_sec: float = 600.0,
     ) -> tuple[bool, str]:
         now_t = time.monotonic() if now is None else float(now)
         if self.last_proactive_refresh_at > 0.0 and (now_t - self.last_proactive_refresh_at) < min_cooldown_sec:
             return False, ""
+        if self.capture_samples >= 20 and self.capture_ema_ms >= 185.0 and self.runs_since_refresh >= 2:
+            return True, (
+                f"Proactive Anti-Lag: tangkapan layar berat ({self.capture_ema_ms:.0f}ms)"
+                " -> refresh RAM Ruffle otomatis"
+            )
+        if self.runs_since_refresh >= 15 and self.capture_ema_ms >= 110.0:
+            return True, (
+                f"Proactive Anti-Lag: pembersihan RAM Ruffle rutin setelah {self.runs_since_refresh} misi"
+                f" ({self.capture_ema_ms:.0f}ms)"
+            )
         key = str(mission_mode or "").strip() or "default"
         hist = self.mission_histories.get(key)
         if not hist or len(hist) < 5:
@@ -145,6 +157,7 @@ class PerformanceWatchdog:
     def mark_refreshed(self, now: float | None = None) -> None:
         self.last_proactive_refresh_at = time.monotonic() if now is None else float(now)
         self.mission_slow_streaks.clear()
+        self.runs_since_refresh = 0
 
     def format_perf_badge(self) -> str:
         if self.capture_samples <= 0:

@@ -1902,9 +1902,9 @@ class ProgressAndCustomRecruitTests(unittest.TestCase):
         inspected_names: list[str] = []
         orig_inspect = runner._inspect
 
-        def spy_inspect(name: str, frame: np.ndarray, ox: int, oy: int):
+        def spy_inspect(name: str, frame: np.ndarray, ox: int, oy: int, *args, **kwargs):
             inspected_names.append(name)
-            return orig_inspect(name, frame, ox, oy)
+            return orig_inspect(name, frame, ox, oy, *args, **kwargs)
 
         runner._inspect = spy_inspect  # type: ignore[method-assign]
 
@@ -3915,64 +3915,66 @@ class CombatScriptEngineTests(unittest.TestCase):
             post_action_wait_seconds=0.01,
         )
         clock = FakeClock()
-        runner = BossMissionRunner(
-            cfg,
-            loaded,
-            FakeScreenBackend([f_grade_a, f_p1, f_p2, f_p2_lag, f_p2_lag, f_p3, f_p4, f_confirm]),
-            FakeInputBackend(clock),
-            clock=clock,
-            rng=random.Random(0),
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = BossMissionRunner(
+                cfg,
+                loaded,
+                FakeScreenBackend([f_grade_a, f_p1, f_p2, f_p2_lag, f_p2_lag, f_p3, f_p4, f_confirm]),
+                FakeInputBackend(clock),
+                clock=clock,
+                rng=random.Random(0),
+                base_dir=Path(tmp),
+            )
 
-        inspected_names: list[str] = []
-        orig_inspect = runner._inspect
+            inspected_names: list[str] = []
+            orig_inspect = runner._inspect
 
-        def spy_inspect(name: str, frame: np.ndarray, ox: int, oy: int):
-            inspected_names.append(name)
-            return orig_inspect(name, frame, ox, oy)
+            def spy_inspect(name: str, frame: np.ndarray, ox: int, oy: int, *args, **kwargs):
+                inspected_names.append(name)
+                return orig_inspect(name, frame, ox, oy, *args, **kwargs)
 
-        runner._inspect = spy_inspect  # type: ignore[method-assign]
+            runner._inspect = spy_inspect  # type: ignore[method-assign]
 
-        out0 = runner.step()
-        self.assertEqual(out0.action, "click_grade_a_mission")
+            out0 = runner.step()
+            self.assertEqual(out0.action, "click_grade_a_mission")
 
-        inspected_names.clear()
-        clock.advance(0.05)
-        out1 = runner.step()
-        self.assertEqual(out1.action, "mission_next_page")
-        self.assertFalse(
-            any(n in ("btn_attack", "btn_jutsu_2", "popup_cannot_recruit") for n in inspected_names),
-            msg=f"Fast path should skip combat/popup scans, saw {inspected_names}",
-        )
+            inspected_names.clear()
+            clock.advance(0.05)
+            out1 = runner.step()
+            self.assertEqual(out1.action, "mission_next_page")
+            self.assertFalse(
+                any(n in ("btn_attack", "btn_jutsu_2", "popup_cannot_recruit") for n in inspected_names),
+                msg=f"Fast path should skip combat/popup scans, saw {inspected_names}",
+            )
 
-        # Page changed visually (45 -> 115): flips immediately after just 0.03s (< old 0.18s)
-        inspected_names.clear()
-        clock.advance(0.03)
-        out2 = runner.step()
-        self.assertEqual(out2.action, "mission_next_page")
-        self.assertFalse(
-            any(n in ("btn_attack", "btn_jutsu_2", "popup_cannot_recruit") for n in inspected_names)
-        )
+            # Page changed visually (45 -> 115): flips immediately after just 0.03s (< old 0.18s)
+            inspected_names.clear()
+            clock.advance(0.03)
+            out2 = runner.step()
+            self.assertEqual(out2.action, "mission_next_page")
+            self.assertFalse(
+                any(n in ("btn_attack", "btn_jutsu_2", "popup_cannot_recruit") for n in inspected_names)
+            )
 
-        # Same identical frame after 0.05s -> safely debounces so Flash won't double-skip a page
-        clock.advance(0.05)
-        out_lag = runner.step()
-        self.assertEqual(out_lag.action, "debounce_nav")
+            # Same identical frame after 0.05s -> safely debounces so Flash won't double-skip a page
+            clock.advance(0.05)
+            out_lag = runner.step()
+            self.assertEqual(out_lag.action, "debounce_nav")
 
-        # After safety debounce (>= 0.15s total), flips even on identical frame
-        clock.advance(0.11)
-        out3 = runner.step()
-        self.assertEqual(out3.action, "mission_next_page")
+            # After safety debounce (>= 0.15s total), flips even on identical frame
+            clock.advance(0.11)
+            out3 = runner.step()
+            self.assertEqual(out3.action, "mission_next_page")
 
-        # Page 3 visually different: flips at 0.03s
-        clock.advance(0.03)
-        out4 = runner.step()
-        self.assertEqual(out4.action, "mission_next_page")
+            # Page 3 visually different: flips at 0.03s
+            clock.advance(0.03)
+            out4 = runner.step()
+            self.assertEqual(out4.action, "mission_next_page")
 
-        # Page 4 has both mission_fierce_cats and btn_mission_next_page -> MUST pick mission_fierce_cats first!
-        clock.advance(0.03)
-        out5 = runner.step()
-        self.assertEqual(out5.action, "select_fierce_cats")
+            # Page 4 has both mission_fierce_cats and btn_mission_next_page -> MUST pick mission_fierce_cats first!
+            clock.advance(0.03)
+            out5 = runner.step()
+            self.assertEqual(out5.action, "select_fierce_cats")
 
         # Confirm OK also handled directly in Grade A fast path
         inspected_names.clear()
@@ -8088,10 +8090,25 @@ class CombatScriptEngineTests(unittest.TestCase):
             fp_a2 = eng.observe_scene(scene_a_noise, scene_type="mission_room", mission_mode="cat_msn171", stage_rect=(0, 0, 960, 780), now=2.0)
             self.assertEqual(fp_a1.cluster_id, fp_a2.cluster_id)
 
-            # Record 2 successful transitions with a heal crop -> writes templates_local/btn_grade_a_mission.png
+            # Record 2 successful transitions with a heal crop -> writes templates_local/btn_mission_room.png
             heal_crop = make_distinct_patch(32, 90, (50, 160, 220), (240, 240, 240), "bars")
             for t_idx in range(2):
                 t0 = 10.0 + t_idx * 5.0
+                fp_cur = eng.observe_scene(scene_a, scene_type="mission_room", mission_mode="cat_msn171", stage_rect=(0, 0, 960, 780), now=t0)
+                eng.record_click(
+                    fp_cur,
+                    "btn_mission_room",
+                    (672, 312),
+                    stage_rect=(0, 0, 960, 780),
+                    mission_mode="cat_msn171",
+                    now=t0,
+                    heal_candidate=("btn_mission_room", heal_crop) if t_idx == 0 else None,
+                )
+                eng.observe_scene(scene_b, scene_type="mission_list", mission_mode="cat_msn171", stage_rect=(0, 0, 960, 780), now=t0 + 0.4)
+
+            # btn_grade_* MUST stay excluded from Auto-Heal so Grade C never overwrites Grade A
+            for t_idx in range(2):
+                t0 = 20.0 + t_idx * 5.0
                 fp_cur = eng.observe_scene(scene_a, scene_type="mission_room", mission_mode="cat_msn171", stage_rect=(0, 0, 960, 780), now=t0)
                 eng.record_click(
                     fp_cur,
@@ -8104,8 +8121,10 @@ class CombatScriptEngineTests(unittest.TestCase):
                 )
                 eng.observe_scene(scene_b, scene_type="mission_list", mission_mode="cat_msn171", stage_rect=(0, 0, 960, 780), now=t0 + 0.4)
 
-            self.assertTrue((app_dir / "templates_local" / "btn_grade_a_mission.png").is_file())
-            self.assertIn("btn_grade_a_mission", eng.healed_templates)
+            self.assertTrue((app_dir / "templates_local" / "btn_mission_room.png").is_file())
+            self.assertIn("btn_mission_room", eng.healed_templates)
+            self.assertFalse((app_dir / "templates_local" / "btn_grade_a_mission.png").is_file())
+            self.assertNotIn("btn_grade_a_mission", eng.healed_templates)
 
             # Dead-click pruning after 4 stuck clicks with zero scene transitions
             for d_idx in range(4):
@@ -8143,7 +8162,7 @@ class CombatScriptEngineTests(unittest.TestCase):
             self.assertIsNotNone(rec)
             assert rec is not None
             sug, (rx, ry) = rec
-            self.assertEqual(sug.action_name, "btn_grade_a_mission")
+            self.assertEqual(sug.action_name, "btn_mission_room")
             self.assertAlmostEqual(rx, 480 + 672, delta=4)
             self.assertAlmostEqual(ry, 120 + 312, delta=4)
 
@@ -11044,6 +11063,450 @@ class V21UpgradeTests(unittest.TestCase):
                 self.assertFalse(r_ev.left_main_menu)
                 self.assertFalse(r_ev._event_was_outside_village)
                 self.assertEqual(r_ev.runs_completed, 2)
+
+    def test_poisoned_grade_c_template_rejected_and_wrong_scroll_auto_backs_out(self) -> None:
+        from bot.vision import is_valid_local_template_override
+
+        # 1) Purple Grade C banner MUST be rejected against canonical Blue Grade A template
+        blue_a = np.full((56, 260, 3), (205, 130, 30), dtype=np.uint8)
+        cv2.rectangle(blue_a, (18, 10), (242, 46), (245, 245, 245), -1)
+        cv2.rectangle(blue_a, (55, 20), (205, 36), (30, 30, 30), -1)
+
+        purple_c = np.full((56, 260, 3), (170, 35, 125), dtype=np.uint8)
+        cv2.rectangle(purple_c, (18, 10), (242, 46), (245, 245, 245), -1)
+        cv2.rectangle(purple_c, (55, 20), (205, 36), (30, 30, 30), -1)
+        self.assertFalse(is_valid_local_template_override(purple_c, blue_a))
+
+        # 2) Open Purple Grade C scroll while targeting fierce_cats (grade_a) -> auto-click Back (not Next Page)
+        nxt_patch = make_distinct_patch(39, 45, (30, 90, 140), (250, 250, 250), "cross")
+        tmpls = {
+            "btn_mission_next_page": load_template_from_array(
+                TemplateSpec(name="btn_mission_next_page", filename="btn_mission_next_page.png", threshold=0.8),
+                nxt_patch,
+            )
+        }
+
+        purple_scroll = np.full((780, 960, 3), 40, dtype=np.uint8)
+        place_patch(purple_scroll, nxt_patch, 860, 620)
+        # Bottom cylinder strip below next_page: nx=882, ny=639 -> y: 679..707, x: 662..822
+        purple_scroll[675:715, 640:840] = (174, 37, 119)
+
+        blue_scroll = np.full((780, 960, 3), 40, dtype=np.uint8)
+        place_patch(blue_scroll, nxt_patch, 860, 620)
+        blue_scroll[675:715, 640:840] = (210, 120, 25)
+
+        clock = FakeClock()
+        cfg = BotConfig(mission_mode="fierce_cats", auto_recruit_friends=False, poll_interval_seconds=0.05)
+        with tempfile.TemporaryDirectory() as tmp:
+            runner_c = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeScreenBackend([purple_scroll]),
+                FakeInputBackend(clock),
+                clock=clock,
+                dry_run=False,
+                base_dir=Path(tmp),
+            )
+            nxt_c = runner_c._inspect("btn_mission_next_page", purple_scroll, 0, 0)
+            self.assertIsNotNone(nxt_c)
+            assert nxt_c is not None
+            self.assertEqual(runner_c._detect_open_scroll_grade(purple_scroll, nxt_c, 0, 0), "grade_c")
+            out_c = runner_c.step()
+            self.assertEqual(out_c.action, "exit_wrong_grade_scroll")
+            self.assertEqual(out_c.clicked_template, "btn_mission_back")
+            self.assertIsNotNone(out_c.click_point)
+            assert out_c.click_point is not None
+            # Round Back button is left of next_page by ~376*scale at ny
+            self.assertTrue(480 <= out_c.click_point[0] <= 535)
+            self.assertTrue(625 <= out_c.click_point[1] <= 655)
+
+            runner_a = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeScreenBackend([blue_scroll]),
+                FakeInputBackend(clock),
+                clock=clock,
+                dry_run=False,
+                base_dir=Path(tmp),
+            )
+            nxt_a = runner_a._inspect("btn_mission_next_page", blue_scroll, 0, 0)
+            self.assertIsNotNone(nxt_a)
+            assert nxt_a is not None
+            self.assertEqual(runner_a._detect_open_scroll_grade(blue_scroll, nxt_a, 0, 0), "grade_a")
+            out_a = runner_a.step()
+            self.assertEqual(out_a.action, "mission_next_page")
+            self.assertEqual(out_a.clicked_template, "btn_mission_next_page")
+
+    def test_fierce_cats_ocr_fallback_and_last_page_overshoot_auto_resets(self) -> None:
+        from unittest.mock import patch
+
+        nxt_patch = make_distinct_patch(39, 45, (30, 90, 140), (250, 250, 250), "cross")
+        tmpls = {
+            "btn_mission_next_page": load_template_from_array(
+                TemplateSpec(name="btn_mission_next_page", filename="btn_mission_next_page.png", threshold=0.8),
+                nxt_patch,
+            )
+        }
+
+        # 1) Page 7/7 with white "This is the last page." toast banner -> resets via btn_mission_back
+        last_page = np.full((780, 960, 3), 45, dtype=np.uint8)
+        place_patch(last_page, nxt_patch, 872, 465)  # center=(894, 484), scale=1.0
+        # Toast box relative to (894, 484): y in 79..129, x in 244..744
+        cv2.rectangle(last_page, (220, 75), (770, 132), (248, 248, 248), -1)
+        cv2.putText(last_page, "This is the last page.", (330, 114), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (15, 15, 15), 2)
+
+        clock = FakeClock()
+        cfg = BotConfig(mission_mode="fierce_cats", auto_recruit_friends=False, poll_interval_seconds=0.05)
+        with tempfile.TemporaryDirectory() as tmp:
+            r_last = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeScreenBackend([last_page]),
+                FakeInputBackend(clock),
+                clock=clock,
+                dry_run=False,
+                base_dir=Path(tmp),
+            )
+            nxt_res = r_last._inspect("btn_mission_next_page", last_page, 0, 0)
+            self.assertTrue(r_last._is_mission_scroll_last_page_toast(last_page, nxt_res, 0, 0))
+            out_reset = r_last.step()
+            self.assertEqual(out_reset.action, "reset_overshoot_mission_scroll")
+            self.assertEqual(out_reset.clicked_template, "btn_mission_back")
+
+            # 2) Even if mission_fierce_cats template is absent/mismatched, outlined title text on Row 1 triggers OCR fallback!
+            ocr_page = np.full((780, 960, 3), 45, dtype=np.uint8)
+            place_patch(ocr_page, nxt_patch, 872, 465)
+            # Row 1 title area (~y 195..235, x 500..850 relative to nx=894, ny=484)
+            cv2.putText(ocr_page, "Fierce Cats Gone Wild", (520, 222), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 0, 0), 4)
+            cv2.putText(ocr_page, "Fierce Cats Gone Wild", (520, 222), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2)
+
+            r_ocr = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeScreenBackend([ocr_page]),
+                FakeInputBackend(clock),
+                clock=clock,
+                dry_run=False,
+                base_dir=Path(tmp),
+            )
+            with patch("bot.runner.ocr_title_crops_batch", return_value=["Fierce Cats Gone Wild", "", ""]):
+                out_ocr = r_ocr.step()
+            self.assertEqual(out_ocr.action, "select_fierce_cats")
+            self.assertEqual(out_ocr.clicked_template, "mission_fierce_cats")
+            self.assertIsNotNone(out_ocr.click_point)
+            assert out_ocr.click_point is not None
+            # Row 1 center (~699, 233)
+            self.assertTrue(660 <= out_ocr.click_point[0] <= 740)
+            self.assertTrue(205 <= out_ocr.click_point[1] <= 265)
+
+    def test_grade_a_fast_path_ocr_selects_fierce_cats_and_resets_stuck_last_page(self) -> None:
+        from unittest.mock import patch
+
+        patches = {
+            "btn_grade_a_mission": make_distinct_patch(34, 110, (220, 120, 20), (140, 60, 10), "bars"),
+            "btn_mission_next_page": make_distinct_patch(39, 45, (30, 90, 140), (250, 250, 250), "cross"),
+            "btn_mission_confirm_ok": make_distinct_patch(36, 36, (40, 200, 50), (20, 110, 25), "circle"),
+            "btn_attack": make_distinct_patch(36, 36, (30, 50, 210), (180, 180, 180), "plus"),
+            "btn_jutsu_2": make_distinct_patch(36, 36, (20, 90, 240), (10, 40, 150), "cross"),
+        }
+        loaded = {
+            name: load_template_from_array(
+                TemplateSpec(name=name, filename=f"{name}.png", threshold=0.80, check_color=False),
+                img,
+            )
+            for name, img in patches.items()
+        }
+
+        def make_scroll_frame(fill_val: int, *, include_grade_a: bool = False, include_next: bool = True, include_confirm: bool = False, title_text: str = "", include_toast: bool = False) -> np.ndarray:
+            canvas = np.full((780, 960, 3), 30, dtype=np.uint8)
+            canvas[160:520, 450:900] = fill_val
+            if include_grade_a:
+                im = patches["btn_grade_a_mission"]
+                canvas[260 : 260 + im.shape[0], 600 : 600 + im.shape[1]] = im
+            if include_next:
+                im = patches["btn_mission_next_page"]
+                canvas[465 : 465 + im.shape[0], 872 : 872 + im.shape[1]] = im
+            if title_text:
+                cv2.putText(canvas, title_text, (520, 222), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 0, 0), 4)
+                cv2.putText(canvas, title_text, (520, 222), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2)
+            if include_toast:
+                cv2.rectangle(canvas, (220, 75), (770, 132), (248, 248, 248), -1)
+                cv2.putText(canvas, "This is the last page.", (330, 114), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (15, 15, 15), 2)
+            if include_confirm:
+                im = patches["btn_mission_confirm_ok"]
+                canvas[500 : 500 + im.shape[0], 870 : 870 + im.shape[1]] = im
+            return canvas
+
+        cfg = BotConfig(
+            mission_mode="fierce_cats",
+            mission_name=MISSION_MODE_LABELS["fierce_cats"],
+            auto_recruit_friends=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Fast-path starting from click_grade_a_mission -> flips Page 1..3 -> Page 4 selects via OCR without combat scans
+            clock1 = FakeClock()
+            frames1 = [
+                make_scroll_frame(35, include_grade_a=True, include_next=False),
+                make_scroll_frame(55),
+                make_scroll_frame(110),
+                make_scroll_frame(165),
+                make_scroll_frame(90, title_text="Fierce Cats Gone Wild"),
+                make_scroll_frame(40, include_next=False, include_confirm=True),
+            ]
+            runner1 = BossMissionRunner(
+                cfg,
+                loaded,
+                FakeScreenBackend(frames1),
+                FakeInputBackend(clock1),
+                clock=clock1,
+                rng=random.Random(1),
+                base_dir=Path(tmp),
+            )
+            inspected: list[str] = []
+            orig_inspect = runner1._inspect
+
+            def spy_inspect(name: str, frame: np.ndarray, ox: int, oy: int, *args, **kwargs):
+                inspected.append(name)
+                return orig_inspect(name, frame, ox, oy, *args, **kwargs)
+
+            runner1._inspect = spy_inspect  # type: ignore[method-assign]
+
+            out0 = runner1.step()
+            self.assertEqual(out0.action, "click_grade_a_mission")
+            self.assertEqual(runner1.last_nav_click_name, "btn_grade_a_mission")
+
+            with patch("bot.runner.ocr_title_crops_batch", return_value=["Fierce Cats Gone Wild", "Other Mission", ""]):
+                for _ in range(3):
+                    inspected.clear()
+                    clock1.advance(0.05)
+                    out_p = runner1.step()
+                    self.assertEqual(out_p.action, "mission_next_page")
+                    self.assertFalse(any(n in ("btn_attack", "btn_jutsu_2") for n in inspected))
+
+                inspected.clear()
+                clock1.advance(0.05)
+                out_sel = runner1.step()
+                self.assertEqual(out_sel.action, "select_fierce_cats")
+                self.assertEqual(out_sel.clicked_template, "mission_fierce_cats")
+                self.assertFalse(any(n in ("btn_attack", "btn_jutsu_2") for n in inspected))
+
+            clock1.advance(0.05)
+            out_ok = runner1.step()
+            self.assertEqual(out_ok.action, "confirm_fierce_cats")
+
+            # 2a) Fast-path hitting Page 7/7 toast resets immediately via btn_mission_back and can reopen Grade A
+            clock2 = FakeClock()
+            f_grade = make_scroll_frame(35, include_grade_a=True, include_next=False)
+            f_p1 = make_scroll_frame(55)
+            f_last_toast = make_scroll_frame(70, include_toast=True)
+            runner2 = BossMissionRunner(
+                cfg,
+                loaded,
+                FakeScreenBackend([f_grade, f_p1, f_last_toast, f_grade]),
+                FakeInputBackend(clock2),
+                clock=clock2,
+                rng=random.Random(2),
+                base_dir=Path(tmp),
+            )
+            self.assertEqual(runner2.step().action, "click_grade_a_mission")
+            clock2.advance(0.05)
+            self.assertEqual(runner2.step().action, "mission_next_page")
+            clock2.advance(0.05)
+            out_toast_reset = runner2.step()
+            self.assertEqual(out_toast_reset.action, "reset_overshoot_mission_scroll")
+            self.assertEqual(out_toast_reset.clicked_template, "btn_mission_back")
+            clock2.advance(0.05)
+            out_reopen = runner2.step()
+            self.assertEqual(out_reopen.action, "click_grade_a_mission")
+            self.assertEqual(runner2._custom_page_flips, 0)
+
+            # 2b) Fast-path stuck on identical page without toast resets after 2 unchanged-page retries
+            clock3 = FakeClock()
+            f_frozen = make_scroll_frame(80)
+            runner3 = BossMissionRunner(
+                cfg,
+                loaded,
+                FakeScreenBackend([f_grade, f_frozen, f_frozen, f_frozen, f_frozen, f_grade]),
+                FakeInputBackend(clock3),
+                clock=clock3,
+                rng=random.Random(3),
+                base_dir=Path(tmp),
+            )
+            self.assertEqual(runner3.step().action, "click_grade_a_mission")
+            for _ in range(3):
+                clock3.advance(0.25)
+                self.assertEqual(runner3.step().action, "mission_next_page")
+            clock3.advance(0.25)
+            out_frozen_reset = runner3.step()
+            self.assertEqual(out_frozen_reset.action, "reset_overshoot_mission_scroll")
+            self.assertEqual(out_frozen_reset.clicked_template, "btn_mission_back")
+            clock3.advance(0.25)
+            self.assertEqual(runner3.step().action, "click_grade_a_mission")
+
+    def test_speed_optimizations_skip_early_page_ocr_cache_row_template_and_fix_sticky_npc_crash(self) -> None:
+        from unittest.mock import patch
+        from bot.performance_engine import PerformanceWatchdog
+
+        patches = {
+            "btn_grade_a_mission": make_distinct_patch(34, 110, (220, 120, 20), (140, 60, 10), "bars"),
+            "btn_mission_next_page": make_distinct_patch(39, 45, (30, 90, 140), (250, 250, 250), "cross"),
+            "btn_mission_confirm_ok": make_distinct_patch(36, 36, (40, 200, 50), (20, 110, 25), "circle"),
+            "npc_cat_blue": make_distinct_patch(34, 34, (190, 110, 40), (240, 230, 210), "triangle"),
+            "btn_attack": make_distinct_patch(36, 36, (30, 50, 210), (180, 180, 180), "plus"),
+        }
+        loaded = {
+            name: load_template_from_array(
+                TemplateSpec(name=name, filename=f"{name}.png", threshold=0.80, check_color=False),
+                img,
+            )
+            for name, img in patches.items()
+        }
+
+        def make_page(fill_val: int, *, grade_a: bool = False, nxt: bool = True, title: str = "", ok: bool = False) -> np.ndarray:
+            canvas = np.full((780, 960, 3), 30, dtype=np.uint8)
+            canvas[160:520, 450:900] = fill_val
+            if grade_a:
+                im = patches["btn_grade_a_mission"]
+                canvas[260 : 260 + im.shape[0], 600 : 600 + im.shape[1]] = im
+            if nxt:
+                im = patches["btn_mission_next_page"]
+                canvas[465 : 465 + im.shape[0], 872 : 872 + im.shape[1]] = im
+            if title:
+                # Outlined white text at exact Row 1 crop (nx=894, ny=484 -> cx_t~592, cy_t~229)
+                cv2.putText(canvas, title, (496, 234), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 0, 0), 4)
+                cv2.putText(canvas, title, (496, 234), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2)
+            if ok:
+                im = patches["btn_mission_confirm_ok"]
+                canvas[500 : 500 + im.shape[0], 870 : 870 + im.shape[1]] = im
+            return canvas
+
+        # Early pages 1-3 also contain unrelated readable white text; OCR must NOT run until flip >= 3 (Page 4)!
+        f_grade = make_page(35, grade_a=True, nxt=False)
+        f_p1 = make_page(55, title="Some Early Mission 1")
+        f_p2 = make_page(105, title="Some Early Mission 2")
+        f_p3 = make_page(155, title="Some Early Mission 3")
+        f_p4 = make_page(95, title="Fierce Cats Gone Wild")
+        f_ok = make_page(40, nxt=False, ok=True)
+
+        cfg = BotConfig(
+            mission_mode="fierce_cats",
+            mission_name=MISSION_MODE_LABELS["fierce_cats"],
+            auto_recruit_friends=False,
+            poll_interval_seconds=0.01,
+            click_delay_range=(0.0, 0.0),
+            post_action_wait_seconds=0.01,
+        )
+        clk = FakeClock()
+        with tempfile.TemporaryDirectory() as tmp:
+            frames_two_runs = [
+                f_grade, f_p1, f_p2, f_p3, f_p4, f_ok,
+                f_grade, f_p1, f_p2, f_p3, f_p4, f_ok,
+            ]
+            runner = BossMissionRunner(
+                cfg,
+                loaded,
+                FakeScreenBackend(frames_two_runs),
+                FakeInputBackend(clk),
+                clock=clk,
+                rng=random.Random(4),
+                base_dir=Path(tmp),
+            )
+
+            with patch("bot.runner.ocr_title_crops_batch", return_value=["Fierce Cats Gone Wild", "", ""]) as mock_ocr:
+                # Run 1: opens Grade A, flips Pages 1..3 with ZERO OCR calls, runs OCR ONCE on Page 4 & caches row patch
+                self.assertEqual(runner.step().action, "click_grade_a_mission")
+                self.assertTrue(runner._verified_native_1x)
+                for _ in range(3):
+                    clk.advance(0.05)
+                    self.assertEqual(runner.step().action, "mission_next_page")
+                self.assertEqual(mock_ocr.call_count, 0)
+
+                clk.advance(0.05)
+                out_sel1 = runner.step()
+                self.assertEqual(out_sel1.action, "select_fierce_cats")
+                self.assertEqual(mock_ocr.call_count, 1)
+                self.assertIn("mission_fierce_cats", runner._runtime_row_templates)
+
+                clk.advance(0.05)
+                self.assertEqual(runner.step().action, "confirm_fierce_cats")
+
+                # Run 2: cached runtime row template matches Page 4 in 2ms with ZERO additional OCR calls!
+                runner.last_nav_click_name = None
+                self.assertEqual(runner.step().action, "click_grade_a_mission")
+                for _ in range(3):
+                    clk.advance(0.05)
+                    self.assertEqual(runner.step().action, "mission_next_page")
+                clk.advance(0.05)
+                out_sel2 = runner.step()
+                self.assertEqual(out_sel2.action, "select_fierce_cats")
+                self.assertEqual(mock_ocr.call_count, 1)
+                clk.advance(0.05)
+                self.assertEqual(runner.step().action, "confirm_fierce_cats")
+
+            # 2) _handle_forest_npc_group must NOT crash with TypeError when _mark_in_battle clears _sticky_forest_npc,
+            #    and stale in_battle auto-resets after >= 5.5s with no combat HUD.
+            f_battle_hud = np.full((780, 960, 3), 30, dtype=np.uint8)
+            cv2.rectangle(f_battle_hud, (660, 190), (780, 197), (20, 35, 220), -1)  # wide red enemy HP bar on right side
+            place_patch(f_battle_hud, patches["btn_attack"], 420, 620)
+            runner_npc = BossMissionRunner(
+                cfg,
+                loaded,
+                FakeScreenBackend([f_battle_hud]),
+                FakeInputBackend(clk),
+                clock=clk,
+                rng=random.Random(5),
+                base_dir=Path(tmp),
+            )
+            runner_npc._sticky_forest_npc = ("npc_cat_blue", 400, 300, clk())
+            out_npc = runner_npc._handle_forest_npc_group(
+                clk(),
+                f_battle_hud,
+                0,
+                0,
+                (("npc_cat_blue", "cat", "click_npc_cat_blue"),),
+            )
+            self.assertIsNotNone(out_npc)
+            assert out_npc is not None
+            self.assertIn(out_npc.action, ("basic_attack", "cast_attack"))
+            self.assertIsNone(runner_npc._sticky_forest_npc)
+
+            f_blank = np.full((780, 960, 3), 30, dtype=np.uint8)
+            runner_npc.battle_turn_count = 3
+            runner_npc.last_battle_activity_at = clk() - 8.0
+            clk.advance(0.1)
+            self.assertIsNone(runner_npc._handle_combat_turn(clk(), f_blank, 0, 0))
+            self.assertTrue(runner_npc.in_battle)
+            self.assertEqual(runner_npc.battle_turn_count, 3)
+
+            runner_npc.last_battle_activity_at = clk() - 23.0
+            clk.advance(0.1)
+            self.assertIsNone(runner_npc._handle_combat_turn(clk(), f_blank, 0, 0))
+            self.assertFalse(runner_npc.in_battle)
+
+            f_wide = np.full((1080, 2560, 3), 24, dtype=np.uint8)
+            f_wide[150:930, 800:1760] = (50, 58, 66)
+            runner_npc._reset_step_caches(id(f_wide))
+            runner_npc._inspect("btn_attack", f_wide, 0, 0)
+            self.assertIsNotNone(runner_npc._step_canvas_roi)
+            assert runner_npc._step_canvas_roi is not None
+            self.assertLess(runner_npc._step_canvas_roi[0].shape[1], 1400)
+
+            # 3) PerformanceWatchdog triggers proactive refresh on sustained heavy capture latency (>=185ms)
+            wd = PerformanceWatchdog()
+            for _ in range(25):
+                wd.record_capture_ms(210.0)
+            wd.record_mission_duration("fierce_cats", 125.0)
+            self.assertFalse(wd.should_proactive_refresh("fierce_cats", now=2000.0)[0])
+            wd.record_mission_duration("fierce_cats", 128.0)
+            should_ref, reason_ref = wd.should_proactive_refresh("fierce_cats", now=2000.0)
+            self.assertTrue(should_ref)
+            self.assertIn("tangkapan layar berat", reason_ref)
+            wd.mark_refreshed(now=2000.0)
+            self.assertEqual(wd.runs_since_refresh, 0)
 
 
 if __name__ == "__main__":
