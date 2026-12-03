@@ -90,6 +90,7 @@ from bot.combat_slots import (
     detect_thanksgiving_enemy_card,
     inspect_battle_hud,
     is_eudemon_battle_disabled,
+    locate_battle_anchor_with_scale,
     locate_eudemon_header,
     locate_eudemon_page_arrow,
     locate_select_character_banner,
@@ -509,6 +510,7 @@ class BossMissionRunner:
         self._last_known_team_count: int | None = None
         self._smart_retry_count: int = 0
         self.battle_turn_count: int = 0
+        self._battle_turn_ui_seen: bool = False
         self._offense_class_used_this_battle: bool = False
         self._turn_counted_this_turn: bool = False
         self._cached_combat_script: tuple[str, float, ParsedCombatScript] | None = None
@@ -1149,6 +1151,32 @@ class BossMissionRunner:
                 )
                 if res.matched and res.score >= 0.90 and name in _CROSS_PC_NAV_TEMPLATES:
                     self._verified_native_1x = True
+                    if self._cross_pc_scale is not None:
+                        self._cross_pc_scale = None
+                        self.scene_engine.update_pc_calibration(detected_scale=1.0)
+                if not res.matched and not self._is_visually_disabled(res):
+                    if (
+                        self._verified_native_1x
+                        and name in (
+                            "btn_attack",
+                            "btn_charge",
+                            "btn_dodge",
+                            "btn_jutsu_purple",
+                            "btn_mission_victory_ok",
+                            "btn_mission_success_ok",
+                            "npc_cat_blue",
+                            "npc_cat_orange",
+                            "npc_rock_red",
+                            "npc_rock_brown",
+                            "npc_battle_dog",
+                        )
+                        and (sub_frame.shape[0] < frame.shape[0] - 20 or sub_frame.shape[1] < frame.shape[1] - 20)
+                        and tmpl.width <= frame.shape[1]
+                        and tmpl.height <= frame.shape[0]
+                    ):
+                        full_res = self.matcher.inspect(frame, tmpl, offset_x=offset_x, offset_y=offset_y)
+                        if full_res.matched:
+                            res = full_res
                 if not res.matched and not self._is_visually_disabled(res):
                     if has_known_scale and self._cross_pc_scale is not None:
                         fb = self._inspect_multiscale(
@@ -1170,6 +1198,9 @@ class BossMissionRunner:
         res = self.matcher.inspect(frame, tmpl, offset_x=offset_x, offset_y=offset_y)
         if res.matched and res.score >= 0.90 and name in _CROSS_PC_NAV_TEMPLATES:
             self._verified_native_1x = True
+            if self._cross_pc_scale is not None:
+                self._cross_pc_scale = None
+                self.scene_engine.update_pc_calibration(detected_scale=1.0)
         if not res.matched and not self._is_visually_disabled(res):
             if has_known_scale and self._cross_pc_scale is not None:
                 fb = self._inspect_multiscale(
@@ -1708,6 +1739,7 @@ class BossMissionRunner:
         self._forest_walk_attempts = 0
         self._custom_page_flips = 0
         self.battle_turn_count = 0
+        self._battle_turn_ui_seen = False
         self._offense_class_used_this_battle = False
         self._last_page_flip_thumb = None
         self._consecutive_idle_steps = 0
@@ -2447,20 +2479,58 @@ class BossMissionRunner:
                 if s_chk is not None and s_chk.matched:
                     turn_ui_visible = True
 
+        if not turn_ui_visible and (self.in_battle or "btn_attack" in self.templates):
+            hud_fb = inspect_battle_hud(
+                frame,
+                self.matcher,
+                self.templates,
+                offset_x=ox,
+                offset_y=oy,
+                hint_scale=self._cross_pc_scale,
+            )
+            if hud_fb is not None and (
+                hud_fb.attack_slot.status == "ready"
+                or hud_fb.charge_slot.status == "ready"
+                or any(s.status == "ready" for s in hud_fb.basic_slots.values())
+            ):
+                if hud_fb.attack_slot.status == "ready":
+                    inspected["btn_attack"] = hud_fb.attack_slot.to_match_result()
+                if hud_fb.charge_slot.status == "ready":
+                    inspected["btn_charge"] = hud_fb.charge_slot.to_match_result()
+                turn_ui_visible = True
+
         if not turn_ui_visible:
             if self.in_battle:
                 self._reset_turn_flags()
+                if (
+                    not self._battle_turn_ui_seen
+                    and self.battle_turn_count == 0
+                    and self.battle_started_at is not None
+                    and (now - self.battle_started_at) >= 3.5
+                ):
+                    self._reset_battle_state()
+                    return None
                 if self.last_battle_activity_at is not None and (now - self.last_battle_activity_at) < 15.0:
                     self.unknown_since = None
                 if (
                     self.last_battle_activity_at is not None
                     and (now - self.last_battle_activity_at) >= 22.0
-                    and not self._has_active_battle_enemy_hud(frame, ox, oy)
+                    and (
+                        not self._has_active_battle_enemy_hud(frame, ox, oy)
+                        or locate_battle_anchor_with_scale(
+                            frame,
+                            self.matcher,
+                            self.templates,
+                            hint_scale=self._cross_pc_scale,
+                        )
+                        is None
+                    )
                 ):
                     self._reset_battle_state()
             return None
 
         self.unknown_since = None
+        self._battle_turn_ui_seen = True
         self._mark_in_battle(now)
         if not self._turn_counted_this_turn:
             self._turn_counted_this_turn = True
@@ -3563,8 +3633,12 @@ class BossMissionRunner:
 
     def _has_active_battle_enemy_hud(self, frame: np.ndarray, ox: int, oy: int) -> bool:
         """Return True when real enemy HP bars (+ optional CP/HUD) confirm battle started."""
-        mroom = self._inspect("btn_mission_room", frame, ox, oy)
-        if mroom and mroom.matched:
+        for non_battle in ("btn_mission_room", "btn_grade_a_mission", "btn_mission_next_page"):
+            chk = self._inspect(non_battle, frame, ox, oy, allow_scale_probe=False)
+            if chk and chk.matched:
+                return False
+        cont_chk = self._inspect("banner_click_continue", frame, ox, oy, allow_scale_probe=False)
+        if cont_chk and cont_chk.matched and cont_chk.score >= 0.85:
             return False
         stage_rect = self._get_stage_rect(frame)
         if (
@@ -3576,21 +3650,9 @@ class BossMissionRunner:
         enemies = detect_battle_enemies_with_hp(frame, offset_x=ox, offset_y=oy)
         if not enemies:
             return False
-        if "hud_cp_icon" in self.templates:
-            cp_hud = self._inspect("hud_cp_icon", frame, ox, oy)
-            if not (cp_hud and cp_hud.matched):
-                return (
-                    inspect_battle_hud(
-                        frame,
-                        self.matcher,
-                        self.templates,
-                        offset_x=ox,
-                        offset_y=oy,
-                        hint_scale=self._cross_pc_scale,
-                    )
-                    is not None
-                )
+
         sx0, _sy0, sw, _sh = stage_rect
+        valid_bars: list[tuple[DetectedEnemyTarget, int, float]] = []
         for e in enemies:
             _bx, _by, bw, bh = e.bar_box
             rel_bx = float(_bx - ox - sx0) / float(max(1, sw))
@@ -3599,21 +3661,36 @@ class BossMissionRunner:
             aspect = float(bw) / float(max(1, bh))
             if bh > 12 or aspect < 6.5:
                 continue
-            if e.cp_ratio is not None:
+            valid_bars.append((e, bw, aspect))
+
+        if not valid_bars:
+            return False
+        if any(e.cp_ratio is not None for e, _bw, _aspect in valid_bars):
+            return True
+
+        # Without an enemy CP bar, require actual battle controls (prevents Forest Map red decorations from locking into battle!)
+        for combat_tmpl in ("btn_attack", "btn_charge", "btn_dodge", "btn_class_sensor", "btn_jutsu_purple"):
+            c_res = self._inspect(combat_tmpl, frame, ox, oy, allow_scale_probe=False)
+            if c_res and c_res.matched:
                 return True
-            if frame.shape[1] >= 600 and bw >= 75 and aspect >= 10.0:
-                return True
-        return (
-            inspect_battle_hud(
+        if (
+            locate_battle_anchor_with_scale(
                 frame,
                 self.matcher,
                 self.templates,
-                offset_x=ox,
-                offset_y=oy,
                 hint_scale=self._cross_pc_scale,
             )
             is not None
-        )
+        ):
+            return True
+        if (
+            self.in_battle
+            and (self._battle_turn_ui_seen or self.battle_turn_count > 0)
+            and frame.shape[1] >= 600
+            and any(bw >= 75 and aspect >= 10.0 for _e, bw, aspect in valid_bars)
+        ):
+            return True
+        return False
 
     def _handle_forest_walk_right(
         self,
@@ -3624,19 +3701,28 @@ class BossMissionRunner:
         tmpl_name: str,
         desc: str,
         action_label: str,
+        *,
+        allow_multiscale: bool = False,
     ) -> StepOutcome | None:
         """Click directly onto the detected forest NPC smoothly without zig-zagging."""
         if self.in_battle:
             return None
-        recent_post_battle_ok = (
-            self.last_nav_click_name in ("btn_mission_victory_ok", "btn_mission_success_ok")
-            and (now - self.last_nav_click_at) < 0.85
-        )
-        if not recent_post_battle_ok and self._has_active_battle_enemy_hud(frame, ox, oy):
-            self._mark_in_battle(now)
-            return None
         npc = self._inspect(tmpl_name, frame, ox, oy)
+        if not (npc and npc.matched) and allow_multiscale:
+            npc = self._inspect_multiscale(
+                tmpl_name,
+                frame,
+                ox,
+                oy,
+                scales=(0.90, 1.10, 0.85, 1.15),
+            )
         if not (npc and npc.matched):
+            recent_post_battle_ok = (
+                self.last_nav_click_name in ("btn_mission_victory_ok", "btn_mission_success_ok")
+                and (now - self.last_nav_click_at) < 0.85
+            )
+            if not recent_post_battle_ok and self._has_active_battle_enemy_hud(frame, ox, oy):
+                self._mark_in_battle(now)
             return None
         self.unknown_since = None
         if self.last_nav_click_name == tmpl_name and (now - self.last_nav_click_at) < 0.20:
@@ -3687,7 +3773,7 @@ class BossMissionRunner:
         oy: int,
         candidates: Sequence[tuple[str, str, str]],
     ) -> StepOutcome | None:
-        """Select and lock onto one forest NPC so animation flicker doesn't bounce between NPCs."""
+        """Select and lock onto one forest NPC smoothly, with multiscale & forest-road fallback."""
         was_in_battle = self.in_battle
         sticky = self._sticky_forest_npc
         if sticky is not None and (now - sticky[3]) < 2.5:
@@ -3707,16 +3793,37 @@ class BossMissionRunner:
                     return res
                 if not was_in_battle and self.in_battle:
                     return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
-                if self._sticky_forest_npc is not None and (now - sticky[3]) < 1.45:
+                if self._sticky_forest_npc is not None and (now - sticky[3]) < 0.55:
                     self.inputs.sleep(self.config.poll_interval_seconds)
                     return StepOutcome(action="wait_sticky_npc_walk")
                 self._sticky_forest_npc = None
-        for tmpl_name, desc, action_label in candidates:
-            outcome = self._handle_forest_walk_right(now, frame, ox, oy, tmpl_name, desc, action_label)
-            if outcome is not None:
-                return outcome
-            if not was_in_battle and self.in_battle:
-                return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
+        for allow_ms in (False, True):
+            for tmpl_name, desc, action_label in candidates:
+                outcome = self._handle_forest_walk_right(
+                    now,
+                    frame,
+                    ox,
+                    oy,
+                    tmpl_name,
+                    desc,
+                    action_label,
+                    allow_multiscale=allow_ms,
+                )
+                if outcome is not None:
+                    return outcome
+                if not was_in_battle and self.in_battle:
+                    return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
+        if (
+            not self.in_battle
+            and self.left_main_menu
+            and self.last_nav_click_name not in ("btn_grade_a_mission", "btn_mission_next_page", "btn_mission_room")
+            and (now - self.last_nav_click_at) >= 2.2
+        ):
+            nxt_chk = self._inspect("btn_mission_next_page", frame, ox, oy, allow_scale_probe=False)
+            ok_chk = self._inspect("btn_mission_confirm_ok", frame, ox, oy, allow_scale_probe=False)
+            mroom_chk = self._inspect("btn_mission_room", frame, ox, oy, allow_scale_probe=False)
+            if not ((nxt_chk and nxt_chk.matched) or (ok_chk and ok_chk.matched) or (mroom_chk and mroom_chk.matched)):
+                return self._handle_generic_forest_walk(now, frame, ox, oy)
         return None
 
     def _handle_character_select_grid(
@@ -6974,10 +7081,11 @@ class BossMissionRunner:
             combat_outcome = self._handle_combat_turn(now, frame, ox, oy)
             if combat_outcome is not None:
                 return combat_outcome
+        wait_battle_limit = 10.0 if self._battle_turn_ui_seen else 2.2
         if (
             self.in_battle
             and self.last_battle_activity_at is not None
-            and (now - self.last_battle_activity_at) < 14.0
+            and (now - self.last_battle_activity_at) < wait_battle_limit
         ):
             self.unknown_since = None
             self.inputs.sleep(self._adaptive_idle_sleep_seconds())
@@ -7210,14 +7318,14 @@ class BossMissionRunner:
 
             # 4b. Forest walk-right encounter
             if is_blacksmith:
-                dog_outcome = self._handle_forest_walk_right(
+                dog_outcome = self._handle_forest_npc_group(
                     now,
                     frame,
                     ox,
                     oy,
-                    "npc_battle_dog",
-                    "jalan ke kanan canvas arah anjing (Blacksmith's Trouble)",
-                    "click_npc_battle_dog",
+                    (
+                        ("npc_battle_dog", "jalan ke kanan canvas arah anjing (Blacksmith's Trouble)", "click_npc_battle_dog"),
+                    ),
                 )
                 if dog_outcome is not None:
                     return dog_outcome

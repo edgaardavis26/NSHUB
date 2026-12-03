@@ -11508,6 +11508,91 @@ class V21UpgradeTests(unittest.TestCase):
             wd.mark_refreshed(now=2000.0)
             self.assertEqual(wd.runs_since_refresh, 0)
 
+    def test_grade_a_fierce_cats_no_false_forest_battle_and_stale_125_scale_heal(self) -> None:
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        p_room = make_distinct_patch(40, 48, (35, 110, 195), (245, 245, 245), "bars")
+        p_cp = make_distinct_patch(14, 22, (195, 115, 25), (255, 255, 255), "circle")
+        p_cat = make_distinct_patch(64, 84, (195, 95, 50), (235, 235, 255), "cross")
+        p_atk = make_distinct_patch(39, 38, (45, 65, 185), (245, 245, 245), "plus")
+        p_chg = make_distinct_patch(42, 38, (185, 125, 35), (245, 245, 245), "triangle")
+        spec_d = default_templates_dict()
+        loaded = {
+            "btn_mission_room": load_template_from_array(spec_d["btn_mission_room"], p_room),
+            "hud_cp_icon": load_template_from_array(spec_d["hud_cp_icon"], p_cp),
+            "npc_cat_blue": load_template_from_array(spec_d["npc_cat_blue"], p_cat),
+            "btn_attack": load_template_from_array(spec_d["btn_attack"], p_atk),
+            "btn_charge": load_template_from_array(spec_d["btn_charge"], p_chg),
+        }
+
+        # 1) Stale detected_scale=1.25 heals cleanly back to None / 1.0 once 1.0x nav template matches
+        f_village = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+        f_village[0:780, 480:1440] = (45, 85, 55)
+        place_patch(f_village, p_room, 600, 340)
+
+        # 2) Forest map in Fierce Cats with hud_cp_icon + stray red decoration (NO blue CP bar, NO btn_attack)
+        f_forest = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+        f_forest[0:780, 480:1440] = (42, 92, 52)
+        place_patch(f_forest, p_cp, 540, 40)
+        place_patch(f_forest, p_cat, 1140, 420)
+        # Stray red ribbon/tile in top-right (previously triggered false in_battle lock!)
+        cv2.rectangle(f_forest, (1160, 180), (1290, 186), (18, 28, 220), -1)
+
+        # 3) Forest map where NPC moved out of template view -> generic_forest_walk fallback engages after >= 2.2s
+        f_forest_no_npc = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+        f_forest_no_npc[0:780, 480:1440] = (42, 92, 52)
+        place_patch(f_forest_no_npc, p_cp, 540, 40)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BotConfig(
+                mission_mode="fierce_cats",
+                auto_recruit_friends=False,
+                auto_login_enabled=False,
+                poll_interval_seconds=0.01,
+                post_action_wait_seconds=0.01,
+                click_delay_range=(0.0, 0.0),
+                templates=spec_d,
+            )
+            scr = FakeScreenBackend([f_forest])
+            runner = BossMissionRunner(cfg, loaded, scr, inp, clock=clk, base_dir=Path(tmp))
+            runner._cross_pc_scale = 1.25
+            runner.scene_engine.update_pc_calibration(detected_scale=1.25, stage_w=960, stage_h=780)
+
+            runner._reset_step_caches(id(f_village))
+            res_room = runner._inspect("btn_mission_room", f_village, 0, 0)
+            self.assertIsNotNone(res_room)
+            assert res_room is not None
+            self.assertTrue(res_room.matched)
+            self.assertTrue(runner._verified_native_1x)
+            self.assertIsNone(runner._cross_pc_scale)
+            self.assertAlmostEqual(float(runner.scene_engine.pc_calibration.get("detected_scale", 0.0)), 1.0)
+
+            runner.left_main_menu = True
+            runner._reset_step_caches(id(f_forest))
+            self.assertFalse(runner._has_active_battle_enemy_hud(f_forest, 0, 0))
+            out_cat = runner.step()
+            self.assertEqual(out_cat.action, "click_npc_cat_blue")
+            self.assertFalse(runner.in_battle)
+
+            # Even if in_battle was entered prematurely with battle_turn_count=0, resets after >= 3.5s cleanly
+            runner._mark_in_battle(clk())
+            runner._battle_turn_ui_seen = False
+            self.assertTrue(runner.in_battle)
+            clk.advance(4.0)
+            runner.screen = FakeScreenBackend([f_forest])
+            out_unstick = runner.step()
+            self.assertEqual(out_unstick.action, "click_npc_cat_blue")
+            self.assertFalse(runner.in_battle)
+
+            # If no NPC template is visible for >= 2.2s on Forest Map, falls back to generic_forest_walk!
+            runner._sticky_forest_npc = None
+            runner.last_nav_click_name = "banner_click_continue"
+            runner.last_nav_click_at = clk()
+            clk.advance(2.5)
+            runner.screen = FakeScreenBackend([f_forest_no_npc])
+            out_walk = runner.step()
+            self.assertEqual(out_walk.action, "generic_forest_walk")
+
 
 if __name__ == "__main__":
     unittest.main()
