@@ -199,7 +199,7 @@
       "has_forest_walk": true
     },
     {
-      "key": "cat_msn219",
+      "key": "save_the_temple",
       "msn_id": "msn219",
       "grade": "A",
       "category": "grade_a",
@@ -209,7 +209,7 @@
       "level": 70,
       "xp": 40290,
       "gold": 3500,
-      "builtin_mode": "",
+      "builtin_mode": "save_the_temple",
       "has_forest_walk": true
     },
     {

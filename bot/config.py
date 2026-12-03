@@ -724,6 +724,52 @@ TEMPLATE_CATALOG: tuple[TemplateCatalogItem, ...] = (
         default_brightness_tolerance=0.35,
         default_check_color=False,
     ),
+    # --- Grade A Mission: Save the temple! ---
+    TemplateCatalogItem(
+        name="mission_save_the_temple",
+        title="D6. Misi 'Save the temple!' (Halaman 5)",
+        required=False,
+        instruction="Baris misi 'Save the temple!' pada halaman 5/7 Grade A Mission.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.30,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
+        name="npc_temple_scout",
+        title="D7. Musuh Lokasi 1 (Save the temple!)",
+        required=False,
+        instruction="Musuh bertopi jerami & baju hitam di lokasi 1 misi Save the temple!.",
+        default_threshold=0.68,
+        default_brightness_tolerance=0.40,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="arrow_go_right",
+        title="D8. Panah 'Go!' Kanan (Save the temple!)",
+        required=False,
+        instruction="Panah oranye berkedip 'Go!' di lokasi 1 untuk pindah ke lokasi 2 Save the temple!.",
+        default_threshold=0.72,
+        default_brightness_tolerance=0.40,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="npc_temple_white",
+        title="D9. Musuh Baju Putih Lokasi 2 - WAJIB PERTAMA (Save the temple!)",
+        required=False,
+        instruction="Musuh baju putih-biru tombak trisula di lokasi 2 Save the temple! (harus didekati lebih dulu).",
+        default_threshold=0.68,
+        default_brightness_tolerance=0.40,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="npc_temple_black",
+        title="D10. Musuh Baju Hitam Lokasi 2 (Save the temple!)",
+        required=False,
+        instruction="Musuh baju hitam kalung merah tombak sabit di lokasi 2 Save the temple!.",
+        default_threshold=0.68,
+        default_brightness_tolerance=0.40,
+        default_check_color=True,
+    ),
     TemplateCatalogItem(
         name="enemy_turkey",
         title="4-alt1. Kartu Musuh Turkey (Event Thanksgiving)",
@@ -983,6 +1029,7 @@ MISSION_MODES: tuple[str, ...] = (
     "blacksmith_trouble",
     "rock_village",
     "fierce_cats",
+    "save_the_temple",
 )
 
 MISSION_MODE_LABELS: dict[str, str] = {
@@ -995,6 +1042,7 @@ MISSION_MODE_LABELS: dict[str, str] = {
     "blacksmith_trouble": "Grade A (Lv 52) - Blacksmith's Trouble",
     "rock_village": "Grade A (Lv 44) - Request from the Rock Village",
     "fierce_cats": "Grade A (Lv 60) - Fierce Cats Gone Wild",
+    "save_the_temple": "Grade A (Lv 70) - Save the temple!",
 }
 
 DAILY_TP_ROUTINE_KEYS: tuple[str, ...] = (
@@ -1545,6 +1593,8 @@ def load_config(config_path: Path) -> BotConfig:
         raise ValueError(f"browser_prefer_monitor tidak valid: {prefer_monitor}")
 
     mission_mode = str(raw.get("mission_mode", "turkey_pumpkin"))
+    if mission_mode == "cat_msn219":
+        mission_mode = "save_the_temple"
     if mission_mode not in MISSION_MODES and not mission_mode.startswith(("custom_", "cat_")):
         raise ValueError(f"mission_mode tidak valid: {mission_mode}")
 
@@ -1566,6 +1616,8 @@ def load_config(config_path: Path) -> BotConfig:
         None if raw_sess_min is None or float(raw_sess_min) <= 0 else float(raw_sess_min)
     )
     auto_switch_target = str(raw.get("auto_switch_to_mission", "assassins_plot"))
+    if auto_switch_target == "cat_msn219":
+        auto_switch_target = "save_the_temple"
     if auto_switch_target not in MISSION_MODES and not auto_switch_target.startswith(("custom_", "cat_")):
         auto_switch_target = "assassins_plot"
 

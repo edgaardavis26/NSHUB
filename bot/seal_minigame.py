@@ -870,12 +870,10 @@ def detect_kekkai_map_signpost(
     )
 
 
-def detect_kekkai_popup_ok(
+def _find_centered_wooden_modal(
     frame_bgr: np.ndarray,
-    offset_x: int = 0,
-    offset_y: int = 0,
-) -> tuple[int, int, tuple[int, int, int, int]] | None:
-    """Detect the green checkmark OK button on a centered wooden Kekkai modal popup."""
+) -> tuple[int, int, int, int, float] | None:
+    """Locate a centered wooden modal dialog and return (wx, wy, bw, bh, scale) in frame coords."""
     if frame_bgr is None or frame_bgr.ndim != 3:
         return None
     fh, fw = frame_bgr.shape[:2]
@@ -891,6 +889,23 @@ def detect_kekkai_popup_ok(
         return None
 
     roi = frame_bgr[ry0:ry1, rx0:rx1]
+    sub = roi[::4, ::4]
+    sb = sub[:, :, 0].astype(np.int16)
+    sg = sub[:, :, 1].astype(np.int16)
+    sr = sub[:, :, 2].astype(np.int16)
+    sub_wood = (
+        (sr >= 85)
+        & (sr <= 185)
+        & (sg >= 45)
+        & (sg <= 125)
+        & (sb >= 8)
+        & (sb <= 72)
+        & ((sr - sg) >= 22)
+        & ((sg - sb) >= 22)
+    )
+    if int(sub_wood.sum()) < max(120, int(round(200.0 * scale * scale))):
+        return None
+
     b = roi[:, :, 0].astype(np.int16)
     g = roi[:, :, 1].astype(np.int16)
     r = roi[:, :, 2].astype(np.int16)
@@ -927,10 +942,26 @@ def detect_kekkai_popup_ok(
         return None
 
     bx, by, bw, bh, _area = best_wood
-    gx0 = rx0 + bx + int(round(bw * 0.30))
-    gx1 = rx0 + bx + int(round(bw * 0.70))
-    gy0 = ry0 + by + int(round(bh * 0.55))
-    gy1 = min(fh, ry0 + by + int(round(bh * 1.02)))
+    return (rx0 + bx, ry0 + by, bw, bh, scale)
+
+
+def _find_modal_circle_button(
+    frame_bgr: np.ndarray,
+    wx: int,
+    wy: int,
+    bw: int,
+    bh: int,
+    scale: float,
+    color: str,
+    *,
+    x_frac_range: tuple[float, float] = (0.18, 0.82),
+) -> tuple[int, int, tuple[int, int, int, int], int] | None:
+    """Detect a green checkmark or red X circular button in the bottom band of a wooden modal."""
+    fh, fw = frame_bgr.shape[:2]
+    gx0 = max(0, wx + int(round(bw * x_frac_range[0])))
+    gx1 = min(fw, wx + int(round(bw * x_frac_range[1])))
+    gy0 = max(0, wy + int(round(bh * 0.55)))
+    gy1 = min(fh, wy + int(round(bh * 1.02)))
     if gx1 <= gx0 + 20 or gy1 <= gy0 + 20:
         return None
 
@@ -938,37 +969,112 @@ def detect_kekkai_popup_ok(
     bb = btn_roi[:, :, 0].astype(np.int16)
     bg = btn_roi[:, :, 1].astype(np.int16)
     br = btn_roi[:, :, 2].astype(np.int16)
-    green = ((bg >= 115) & ((bg - br) >= 35) & ((bg - bb) >= 30)).astype(np.uint8) * 255
-    k = max(5, int(round(7.0 * scale)))
-    dil = cv2.dilate(green, np.ones((k, k), dtype=np.uint8))
+    if color == "green":
+        mask = ((bg >= 115) & ((bg - br) >= 35) & ((bg - bb) >= 30)).astype(np.uint8) * 255
+        max_w = int(round(68 * scale))
+        min_raw = max(220, int(round(300.0 * scale * scale)))
+    else:
+        mask = ((br >= 150) & ((br - bg) >= 60) & ((br - bb) >= 60)).astype(np.uint8) * 255
+        max_w = int(round(72 * scale))
+        min_raw = max(220, int(round(260.0 * scale * scale)))
 
+    k = max(5, int(round(7.0 * scale)))
+    dil = cv2.dilate(mask, np.ones((k, k), dtype=np.uint8))
     ng, _lg, st_g, _cg = cv2.connectedComponentsWithStats(dil, connectivity=8)
-    min_raw_green = max(220, int(round(300.0 * scale * scale)))
     best_btn: tuple[int, int, int, int, int] | None = None
     for lid in range(1, ng):
         tx = int(st_g[lid, cv2.CC_STAT_LEFT])
         ty = int(st_g[lid, cv2.CC_STAT_TOP])
         tw = int(st_g[lid, cv2.CC_STAT_WIDTH])
         th = int(st_g[lid, cv2.CC_STAT_HEIGHT])
-        if not (int(round(24 * scale)) <= tw <= int(round(68 * scale))):
+        if not (int(round(24 * scale)) <= tw <= max_w):
             continue
-        if not (int(round(24 * scale)) <= th <= int(round(68 * scale))):
+        if not (int(round(24 * scale)) <= th <= max_w):
             continue
         aspect = tw / float(max(1, th))
         if not (0.65 <= aspect <= 1.55):
             continue
-        raw_g = int((green[ty : ty + th, tx : tx + tw] > 0).sum())
-        if raw_g < min_raw_green:
+        raw_px = int((mask[ty : ty + th, tx : tx + tw] > 0).sum())
+        if raw_px < min_raw:
             continue
-        if best_btn is None or raw_g > best_btn[4]:
-            best_btn = (tx, ty, tw, th, raw_g)
+        if best_btn is None or raw_px > best_btn[4]:
+            best_btn = (tx, ty, tw, th, raw_px)
 
     if best_btn is None:
         return None
-    tx, ty, tw, th, _raw_g = best_btn
-    cx = offset_x + gx0 + tx + tw // 2
-    cy = offset_y + gy0 + ty + th // 2
-    return (cx, cy, (offset_x + gx0 + tx, offset_y + gy0 + ty, tw, th))
+    tx, ty, tw, th, raw_px = best_btn
+    return (
+        gx0 + tx + tw // 2,
+        gy0 + ty + th // 2,
+        (gx0 + tx, gy0 + ty, tw, th),
+        raw_px,
+    )
+
+
+def detect_battle_revive_cancel(
+    frame_bgr: np.ndarray,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[int, int, tuple[int, int, int, int]] | None:
+    """Detect the red X button on the wooden 'Do you want to revive by using 50 token?' dialog."""
+    modal = _find_centered_wooden_modal(frame_bgr)
+    if modal is None:
+        return None
+    wx, wy, bw, bh, scale = modal
+    green_btn = _find_modal_circle_button(
+        frame_bgr, wx, wy, bw, bh, scale, "green", x_frac_range=(0.18, 0.82)
+    )
+    red_btn = _find_modal_circle_button(
+        frame_bgr, wx, wy, bw, bh, scale, "red", x_frac_range=(0.18, 0.82)
+    )
+    if green_btn is None or red_btn is None:
+        return None
+    gcx, gcy, _gbox, _gp = green_btn
+    rcx, rcy, (rx, ry, rw, rh), _rp = red_btn
+    if abs(rcy - gcy) > int(round(26.0 * scale)):
+        return None
+    if (rcx - gcx) < int(round(45.0 * scale)):
+        return None
+    g_rel_x = (gcx - wx) / float(max(1, bw))
+    r_rel_x = (rcx - wx) / float(max(1, bw))
+    if not (0.20 <= g_rel_x <= 0.52 and 0.48 <= r_rel_x <= 0.82):
+        return None
+    return (
+        offset_x + rcx,
+        offset_y + rcy,
+        (offset_x + rx, offset_y + ry, rw, rh),
+    )
+
+
+def detect_kekkai_popup_ok(
+    frame_bgr: np.ndarray,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[int, int, tuple[int, int, int, int]] | None:
+    """Detect the centered green OK button on single-button wooden Kekkai alerts (never Yes/No Red-X popups)."""
+    modal = _find_centered_wooden_modal(frame_bgr)
+    if modal is None:
+        return None
+    wx, wy, bw, bh, scale = modal
+    # Safety guard: if a red X button is present anywhere in the bottom band, it's a Yes/No token dialog!
+    if (
+        _find_modal_circle_button(
+            frame_bgr, wx, wy, bw, bh, scale, "red", x_frac_range=(0.18, 0.82)
+        )
+        is not None
+    ):
+        return None
+    green_btn = _find_modal_circle_button(
+        frame_bgr, wx, wy, bw, bh, scale, "green", x_frac_range=(0.30, 0.70)
+    )
+    if green_btn is None:
+        return None
+    gcx, gcy, (gx, gy, gw, gh), _gp = green_btn
+    return (
+        offset_x + gcx,
+        offset_y + gcy,
+        (offset_x + gx, offset_y + gy, gw, gh),
+    )
 
 
 def _crop_box(frame_bgr: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray:

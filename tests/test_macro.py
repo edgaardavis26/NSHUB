@@ -5283,6 +5283,7 @@ class CombatScriptEngineTests(unittest.TestCase):
 
     def test_game_catalog_loads_72_missions_skills_and_runner_clicks_grade_b_row2(self) -> None:
         from bot.game_catalog import (
+            BUILTIN_MISSION_MODES,
             get_catalog_mission_by_key,
             get_skill_name,
             list_catalog_missions,
@@ -5298,7 +5299,7 @@ class CombatScriptEngineTests(unittest.TestCase):
         self.assertEqual(sum(1 for m in all_m if m.grade == "TP"), 5)
 
         extra_m = list_catalog_missions(PROJECT_DIR, include_builtins=False)
-        self.assertEqual(len(extra_m), len(all_m) - 4)
+        self.assertEqual(len(extra_m), len(all_m) - len(BUILTIN_MISSION_MODES))
 
         m143 = get_catalog_mission_by_key(PROJECT_DIR, "msn143")
         m214 = get_catalog_mission_by_key(PROJECT_DIR, "msn214")
@@ -11507,6 +11508,488 @@ class V21UpgradeTests(unittest.TestCase):
             self.assertIn("tangkapan layar berat", reason_ref)
             wd.mark_refreshed(now=2000.0)
             self.assertEqual(wd.runs_since_refresh, 0)
+
+    def test_save_the_temple_full_flow_white_first_go_arrow_and_defeat_tolerance(self) -> None:
+        from bot.config import MISSION_MODES, MISSION_MODE_LABELS, load_config
+        from bot.game_catalog import BUILTIN_MISSION_MODES
+        from bot.progress import DEFAULT_MISSION_GOLD, DEFAULT_MISSION_XP
+        from bot.runner import GRADE_A_MISSION_MODES, StopReason
+        from bot.vision import load_templates
+
+        # 1) Registration & reward baseline
+        self.assertIn("save_the_temple", MISSION_MODES)
+        self.assertIn("save_the_temple", MISSION_MODE_LABELS)
+        self.assertIn("save_the_temple", GRADE_A_MISSION_MODES)
+        self.assertEqual(BUILTIN_MISSION_MODES.get("msn219"), "save_the_temple")
+        self.assertEqual(DEFAULT_MISSION_XP.get("save_the_temple"), 40290)
+        self.assertEqual(DEFAULT_MISSION_GOLD.get("save_the_temple"), 3500)
+
+        # Real config + canonical templates load cleanly
+        cfg = load_config(PROJECT_DIR / "config.json")
+        cfg.mission_mode = "save_the_temple"
+        cfg.mission_name = MISSION_MODE_LABELS["save_the_temple"]
+        cfg.auto_recruit_friends = False
+        cfg.auto_login_enabled = False
+        cfg.poll_interval_seconds = 0.01
+        cfg.click_delay_range = (0.0, 0.0)
+        cfg.post_action_wait_seconds = 0.01
+
+        tmpls = load_templates(cfg, PROJECT_DIR)
+        for req_name in (
+            "mission_save_the_temple",
+            "npc_temple_scout",
+            "arrow_go_right",
+            "npc_temple_white",
+            "npc_temple_black",
+        ):
+            self.assertIn(req_name, tmpls, f"Missing template {req_name}")
+
+        # 2) Build synthetic scenes using canonical real templates (Scout -> Go! blink on/off -> White+Black -> Black -> Defeat OK)
+        f_loc1 = np.full((780, 960, 3), (68, 78, 60), dtype=np.uint8)
+        place_patch(f_loc1, tmpls["npc_temple_scout"].bgr, 430, 178)
+
+        f_go_on = np.full((780, 960, 3), (68, 78, 60), dtype=np.uint8)
+        place_patch(f_go_on, tmpls["arrow_go_right"].bgr, 780, 320)
+
+        f_go_blink_off = np.full((780, 960, 3), (68, 78, 60), dtype=np.uint8)
+
+        f_loc2_both = np.full((780, 960, 3), (38, 34, 28), dtype=np.uint8)
+        place_patch(f_loc2_both, tmpls["npc_temple_black"].bgr, 740, 138)
+        place_patch(f_loc2_both, tmpls["npc_temple_white"].bgr, 678, 384)
+
+        f_loc2_black_only = np.full((780, 960, 3), (38, 34, 28), dtype=np.uint8)
+        place_patch(f_loc2_black_only, tmpls["npc_temple_black"].bgr, 740, 138)
+
+        # Synthetic Defeat popup with OK button
+        f_defeat = np.full((780, 960, 3), 24, dtype=np.uint8)
+        defeat_patch = tmpls["popup_defeat"].bgr if "popup_defeat" in tmpls else make_distinct_patch(40, 160, (40, 40, 210), (240, 240, 240), "bars")
+        if "popup_defeat" not in tmpls:
+            tmpls["popup_defeat"] = load_template_from_array(
+                TemplateSpec(name="popup_defeat", filename="popup_defeat.png", threshold=0.80, check_color=False),
+                defeat_patch,
+            )
+        place_patch(f_defeat, defeat_patch, 380, 220)
+        place_patch(f_defeat, tmpls["btn_mission_victory_ok"].bgr, 440, 460)
+
+        clk = FakeClock()
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeScreenBackend([f_loc1, f_go_on, f_go_blink_off, f_loc2_both, f_loc2_black_only, f_defeat]),
+                FakeInputBackend(clk),
+                clock=clk,
+                rng=random.Random(7),
+                base_dir=Path(tmp),
+            )
+
+            # Loc 1: approaches Scout
+            o1 = runner.step()
+            self.assertEqual(o1.action, "click_npc_temple_scout")
+
+            # After Scout fight: sees blinking Go! -> walks right
+            clk.advance(0.4)
+            o2 = runner.step()
+            self.assertEqual(o2.action, "click_temple_go_right")
+            assert o2.click_point is not None
+            self.assertGreaterEqual(o2.click_point[0], 850)
+
+            # Blink-off frame within 5.5s continues walking right seamlessly
+            clk.advance(0.4)
+            o3 = runner.step()
+            self.assertEqual(o3.action, "click_temple_go_right")
+
+            # Loc 2 with BOTH White & Black -> MUST pick White FIRST!
+            clk.advance(0.4)
+            o4 = runner.step()
+            self.assertEqual(o4.action, "click_npc_temple_white")
+            self.assertTrue(runner._temple_white_engaged)
+
+            # Simulate Battle 2 completed (Win or Lose after >=1 turn) -> _temple_white_defeated becomes True
+            runner.in_battle = True
+            runner.battle_turn_count = 2
+            runner._reset_battle_state()
+            self.assertTrue(runner._temple_white_defeated)
+
+            # Loc 2 with only Black remaining -> immediately approaches Black!
+            clk.advance(0.4)
+            o5 = runner.step()
+            self.assertEqual(o5.action, "click_npc_temple_black")
+
+            # Defeat popup on Save the temple! MUST NOT stop with DEFEAT_DETECTED -> clicks OK & keeps running!
+            clk.advance(0.4)
+            o6 = runner.step()
+            self.assertEqual(o6.action, "dismiss_temple_defeat_ok")
+            self.assertIsNone(runner.stop_reason)
+            self.assertNotEqual(runner.stop_reason, StopReason.DEFEAT_DETECTED)
+
+            # 3) If user's real screenshots are present, verify live matching on Page 5 Menu + Loc 1 + Loc 2 (White First)
+            u_dir = Path(r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded")
+            p_menu = u_dir / "media_1796305925132_a9250613.jpg"
+            p_loc1 = u_dir / "media_1796305967188_ed4be647.jpg"
+            p_loc2 = u_dir / "media_1796306114453_ecdee9f0.jpg"
+            if p_menu.exists() and p_loc1.exists() and p_loc2.exists():
+                real_frames = [
+                    cv2.imread(str(p_menu)),
+                    cv2.imread(str(p_loc1)),
+                    cv2.imread(str(p_loc2)),
+                ]
+                assert all(fr is not None for fr in real_frames)
+                clk_r = FakeClock()
+                r_real = BossMissionRunner(
+                    cfg,
+                    tmpls,
+                    FakeScreenBackend(real_frames),
+                    FakeInputBackend(clk_r),
+                    clock=clk_r,
+                    rng=random.Random(8),
+                    base_dir=Path(tmp),
+                )
+                r_real._custom_page_flips = 4
+                self.assertEqual(r_real.step().action, "select_save_the_temple")
+                clk_r.advance(0.3)
+                self.assertEqual(r_real.step().action, "click_npc_temple_scout")
+                clk_r.advance(0.3)
+                self.assertEqual(r_real.step().action, "click_npc_temple_white")
+
+    def test_save_the_temple_flips_4_times_across_similar_brown_banners_without_false_reset(self) -> None:
+        cfg = load_config(PROJECT_DIR / "config.json")
+        cfg.mission_mode = "save_the_temple"
+        cfg.mission_name = MISSION_MODE_LABELS["save_the_temple"]
+        cfg.auto_recruit_friends = False
+        cfg.auto_login_enabled = False
+        cfg.poll_interval_seconds = 0.01
+        cfg.click_delay_range = (0.0, 0.0)
+        cfg.post_action_wait_seconds = 0.01
+
+        tmpls = load_templates(cfg, PROJECT_DIR)
+        grade_a_patch = tmpls["btn_grade_a_mission"].bgr
+        nxt_patch = tmpls["btn_mission_next_page"].bgr
+        temple_patch = tmpls["mission_save_the_temple"].bgr
+
+        def make_brown_grade_a_page(page_num: int, titles: tuple[str, str, str], *, is_page5: bool = False) -> np.ndarray:
+            canvas = np.full((780, 960, 3), 50, dtype=np.uint8)
+            # Cream Mission Scroll background + blue bottom roller (matching live Grade A)
+            canvas[115:525, 455:925] = (218, 224, 230)
+            canvas[525:560, 455:925] = (205, 115, 25)
+            # Place next_page at (866, 462) -> center (888, 480) and back button visual at (504, 480)
+            nx0, ny0 = 866, 462
+            canvas[ny0 : ny0 + nxt_patch.shape[0], nx0 : nx0 + nxt_patch.shape[1]] = nxt_patch
+            cv2.circle(canvas, (504, 480), 18, (60, 25, 130), -1)
+            cv2.putText(canvas, f"{page_num}/7", (785, 490), cv2.FONT_HERSHEY_SIMPLEX, 0.70, (20, 20, 20), 2, cv2.LINE_AA)
+            # 3 identical pixel-aligned tan-brown row banners matching live Ninja Saga
+            for row_idx, title in enumerate(titles):
+                ry = 198 + row_idx * 89
+                canvas[ry : ry + 34, 482:898] = (105, 118, 138)
+                if is_page5 and row_idx == 2:
+                    th, tw = temple_patch.shape[:2]
+                    canvas[ry + 2 : ry + 2 + th, 495 : 495 + tw] = temple_patch
+                else:
+                    cv2.putText(canvas, title, (496, ry + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 3, cv2.LINE_AA)
+                    cv2.putText(canvas, title, (496, ry + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 1, cv2.LINE_AA)
+            return canvas
+
+        menu_start = np.full((780, 960, 3), 50, dtype=np.uint8)
+        menu_start[300 : 300 + grade_a_patch.shape[0], 540 : 540 + grade_a_patch.shape[1]] = grade_a_patch
+
+        p1 = make_brown_grade_a_page(1, ("Request from the Rock Village", "Clear the Poisonous Nest", "Defeat Rogue Bandits"))
+        p2 = make_brown_grade_a_page(2, ("Blacksmith's Trouble", "Protect the Frontier Outpost", "Hunt Shadow Wolves"))
+        p3 = make_brown_grade_a_page(3, ("Escort Secret Envoy", "Recover Stolen Scrolls", "Break the Supply Line"))
+        p4 = make_brown_grade_a_page(4, ("Fierce Cats Gone Wild", "Guard the Caravan", "Eliminate the Rebels"))
+        p5 = make_brown_grade_a_page(5, ("The Soil Intruders", "Fight back for the mining field!", "Save the temple!"), is_page5=True)
+
+        ok_enc, buf = cv2.imencode(".jpg", p4, [int(cv2.IMWRITE_JPEG_QUALITY), 62])
+        self.assertTrue(ok_enc)
+        p4_jpg62 = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        assert p4_jpg62 is not None
+
+        frames = [menu_start, p1, p2, p3, p4, p5]
+        clk = FakeClock()
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeScreenBackend(frames),
+                FakeInputBackend(clk),
+                clock=clk,
+                rng=random.Random(9),
+                base_dir=Path(tmp),
+            )
+            nxt_chk = runner._inspect("btn_mission_next_page", p1, 0, 0)
+            self.assertIsNotNone(nxt_chk)
+            t1 = runner._capture_page_flip_thumb(p1, next_res=nxt_chk, ox=0, oy=0)
+            t2 = runner._capture_page_flip_thumb(p2, next_res=nxt_chk, ox=0, oy=0)
+            t3 = runner._capture_page_flip_thumb(p3, next_res=nxt_chk, ox=0, oy=0)
+            t4 = runner._capture_page_flip_thumb(p4, next_res=nxt_chk, ox=0, oy=0)
+            t4_jpg = runner._capture_page_flip_thumb(p4_jpg62, next_res=nxt_chk, ox=0, oy=0)
+            self.assertFalse(runner._is_same_scroll_page(t1, t2))
+            self.assertFalse(runner._is_same_scroll_page(t2, t3))
+            self.assertFalse(runner._is_same_scroll_page(t3, t4))
+            self.assertTrue(runner._is_same_scroll_page(t4, t4_jpg))
+
+            actions: list[str] = []
+            for _ in range(6):
+                clk.advance(0.35)
+                out = runner.step()
+                actions.append(out.action)
+                if out.action == "select_save_the_temple":
+                    break
+
+            self.assertEqual(
+                actions,
+                [
+                    "click_grade_a_mission",
+                    "mission_next_page",
+                    "mission_next_page",
+                    "mission_next_page",
+                    "mission_next_page",
+                    "select_save_the_temple",
+                ],
+            )
+            self.assertNotIn("reset_mission_scroll_back", actions)
+
+    def test_battle_revive_token_popup_clicks_red_x_and_never_triggers_kekkai_ok(self) -> None:
+        from bot.seal_minigame import detect_battle_revive_cancel, detect_kekkai_popup_ok
+
+        cfg = load_config(PROJECT_DIR / "config.json")
+        cfg.mission_mode = "save_the_temple"
+        cfg.mission_name = MISSION_MODE_LABELS["save_the_temple"]
+        cfg.auto_recruit_friends = False
+        cfg.auto_login_enabled = False
+        cfg.poll_interval_seconds = 0.01
+        cfg.click_delay_range = (0.0, 0.0)
+        cfg.post_action_wait_seconds = 0.01
+
+        tmpls = load_templates(cfg, PROJECT_DIR)
+        # Build a synthetic centered wooden revive popup (559x240) matching live screenshot geometry
+        revive_frame = np.full((780, 960, 3), 32, dtype=np.uint8)
+        cv2.rectangle(revive_frame, (210, 210), (769, 450), (26, 74, 134), -1)
+        cv2.rectangle(revive_frame, (210, 210), (769, 450), (45, 45, 45), 4)
+        cv2.putText(
+            revive_frame,
+            "Do you want to revive by using 50 token?",
+            (255, 285),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.62,
+            (245, 245, 245),
+            2,
+            cv2.LINE_AA,
+        )
+        # Left Green Checkmark circle at (427, 413)
+        cv2.circle(revive_frame, (427, 413), 22, (20, 175, 40), -1)
+        cv2.circle(revive_frame, (427, 413), 22, (15, 40, 15), 2)
+        # Right Red X circle at (565, 413)
+        cv2.circle(revive_frame, (565, 413), 23, (35, 35, 215), -1)
+        cv2.circle(revive_frame, (565, 413), 23, (15, 15, 45), 2)
+
+        self.assertIsNone(detect_kekkai_popup_ok(revive_frame))
+        cancel_hit = detect_battle_revive_cancel(revive_frame)
+        self.assertIsNotNone(cancel_hit)
+        assert cancel_hit is not None
+        self.assertTrue(540 <= cancel_hit[0] <= 590)
+        self.assertTrue(395 <= cancel_hit[1] <= 430)
+
+        # Also verify against the real uploaded revive screenshot if present on disk
+        real_revive_path = Path(
+            r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1796307456679_a4a91474.jpg"
+        )
+        if real_revive_path.exists():
+            real_img = cv2.imread(str(real_revive_path))
+            assert real_img is not None
+            self.assertIsNone(detect_kekkai_popup_ok(real_img))
+            real_cancel = detect_battle_revive_cancel(real_img)
+            self.assertIsNotNone(real_cancel)
+            assert real_cancel is not None
+            self.assertTrue(560 <= real_cancel[0] <= 610)
+            self.assertTrue(395 <= real_cancel[1] <= 435)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for start_in_battle in (True, False):
+                clk = FakeClock()
+                runner = BossMissionRunner(
+                    cfg,
+                    tmpls,
+                    FakeScreenBackend([revive_frame]),
+                    FakeInputBackend(clk),
+                    clock=clk,
+                    rng=random.Random(10),
+                    base_dir=Path(tmp),
+                )
+                runner.in_battle = start_in_battle
+                out = runner.step()
+                self.assertEqual(out.action, "cancel_token_revive")
+                self.assertEqual(out.clicked_template, "btn_revive_cancel")
+                assert out.click_point is not None
+                self.assertTrue(540 <= out.click_point[0] <= 590)
+                self.assertFalse(runner.in_battle)
+
+    def test_save_the_temple_loc2_never_false_triggers_battle_and_walks_white_immediately(self) -> None:
+        cfg = load_config(PROJECT_DIR / "config.json")
+        cfg.mission_mode = "save_the_temple"
+        cfg.mission_name = MISSION_MODE_LABELS["save_the_temple"]
+        cfg.auto_recruit_friends = False
+        cfg.auto_login_enabled = False
+        cfg.poll_interval_seconds = 0.01
+        cfg.click_delay_range = (0.0, 0.0)
+        cfg.post_action_wait_seconds = 0.01
+
+        tmpls = load_templates(cfg, PROJECT_DIR)
+        loc2 = np.full((564, 960, 3), (38, 34, 28), dtype=np.uint8)
+        if "hud_cp_icon" in tmpls:
+            place_patch(loc2, tmpls["hud_cp_icon"].bgr, 72, 40)
+        # Ambient false-positive red roof beam & Black Monk hat strip (like media_1796310381157_ff71eb8a.jpg)
+        cv2.rectangle(loc2, (534, 85), (610, 89), (25, 25, 220), -1)
+        cv2.rectangle(loc2, (753, 139), (823, 144), (25, 25, 220), -1)
+        place_patch(loc2, tmpls["npc_temple_black"].bgr, 720, 148)
+        place_patch(loc2, tmpls["npc_temple_white"].bgr, 678, 384)
+        white_cx = 678 + tmpls["npc_temple_white"].width // 2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock()
+            runner = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeScreenBackend([loc2, loc2, loc2]),
+                FakeInputBackend(clk),
+                clock=clk,
+                rng=random.Random(11),
+                base_dir=Path(tmp),
+            )
+            runner.left_main_menu = True
+            self.assertFalse(runner._has_active_battle_enemy_hud(loc2, 0, 0))
+            for _ in range(3):
+                clk.advance(0.25)
+                out = runner.step()
+                self.assertEqual(out.action, "click_npc_temple_white")
+                self.assertFalse(runner.in_battle)
+                assert out.click_point is not None
+                # Must walk in tight straight line (<= 24px), never +-65px zig-zag
+                self.assertLessEqual(abs(out.click_point[0] - white_cx), 24)
+
+            real_loc2_path = Path(
+                r"C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1796310381157_ff71eb8a.jpg"
+            )
+            if real_loc2_path.exists():
+                real_loc2 = cv2.imread(str(real_loc2_path))
+                assert real_loc2 is not None
+                clk_r = FakeClock()
+                r_real = BossMissionRunner(
+                    cfg,
+                    tmpls,
+                    FakeScreenBackend([real_loc2]),
+                    FakeInputBackend(clk_r),
+                    clock=clk_r,
+                    rng=random.Random(12),
+                    base_dir=Path(tmp),
+                )
+                r_real.left_main_menu = True
+                r_real.last_nav_click_name = "arrow_go_right"
+                r_real.last_nav_click_at = clk_r()
+                clk_r.advance(0.25)
+                self.assertFalse(r_real._has_active_battle_enemy_hud(real_loc2, 0, 0))
+                out_r = r_real.step()
+                self.assertEqual(out_r.action, "click_npc_temple_white")
+                self.assertFalse(r_real.in_battle)
+
+    def test_auto_learned_slot_cooldown_skips_b5_on_next_battle_without_retry(self) -> None:
+        from unittest.mock import patch
+        from bot.combat_slots import BattleHudSnapshot, CombatDecision, SlotState
+
+        cfg = load_config(PROJECT_DIR / "config.json")
+        cfg.mission_mode = "save_the_temple"
+        cfg.mission_name = MISSION_MODE_LABELS["save_the_temple"]
+        cfg.combat_skill_mode = "universal"
+        cfg.manual_attack_override = False
+        cfg.smart_hp_cp_awareness = False
+        cfg.universal_jutsu_priority = ("B5", "B4", "B6")
+        cfg.low_cp_charge_ratio = 0.0
+        cfg.turn_action_retry_seconds = 0.35
+        cfg.poll_interval_seconds = 0.01
+        cfg.click_delay_range = (0.0, 0.0)
+        cfg.post_action_wait_seconds = 0.01
+
+        tmpls = load_templates(cfg, PROJECT_DIR)
+        battle_frame = np.full((780, 960, 3), 25, dtype=np.uint8)
+        place_patch(battle_frame, tmpls["btn_attack"].bgr, 240, 720)
+        place_patch(battle_frame, tmpls["btn_charge"].bgr, 840, 720)
+
+        def mk_slot(sid: str, x: int, y: int) -> SlotState:
+            kind = "attack" if sid == "attack" else ("charge" if sid == "charge" else "basic")
+            return SlotState(slot_id=sid, kind=kind, box=(x, y, 42, 42), center=(x + 21, y + 21), status="ready")
+
+        fake_hud = BattleHudSnapshot(
+            anchor_box=(240, 720, 42, 42),
+            anchor_source="btn_attack",
+            hp_ratio=0.95,
+            cp_ratio=0.90,
+            attack_slot=mk_slot("attack", 240, 720),
+            charge_slot=mk_slot("charge", 840, 720),
+            basic_slots={f"B{i}": mk_slot(f"B{i}", 260 + i * 50, 720) for i in range(1, 9)},
+            talent_slots={},
+            ring_slots={},
+        )
+
+        seen_blocked: list[set[str]] = []
+
+        def fake_choose_combat_action(hud, **kwargs):
+            blk = set(kwargs.get("blocked_actions") or ())
+            seen_blocked.append(blk)
+            chosen_key = "B1" if "B5" in blk else "B5"
+            return CombatDecision(
+                action_key=chosen_key,
+                slot=hud.basic_slots[chosen_key],
+                reason="test_pick",
+                skill_kind="basic",
+            )
+
+        clk = FakeClock()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("bot.runner.inspect_battle_hud", return_value=fake_hud),
+            patch("bot.runner.choose_combat_action", side_effect=fake_choose_combat_action),
+        ):
+            runner = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeScreenBackend([battle_frame, battle_frame, battle_frame]),
+                FakeInputBackend(clk),
+                clock=clk,
+                rng=random.Random(13),
+                base_dir=Path(tmp),
+            )
+            # Battle 1: B5 cast on Turn 2, then fails on Turn 3 -> Auto-Cooldown learns min_cd = 2
+            runner.in_battle = True
+            runner.battle_turn_count = 2
+            runner.action_taken_this_turn = True
+            runner.last_turn_action_kind = "B5"
+            runner._reset_turn_flags()
+            self.assertEqual(runner._battle_slot_last_cast_turn.get("B5"), 2)
+
+            runner.battle_turn_count = 3
+            runner._turn_counted_this_turn = True
+            runner.action_taken_this_turn = True
+            runner.last_turn_action_kind = "B5"
+            runner.last_turn_action_at = clk()
+            clk.advance(0.6)
+            out1 = runner.step()
+            self.assertEqual(runner._learned_slot_min_cooldown.get("B5"), 2)
+            self.assertEqual(out1.action, "universal_B1")
+
+            # Battle 2: fresh battle resets _battle_slot_last_cast_turn; B5 cast on Turn 2 -> skipped immediately on Turn 3!
+            runner._reset_battle_state()
+            self.assertEqual(runner._learned_slot_min_cooldown.get("B5"), 2)
+            runner.in_battle = True
+            runner.battle_turn_count = 2
+            runner.action_taken_this_turn = True
+            runner.last_turn_action_kind = "B5"
+            runner._reset_turn_flags()
+
+            runner.battle_turn_count = 3
+            runner._turn_counted_this_turn = True
+            clk.advance(0.6)
+            out2 = runner.step()
+            self.assertEqual(out2.action, "universal_B1")
+            self.assertIn("B5", seen_blocked[-1])
 
 
 if __name__ == "__main__":
