@@ -3,10 +3,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+import json
+from pathlib import Path
+import re
 from typing import Sequence
 
 import cv2
 import numpy as np
+
+# 10 Canonical Ninja Saga hand seals (user-verified order 1..10)
+CANONICAL_HAND_SEALS: tuple[tuple[int, str, str, str, str], ...] = (
+    (1, "Hare", "卯", "U", "01_hare.png"),
+    (2, "Dragon", "辰", "Tatsu", "02_dragon.png"),
+    (3, "Ram", "未", "Hitsuji", "03_ram.png"),
+    (4, "Bird", "酉", "Tori", "04_bird.png"),
+    (5, "Dog", "戌", "Inu", "05_dog.png"),
+    (6, "Boar", "亥", "I", "06_boar.png"),
+    (7, "Snake", "巳", "Mi", "07_snake.png"),
+    (8, "Ox", "丑", "Ushi", "08_ox.png"),
+    (9, "Rat", "子", "Ne", "09_rat.png"),
+    (10, "Tiger", "寅", "Tora", "10_tiger.png"),
+)
+_HAND_SEALS_DIR = Path(__file__).resolve().parent.parent / "data" / "hand_seals"
+_CANONICAL_SEALS_CACHE: list[tuple[str, np.ndarray]] | None = None
+_JUTSU_SEALS_PATH = Path(__file__).resolve().parent.parent / "data" / "tp_jutsu_seals.json"
+_JUTSU_SEALS_CACHE: list[tuple[str, int, tuple[str, ...]]] | None = None
 
 # Exact 960x780 stage geometry extracted from 94_mission_174.swf (MemoryTestBase3: msn172, msn174)
 SCROLL_X0_REL = 100.0
@@ -114,7 +136,9 @@ def _patch_cream_frac_and_std(
     if x0 < 0 or y0 < 0 or x1 > fw or y1 > fh or (x1 - x0) < 10 or (y1 - y0) < 10:
         return None
     patch = frame_bgr[y0:y1, x0:x1]
-    cream = (patch[:, :, 2] >= 232) & (patch[:, :, 1] >= 232) & (patch[:, :, 0] >= 165) & (patch[:, :, 0] <= 232)
+    # Include both cream parchment and pale yellow swirl clouds (warm_diff >= 10) while excluding white/grey card faces.
+    warm = (patch[:, :, 2].astype(np.int16) - patch[:, :, 0].astype(np.int16)) >= 10
+    cream = (patch[:, :, 2] >= 225) & (patch[:, :, 1] >= 220) & (patch[:, :, 0] >= 125) & (patch[:, :, 0] <= 238) & warm
     return float(cream.mean()), float(patch.std())
 
 
@@ -182,6 +206,228 @@ def pair_card_similarity(crop_a: np.ndarray, crop_b: np.ndarray) -> float:
     return 0.5 * (_one_way(crop_a, crop_b) + _one_way(crop_b, crop_a))
 
 
+def seal_card_similarity(target_bgr: np.ndarray, deck_bgr: np.ndarray) -> float:
+    """Color-agnostic, multi-scale edge+luma similarity for scroll hand-seal matching."""
+    if (
+        target_bgr is None
+        or deck_bgr is None
+        or target_bgr.shape != deck_bgr.shape
+        or target_bgr.shape[0] < 24
+        or target_bgr.shape[1] < 20
+    ):
+        return -1.0
+    if float(target_bgr.std()) < 4.0 or float(deck_bgr.std()) < 4.0:
+        return -1.0
+
+    gt = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gd = cv2.cvtColor(deck_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gt_b = cv2.GaussianBlur(gt, (3, 3), 0.5)
+    gd_b = cv2.GaussianBlur(gd, (3, 3), 0.5)
+    et = np.hypot(cv2.Sobel(gt_b, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gt_b, cv2.CV_32F, 0, 1, ksize=3))
+    ed = np.hypot(cv2.Sobel(gd_b, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gd_b, cv2.CV_32F, 0, 1, ksize=3))
+
+    # Focus on upper-center hand gesture region, excluding bottom fire glow and outer frame.
+    core_g = gt[4:32, 5:31]
+    core_e = et[4:32, 5:31]
+    if float(core_g.std()) < 3.0:
+        return card_similarity(target_bgr, deck_bgr)
+
+    best = -1.0
+    search_g = gd[0:38, :]
+    search_e = ed[0:38, :]
+    for sc in (0.84, 0.92, 1.0, 1.08):
+        tw = max(14, int(round(core_g.shape[1] * sc)))
+        th = max(16, int(round(core_g.shape[0] * sc)))
+        if tw >= search_g.shape[1] or th >= search_g.shape[0]:
+            continue
+        cg = cv2.resize(core_g, (tw, th), interpolation=cv2.INTER_AREA)
+        ce = cv2.resize(core_e, (tw, th), interpolation=cv2.INTER_AREA)
+        rg = cv2.matchTemplate(search_g, cg, cv2.TM_CCOEFF_NORMED)
+        re = cv2.matchTemplate(search_e, ce, cv2.TM_CCOEFF_NORMED)
+        val = float((0.50 * rg + 0.50 * re).max())
+        if val > best:
+            best = val
+    return best if best > -1.0 else card_similarity(target_bgr, deck_bgr)
+
+
+def load_canonical_hand_seals() -> list[tuple[str, np.ndarray]]:
+    """Load and cache the 10 canonical 36x44 Ninja Saga hand-seal sprites (Hare..Tiger)."""
+    global _CANONICAL_SEALS_CACHE
+    if _CANONICAL_SEALS_CACHE is not None:
+        return _CANONICAL_SEALS_CACHE
+    out: list[tuple[str, np.ndarray]] = []
+    if _HAND_SEALS_DIR.is_dir():
+        for _num, name, _kanji, _romaji, fname in CANONICAL_HAND_SEALS:
+            p = _HAND_SEALS_DIR / fname
+            if not p.is_file():
+                continue
+            img = cv2.imread(str(p))
+            if img is not None and img.size > 0:
+                out.append((name, cv2.resize(img, (36, 44), interpolation=cv2.INTER_AREA)))
+    _CANONICAL_SEALS_CACHE = out
+    return out
+
+
+def _symmetric_seal_similarity(crop_a: np.ndarray, crop_b: np.ndarray) -> float:
+    return 0.5 * (seal_card_similarity(crop_a, crop_b) + seal_card_similarity(crop_b, crop_a))
+
+
+def classify_canonical_seal_names(
+    crops: Sequence[np.ndarray],
+) -> list[str] | None:
+    """Identify each crop's Ninja Saga seal name ('Hare'..'Tiger') when canonical sprites match cleanly."""
+    seals = load_canonical_hand_seals()
+    if len(seals) != 10 or not crops:
+        return None
+    scores = [[_symmetric_seal_similarity(c, s_img) for _nm, s_img in seals] for c in crops]
+    best_per_crop = [max(row) for row in scores]
+    if (sum(best_per_crop) / float(len(best_per_crop))) < 0.45:
+        return None
+    return [seals[max(range(10), key=lambda j: row[j])][0] for row in scores]
+
+
+def load_tp_jutsu_seals() -> list[tuple[str, int, tuple[str, ...]]]:
+    """Load and cache all official TP Seal jutsu -> hand-seal sequences from data/tp_jutsu_seals.json."""
+    global _JUTSU_SEALS_CACHE
+    if _JUTSU_SEALS_CACHE is not None:
+        return _JUTSU_SEALS_CACHE
+    out: list[tuple[str, int, tuple[str, ...]]] = []
+    if _JUTSU_SEALS_PATH.is_file():
+        try:
+            raw = json.loads(_JUTSU_SEALS_PATH.read_text(encoding="utf-8"))
+            for item in raw.get("jutsus") or []:
+                nm = " ".join(str(item.get("name") or "").split())
+                seals_tup = tuple(str(s).strip() for s in (item.get("seals") or []) if str(s).strip())
+                cnt = int(item.get("seal_count") or len(seals_tup))
+                if nm and seals_tup and len(seals_tup) == cnt:
+                    out.append((nm, cnt, seals_tup))
+        except Exception:
+            out = []
+    _JUTSU_SEALS_CACHE = out
+    return out
+
+
+def _normalize_jutsu_name(text: str) -> str:
+    s = str(text or "").strip().lower()
+    if not s:
+        return ""
+    s = s.replace("’", "'").replace("'", "")
+    # Trim trailing shuriken pin OCR noise like 'Dual Water Sphere 1' / 'I' / '|'
+    s = re.sub(r"[\s:|\-]+(?:1|l|i|\d+)$", "", s)
+    s = re.sub(r"[^a-z\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def match_jutsu_name_from_ocr(
+    raw_text: str,
+    *,
+    seal_count: int | None = None,
+) -> tuple[str, tuple[str, ...]] | None:
+    """Match an OCR'd Ninjutsu banner string to `(canonical_name, seals_tuple)` cleanly."""
+    norm_obs = _normalize_jutsu_name(raw_text)
+    if len(norm_obs) < 4:
+        return None
+    entries = load_tp_jutsu_seals()
+    if not entries:
+        return None
+    candidates = [e for e in entries if seal_count is None or e[1] == int(seal_count)]
+    if not candidates:
+        return None
+
+    obs_joined = norm_obs.replace(" ", "")
+    scored: list[tuple[float, str, tuple[str, ...]]] = []
+    for nm, _cnt, seals_tup in candidates:
+        norm_cand = _normalize_jutsu_name(nm)
+        if norm_obs == norm_cand or obs_joined == norm_cand.replace(" ", ""):
+            return nm, seals_tup
+        sim = max(
+            SequenceMatcher(None, norm_obs, norm_cand).ratio(),
+            SequenceMatcher(None, obs_joined, norm_cand.replace(" ", "")).ratio(),
+        )
+        scored.append((sim, nm, seals_tup))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_sim, best_nm, best_seals = scored[0]
+    second_sim = scored[1][0] if len(scored) > 1 else 0.0
+    if best_sim >= 0.84 and (best_sim - second_sim) >= 0.06:
+        return best_nm, best_seals
+    return None
+
+
+def resolve_deck_indices_from_seal_names(
+    seal_names: Sequence[str],
+    deck_crops: Sequence[np.ndarray],
+) -> list[int] | None:
+    """Map canonical seal names ('Hare'..'Tiger') to exact 0-based deck indices via 1-to-1 DP."""
+    seals = load_canonical_hand_seals()
+    if len(seals) != 10 or len(deck_crops) != 10 or not seal_names:
+        return None
+    name_to_seal_idx = {nm: i for i, (nm, _im) in enumerate(seals)}
+    if any(sn not in name_to_seal_idx for sn in seal_names):
+        return None
+
+    deck_canon = [[seal_card_similarity(d, s_img) for _nm, s_img in seals] for d in deck_crops]
+    avg_best = sum(max(row) for row in deck_canon) / 10.0
+    if avg_best < 0.72:
+        return None
+
+    memo: dict[int, tuple[float, tuple[int, ...]]] = {}
+
+    def _solve(r: int, mask: int) -> tuple[float, tuple[int, ...]]:
+        if r == 10:
+            return 0.0, ()
+        if mask in memo:
+            return memo[mask]
+        best_t = -1e9
+        best_s: tuple[int, ...] = ()
+        row = deck_canon[r]
+        for c in range(10):
+            if mask & (1 << c):
+                continue
+            sub_t, sub_s = _solve(r + 1, mask | (1 << c))
+            tot = row[c] + sub_t
+            if tot > best_t:
+                best_t = tot
+                best_s = (c,) + sub_s
+        memo[mask] = (best_t, best_s)
+        return best_t, best_s
+
+    _, deck_to_seal = _solve(0, 0)
+    seal_to_deck = {s_idx: d_idx for d_idx, s_idx in enumerate(deck_to_seal)}
+    return [seal_to_deck[name_to_seal_idx[sn]] for sn in seal_names]
+
+
+def detect_scroll_jutsu_from_frame(
+    frame_bgr: np.ndarray,
+    board: ScrollCardBoard,
+    *,
+    seal_count: int | None = None,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[str, tuple[str, ...]] | None:
+    """OCR the tan Ninjutsu name banner inside ScrollCardBoard and look up its seals."""
+    if frame_bgr is None or frame_bgr.ndim != 3:
+        return None
+    fh, fw = frame_bgr.shape[:2]
+    x0 = max(0, int(round((board.gx - offset_x) + 372.0 * board.scale)))
+    x1 = min(fw, int(round((board.gx - offset_x) + 640.0 * board.scale)))
+    y0 = max(0, int(round((board.gy - offset_y) + 245.0 * board.scale)))
+    y1 = min(fh, int(round((board.gy - offset_y) + 295.0 * board.scale)))
+    if x1 <= x0 + 30 or y1 <= y0 + 12:
+        return None
+    roi = frame_bgr[y0:y1, x0:x1]
+    try:
+        from bot.mission_ocr import ocr_dark_banner_crops_batch
+
+        texts = ocr_dark_banner_crops_batch([roi], timeout=2.0)
+    except Exception:
+        return None
+    raw = texts[0] if texts else ""
+    if not raw:
+        return None
+    return match_jutsu_name_from_ocr(raw, seal_count=seal_count)
+
+
 def match_target_sequence_to_deck(
     target_crops: Sequence[np.ndarray],
     deck_crops: Sequence[np.ndarray],
@@ -192,7 +438,44 @@ def match_target_sequence_to_deck(
     if m == 0 or n == 0:
         return []
 
-    scores = [[card_similarity(t, d) for d in deck_crops] for t in target_crops]
+    scores = [[seal_card_similarity(t, d) for d in deck_crops] for t in target_crops]
+
+    # When 10 canonical Ninja Saga seal sprites match this deck cleanly (>= 0.72 avg),
+    # fuse canonical prototype classification (Hare..Tiger) with direct target-vs-deck similarity.
+    seals = load_canonical_hand_seals()
+    if len(seals) == 10 and n == 10:
+        deck_canon = [[seal_card_similarity(d, s_img) for _nm, s_img in seals] for d in deck_crops]
+        avg_deck_best = sum(max(row) for row in deck_canon) / 10.0
+        if avg_deck_best >= 0.72:
+            # Solve 1-to-1 canonical assignment for the 10-card deck via bitmask DP
+            d_memo: dict[int, tuple[float, tuple[int, ...]]] = {}
+
+            def _solve_deck(r: int, mask: int) -> tuple[float, tuple[int, ...]]:
+                if r == 10:
+                    return 0.0, ()
+                if mask in d_memo:
+                    return d_memo[mask]
+                best_t = -1e9
+                best_s: tuple[int, ...] = ()
+                d_row = deck_canon[r]
+                for c in range(10):
+                    if mask & (1 << c):
+                        continue
+                    sub_t, sub_s = _solve_deck(r + 1, mask | (1 << c))
+                    tot = d_row[c] + sub_t
+                    if tot > best_t:
+                        best_t = tot
+                        best_s = (c,) + sub_s
+                d_memo[mask] = (best_t, best_s)
+                return best_t, best_s
+
+            _, deck_to_seal = _solve_deck(0, 0)
+            target_canon = [[_symmetric_seal_similarity(t, s_img) for _nm, s_img in seals] for t in target_crops]
+            for r in range(m):
+                for col in range(10):
+                    seal_idx = deck_to_seal[col]
+                    scores[r][col] = 0.45 * scores[r][col] + 0.55 * target_canon[r][seal_idx]
+
     if m <= n and n <= 12:
         memo: dict[int, tuple[float, tuple[int, ...]]] = {}
 
@@ -228,10 +511,10 @@ def match_target_sequence_to_deck(
 
     # Safeguard for repeated handsigns in an 8/10-card skill: if forcing distinctness
     # paired a target with a noticeably weaker card while an already-used deck card is
-    # a clear exact match (>= 0.90 and margin >= 0.18), allow reusing that exact card.
+    # a clear exact match (>= 0.92 and margin >= 0.20), allow reusing that exact card.
     for row in range(m):
         best_any = max(range(n), key=lambda c: scores[row][c])
-        if scores[row][best_any] >= 0.90 and (scores[row][best_any] - scores[row][out[row]]) >= 0.18:
+        if scores[row][best_any] >= 0.92 and (scores[row][best_any] - scores[row][out[row]]) >= 0.20:
             out[row] = best_any
     return out
 
@@ -358,22 +641,36 @@ class ScrollCardSequenceSolver:
     card_back_ref: np.ndarray | None = None
     icon_back_ref: np.ndarray | None = None
     observed_targets: dict[int, tuple[float, np.ndarray]] = field(default_factory=dict)
+    last_answered_targets: dict[int, np.ndarray] = field(default_factory=dict)
     deck_crops: list[np.ndarray] = field(default_factory=list)
     answer_queue: list[int] = field(default_factory=list)
+    answer_labels: list[str] = field(default_factory=list)
+    detected_jutsu_name: str = ""
+    detected_jutsu_seals: list[str] = field(default_factory=list)
+    ocr_checked_for_count: int = 0
     round_started_at: float = 0.0
     last_reveal_at: float = 0.0
     next_click_at: float = 0.0
+    cooldown_started_at: float = 0.0
     cooldown_until: float = 0.0
     last_board_seen_at: float = 0.0
 
     def reset(self) -> None:
         self.state = "idle"
+        self.card_back_ref = None
+        self.icon_back_ref = None
         self.observed_targets.clear()
+        self.last_answered_targets.clear()
         self.deck_crops.clear()
         self.answer_queue.clear()
+        self.answer_labels.clear()
+        self.detected_jutsu_name = ""
+        self.detected_jutsu_seals.clear()
+        self.ocr_checked_for_count = 0
         self.round_started_at = 0.0
         self.last_reveal_at = 0.0
         self.next_click_at = 0.0
+        self.cooldown_started_at = 0.0
         self.cooldown_until = 0.0
         self.last_board_seen_at = 0.0
 
@@ -381,6 +678,10 @@ class ScrollCardSequenceSolver:
         self.observed_targets.clear()
         self.deck_crops.clear()
         self.answer_queue.clear()
+        self.answer_labels.clear()
+        self.detected_jutsu_name = ""
+        self.detected_jutsu_seals.clear()
+        self.ocr_checked_for_count = 0
         self.round_started_at = now
         self.last_reveal_at = 0.0
         self.next_click_at = 0.0
@@ -419,9 +720,8 @@ class ScrollCardSequenceSolver:
         if board.start_visible:
             d0_x, d0_y = board.deck_centers[0]
             back_sample = crop_card_face(frame_bgr, d0_x - offset_x, d0_y - offset_y, half_w, half_h)
-            if back_sample is not None and float(back_sample.std()) >= 25.0:
+            if back_sample is not None and _is_card_back_like(back_sample):
                 self.card_back_ref = back_sample
-            fallback_icon_back: np.ndarray | None = None
             for ix, iy in board.icon_centers:
                 lx, ly = ix - offset_x, iy - offset_y
                 stats = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
@@ -433,11 +733,7 @@ class ScrollCardSequenceSolver:
                 if _is_card_back_like(icon_sample):
                     self.icon_back_ref = icon_sample
                     break
-                if fallback_icon_back is None and float(icon_sample.std()) >= 45.0:
-                    fallback_icon_back = icon_sample
-            else:
-                if fallback_icon_back is not None and self.icon_back_ref is None:
-                    self.icon_back_ref = fallback_icon_back
+            self.last_answered_targets.clear()
             self._clear_round_buffers(now)
             self.state = "observing"
             return CardSolverAction(
@@ -447,15 +743,53 @@ class ScrollCardSequenceSolver:
                 wait_seconds=0.14,
             )
 
+        target_half_w = max(9, int(round(26.0 * board.scale)))
+        target_half_h = max(11, int(round(32.0 * board.scale)))
+
         if self.state == "cooldown":
+            ready_next = False
             if now >= self.cooldown_until:
-                self.state = "idle"
-            return CardSolverAction(
-                kind="wait_result",
-                click_point=None,
-                description="menunggu hasil ronde kartu...",
-                wait_seconds=0.10,
-            )
+                if (now - self.cooldown_started_at) >= 12.0 or not self.last_answered_targets:
+                    ready_next = True
+                else:
+                    # Wait while finished round's upper seals stay unchanged; transition on READY/all-backs/new cards.
+                    upper_non_empty: list[tuple[int, np.ndarray, np.ndarray]] = []
+                    for idx, (ix, iy) in enumerate(board.icon_centers):
+                        lx, ly = ix - offset_x, iy - offset_y
+                        st_u = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
+                        if st_u is None or st_u[0] >= 0.55 or st_u[1] < 35.0:
+                            continue
+                        u_crop = crop_card_face(frame_bgr, lx, ly, half_w, half_h)
+                        if u_crop is None:
+                            continue
+                        if self.icon_back_ref is None and _is_card_back_like(u_crop) and float(u_crop.std()) >= 65.0:
+                            self.icon_back_ref = u_crop
+                        u_wide = crop_card_face(frame_bgr, lx, ly, target_half_w, target_half_h)
+                        upper_non_empty.append((idx, u_crop, u_wide if u_wide is not None else u_crop))
+
+                    face_up_matches_old = 0
+                    changed_or_all_back = len(upper_non_empty) != len(self.last_answered_targets)
+                    for idx, u_crop, u_match in upper_non_empty:
+                        if self._is_icon_back_crop(u_crop):
+                            continue
+                        old_crop = self.last_answered_targets.get(idx)
+                        if old_crop is not None and card_similarity(u_match, old_crop) >= 0.72:
+                            face_up_matches_old += 1
+                        else:
+                            changed_or_all_back = True
+                    if changed_or_all_back or face_up_matches_old == 0:
+                        ready_next = True
+
+            if not ready_next:
+                return CardSolverAction(
+                    kind="wait_result",
+                    click_point=None,
+                    description="menunggu hasil ronde kartu...",
+                    wait_seconds=0.10,
+                )
+            self.last_answered_targets.clear()
+            self._clear_round_buffers(now)
+            self.state = "observing"
 
         if self.state == "answering":
             if now < self.next_click_at:
@@ -467,7 +801,8 @@ class ScrollCardSequenceSolver:
                 )
             if not self.answer_queue:
                 self.state = "cooldown"
-                self.cooldown_until = now + 0.90
+                self.cooldown_started_at = now
+                self.cooldown_until = now + 1.50
                 return CardSolverAction(
                     kind="wait_result",
                     click_point=None,
@@ -475,14 +810,17 @@ class ScrollCardSequenceSolver:
                     wait_seconds=0.12,
                 )
             deck_idx = self.answer_queue.pop(0)
+            seal_lbl = self.answer_labels.pop(0) if self.answer_labels else ""
             self.next_click_at = now + 0.22
             if not self.answer_queue:
                 self.state = "cooldown"
-                self.cooldown_until = now + 0.90
+                self.cooldown_started_at = now
+                self.cooldown_until = now + 1.50
+            lbl_suffix = f" [{seal_lbl}]" if seal_lbl else ""
             return CardSolverAction(
                 kind="click_card",
                 click_point=board.deck_centers[deck_idx],
-                description=f"klik kartu urutan #{deck_idx + 1}",
+                description=f"klik kartu urutan #{deck_idx + 1}{lbl_suffix}",
                 wait_seconds=0.06,
             )
 
@@ -502,20 +840,27 @@ class ScrollCardSequenceSolver:
             elif (now - self.round_started_at) > 45.0:
                 self._clear_round_buffers(now)
 
+        deck_half_w = max(10, int(round(28.0 * board.scale)))
+        deck_half_h = max(12, int(round(36.0 * board.scale)))
+
         current_deck: list[np.ndarray] = []
         non_back_count = 0
         for dx, dy in board.deck_centers:
-            crop = crop_card_face(frame_bgr, dx - offset_x, dy - offset_y, half_w, half_h)
+            lx_d, ly_d = dx - offset_x, dy - offset_y
+            back_probe = crop_card_face(frame_bgr, lx_d, ly_d, half_w, half_h)
+            crop_wide = crop_card_face(frame_bgr, lx_d, ly_d, deck_half_w, deck_half_h)
+            crop = crop_wide if crop_wide is not None else back_probe
             if crop is None:
                 current_deck = []
                 break
             current_deck.append(crop)
-            if not self._is_back_crop(crop):
+            if back_probe is not None and not self._is_back_crop(back_probe):
                 non_back_count += 1
         if len(current_deck) == 10 and non_back_count >= 8:
             self.deck_crops = current_deck
 
-        flipped_count = 0
+        # Pass 1: locate active upper slots & discover card-back reference BEFORE classifying slot #1 (which dims grey).
+        upper_slots: list[tuple[int, int, int, np.ndarray]] = []
         for idx, (ix, iy) in enumerate(board.icon_centers):
             lx, ly = ix - offset_x, iy - offset_y
             stats = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
@@ -526,15 +871,39 @@ class ScrollCardSequenceSolver:
                 continue
             if self.icon_back_ref is None and _is_card_back_like(crop) and float(crop.std()) >= 65.0:
                 self.icon_back_ref = crop
+            upper_slots.append((idx, lx, ly, crop))
+
+        # Pass 2: record target seals vs count flipped face-down backs.
+        active_upper_slots = len(upper_slots)
+        if active_upper_slots in (2, 4, 6, 8, 10) and self.ocr_checked_for_count != active_upper_slots:
+            self.ocr_checked_for_count = active_upper_slots
+            ocr_hit = detect_scroll_jutsu_from_frame(
+                frame_bgr,
+                board,
+                seal_count=active_upper_slots,
+                offset_x=offset_x,
+                offset_y=offset_y,
+            )
+            if ocr_hit is not None:
+                self.detected_jutsu_name = ocr_hit[0]
+                self.detected_jutsu_seals = list(ocr_hit[1])
+
+        flipped_count = 0
+        face_down_upper_count = 0
+        for idx, lx, ly, crop in upper_slots:
             is_back = self._is_icon_back_crop(crop)
             if not is_back:
                 self.last_reveal_at = now
+                match_wide = crop_card_face(frame_bgr, lx, ly, target_half_w, target_half_h)
+                match_crop = match_wide if match_wide is not None else crop
                 sharp = float(crop.std())
                 prev = self.observed_targets.get(idx)
                 if prev is None or sharp > prev[0]:
-                    self.observed_targets[idx] = (sharp, crop)
-            elif idx in self.observed_targets:
-                flipped_count += 1
+                    self.observed_targets[idx] = (sharp, match_crop)
+            else:
+                face_down_upper_count += 1
+                if idx in self.observed_targets:
+                    flipped_count += 1
 
         # Also count slots that visually shifted far from their stored face-up crop as flipped.
         if self.observed_targets and flipped_count < len(self.observed_targets):
@@ -544,30 +913,72 @@ class ScrollCardSequenceSolver:
                 cur = crop_card_face(frame_bgr, ix - offset_x, iy - offset_y, half_w, half_h)
                 if cur is None:
                     continue
-                if self._is_icon_back_crop(cur) or card_similarity(cur, stored_crop) < 0.62:
+                cur_wide = crop_card_face(frame_bgr, ix - offset_x, iy - offset_y, target_half_w, target_half_h)
+                cur_match = cur_wide if cur_wide is not None else cur
+                if self._is_icon_back_crop(cur) or card_similarity(cur_match, stored_crop) < 0.62:
                     flipped_count += 1
 
-        if (
+        # Check if deck is colored active (answering phase vs greyscale preview phase)
+        deck_is_active_colored = False
+        if len(self.deck_crops) == 10 and non_back_count >= 8 and len(current_deck) == 10:
+            avg_sat = sum(float(cv2.cvtColor(dc, cv2.COLOR_BGR2HSV)[:, :, 1].mean()) for dc in current_deck) / 10.0
+            deck_is_active_colored = avg_sat >= 20.0
+
+        ocr_midround_ready = (
+            len(self.detected_jutsu_seals) == active_upper_slots >= 2
+            and face_down_upper_count == active_upper_slots
+            and deck_is_active_colored
+        )
+        all_upper_captured = len(self.observed_targets) >= max(2, active_upper_slots)
+        reveal_settled = self.last_reveal_at > 0.0 and (now - self.last_reveal_at) >= 1.50
+        normal_ready = (
             len(self.observed_targets) >= 2
             and len(self.deck_crops) == 10
             and flipped_count >= len(self.observed_targets)
-        ):
-            ordered_keys = sorted(self.observed_targets.keys())
-            targets = [self.observed_targets[k][1] for k in ordered_keys]
-            self.answer_queue = match_target_sequence_to_deck(targets, self.deck_crops)
+            and (all_upper_captured or reveal_settled)
+        )
+        if normal_ready or ocr_midround_ready:
+            ocr_queue: list[int] | None = None
+            if len(self.detected_jutsu_seals) == active_upper_slots and len(self.deck_crops) == 10:
+                ocr_queue = resolve_deck_indices_from_seal_names(self.detected_jutsu_seals, self.deck_crops)
+
+            if ocr_queue is not None and len(ocr_queue) == active_upper_slots:
+                self.answer_queue = ocr_queue
+                self.answer_labels = list(self.detected_jutsu_seals)
+                if self.observed_targets:
+                    self.last_answered_targets = {k: self.observed_targets[k][1] for k in sorted(self.observed_targets)}
+                else:
+                    self.last_answered_targets = {
+                        upper_slots[pos][0]: self.deck_crops[d_idx]
+                        for pos, d_idx in enumerate(ocr_queue)
+                        if pos < len(upper_slots)
+                    }
+                src_note = f" (Kamus OCR: {self.detected_jutsu_name})"
+            else:
+                ordered_keys = sorted(self.observed_targets.keys())
+                targets = [self.observed_targets[k][1] for k in ordered_keys]
+                self.last_answered_targets = {k: self.observed_targets[k][1] for k in ordered_keys}
+                self.answer_queue = match_target_sequence_to_deck(targets, self.deck_crops)
+                self.answer_labels = classify_canonical_seal_names(targets) or []
+                src_note = ""
+
             self.state = "answering"
             self.next_click_at = now + 0.12
+            seq_desc = f" [{' -> '.join(self.answer_labels)}]" if self.answer_labels else ""
             return CardSolverAction(
                 kind="wait_reveal",
                 click_point=None,
-                description=f"kartu siap! menjawab {len(self.answer_queue)} urutan kartu...",
+                description=f"kartu siap! menjawab {len(self.answer_queue)} urutan kartu{src_note}{seq_desc}...",
                 wait_seconds=0.05,
             )
 
         return CardSolverAction(
             kind="wait_reveal",
             click_point=None,
-            description=f"menghafal {len(self.observed_targets)} simbol kartu (deck={'OK' if len(self.deck_crops)==10 else '...'})",
+            description=(
+                f"menghafal {len(self.observed_targets)} simbol kartu "
+                f"(jutsu={self.detected_jutsu_name or '...'}, deck={'OK' if len(self.deck_crops)==10 else '...'})"
+            ),
             wait_seconds=0.08,
         )
 
@@ -691,8 +1102,10 @@ def _detect_dynamic_pair_cards_on_scroll(
     scale: float,
     offset_x: int,
     offset_y: int,
+    *,
+    min_cards: int = 6,
 ) -> list[tuple[int, int]]:
-    """Dynamically detect 5x2 (10 cards) or 5x4 (20 cards) active pair tiles inside the cream scroll."""
+    """Dynamically detect 5x2 (10 cards), 5x4 (20 cards), or late-game remaining tiles inside the cream scroll."""
     fh, fw = frame_bgr.shape[:2]
     rx0 = max(0, int(round(gx + 185.0 * scale)))
     rx1 = min(fw, int(round(gx + 785.0 * scale)))
@@ -704,7 +1117,8 @@ def _detect_dynamic_pair_cards_on_scroll(
     b = roi[:, :, 0]
     g = roi[:, :, 1]
     r = roi[:, :, 2]
-    cream = (r >= 230) & (g >= 225) & (b >= 140) & (b <= 232)
+    warm = (r.astype(np.int16) - b.astype(np.int16)) >= 10
+    cream = (r >= 225) & (g >= 220) & (b >= 125) & (b <= 238) & warm
     non_cream = (~cream).astype(np.uint8) * 255
     n_lbl, _lbls, stats, _cents = cv2.connectedComponentsWithStats(non_cream, connectivity=8)
 
@@ -730,7 +1144,7 @@ def _detect_dynamic_pair_cards_on_scroll(
             continue
         raw_centers.append((offset_x + rx0 + bx + bw // 2, offset_y + ry0 + by + bh // 2))
 
-    if not (6 <= len(raw_centers) <= 22):
+    if not (max(2, min_cards) <= len(raw_centers) <= 22):
         return []
     raw_centers.sort(key=lambda pt: pt[1])
     rows: list[list[tuple[int, int]]] = []
@@ -745,11 +1159,12 @@ def _detect_dynamic_pair_cards_on_scroll(
                 break
         if not placed:
             rows.append([pt])
-    if not (2 <= len(rows) <= 4):
+    if not (1 <= len(rows) <= 4):
         return []
-    rows_with_cards = sum(1 for row in rows if len(row) >= 3)
-    if rows_with_cards < 2:
-        return []
+    if min_cards >= 6:
+        rows_with_cards = sum(1 for row in rows if len(row) >= 3)
+        if len(rows) < 2 or rows_with_cards < 2:
+            return []
     rows.sort(key=lambda row: sum(p[1] for p in row) / float(len(row)))
     ordered: list[tuple[int, int]] = []
     for row in rows:
@@ -772,7 +1187,7 @@ def is_pair_card_board_visible(
 
     if _detect_pair_start_button(frame_bgr, gx, gy, scale, 0, 0, on_cream_scroll=True) is not None:
         return True
-    if len(_detect_dynamic_pair_cards_on_scroll(frame_bgr, gx, gy, scale, 0, 0)) >= 6:
+    if len(_detect_dynamic_pair_cards_on_scroll(frame_bgr, gx, gy, scale, 0, 0, min_cards=2)) >= 2:
         return True
 
     half_w = max(8, int(round(CARD_CROP_HALF_W_REF * scale)))
@@ -785,7 +1200,7 @@ def is_pair_card_board_visible(
             st = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
             if st is not None and st[0] < 0.55 and st[1] >= 24.0:
                 active_tiles += 1
-    return active_tiles >= 6
+    return active_tiles >= 2
 
 
 @dataclass
@@ -964,7 +1379,7 @@ class MemoryPairGridSolver:
                         wait_seconds=0.06,
                     )
                 cand_pool = [idx for idx in active_indices if crops[idx] is not None]
-                min_peers = 2
+                min_peers = 1 if len(cand_pool) <= 4 else 2
             else:
                 cand_pool = [
                     idx for idx in active_indices if crops[idx] is not None and _is_card_back_like(crops[idx])
@@ -993,25 +1408,26 @@ class MemoryPairGridSolver:
             if on_cream_scroll and len(centers) >= 6:
                 self.dynamic_centers = list(centers)
 
+        active_set = set(active_indices)
         face_up_indices: list[int] = []
         mid_flip_indices: list[int] = []
         for idx, crop in enumerate(crops):
             st = slot_stats[idx]
-            is_pure_empty = (crop is None) or (st is None) or (st[0] >= 0.85 and st[1] < 36.0)
-            if is_pure_empty:
+            just_clicked = idx == self.last_clicked_idx and (now - self.last_click_at) < 0.70
+            is_pure_empty = (crop is None) or (st is None) or (st[0] >= 0.85) or (st[0] >= 0.72 and st[1] < 40.0)
+            if is_pure_empty and not just_clicked:
                 self.solved.add(idx)
                 self.empty_seen_counts.pop(idx, None)
                 self.known_faces.pop(idx, None)
                 self.known_face_sharpness.pop(idx, None)
                 continue
             assert crop is not None and st is not None
-            is_partial_empty = st[0] >= 0.55 or st[1] < 24.0
+            is_partial_empty = is_pure_empty or st[0] >= 0.55 or st[1] < 24.0
             if is_partial_empty:
                 self.empty_seen_counts[idx] = self.empty_seen_counts.get(idx, 0) + 1
-                just_clicked = idx == self.last_clicked_idx and (now - self.last_click_at) < 0.70
                 if just_clicked:
                     mid_flip_indices.append(idx)
-                elif self.empty_seen_counts[idx] >= 2:
+                elif st[1] < 38.0 or self.empty_seen_counts[idx] >= 2:
                     self.solved.add(idx)
                 continue
             self.empty_seen_counts.pop(idx, None)
@@ -1078,7 +1494,7 @@ class MemoryPairGridSolver:
                 return CardSolverAction(kind="wait_reveal", click_point=None, description="tunggu kartu terbuka penuh", wait_seconds=0.05)
 
         def _is_unavailable(i: int) -> bool:
-            return (i in self.solved) or (now < self.paired_until.get(i, 0.0))
+            return (i not in active_set) or (i in self.solved) or (now < self.paired_until.get(i, 0.0))
 
         def _pair_key(a: int, b: int) -> tuple[int, int]:
             return (min(a, b), max(a, b))

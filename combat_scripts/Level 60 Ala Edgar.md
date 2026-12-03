@@ -6,11 +6,11 @@
 
 ## Lawan Fierce Evil Cat (Singa Biru)
 - Jika HP lawan Fierce Evil Cat <10%, gunakan attack biasa
-- Gunakan slot 2, lalu slot 4, lalu slot 1, lalu slot 2
+- Gunakan slot 2, lalu slot 3, lalu slot 4, lalu slot 5
 
 ## Lawan Fierce Cat (Singa Merah)
 - Jika HP lawan Fierce Cat <10%, gunakan attack biasa
-- Gunakan slot 4, lalu slot 5, lalu slot 2, lalu slot 1, lalu slot 3
+- Gunakan slot 2, lalu slot 8, lalu slot 3, lalu slot 4, lalu slot 5
 
 
 ## Fallback

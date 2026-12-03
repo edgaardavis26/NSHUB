@@ -11991,6 +11991,307 @@ class V21UpgradeTests(unittest.TestCase):
             self.assertEqual(out2.action, "universal_B1")
             self.assertIn("B5", seen_blocked[-1])
 
+    def test_grade_a_fierce_cats_no_false_forest_battle_and_stale_125_scale_heal(self) -> None:
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        p_room = make_distinct_patch(40, 48, (35, 110, 195), (245, 245, 245), "bars")
+        p_cp = make_distinct_patch(14, 22, (195, 115, 25), (255, 255, 255), "circle")
+        p_cat = make_distinct_patch(64, 84, (195, 95, 50), (235, 235, 255), "cross")
+        p_atk = make_distinct_patch(39, 38, (45, 65, 185), (245, 245, 245), "plus")
+        p_chg = make_distinct_patch(42, 38, (185, 125, 35), (245, 245, 245), "triangle")
+        spec_d = default_templates_dict()
+        loaded = {
+            "btn_mission_room": load_template_from_array(spec_d["btn_mission_room"], p_room),
+            "hud_cp_icon": load_template_from_array(spec_d["hud_cp_icon"], p_cp),
+            "npc_cat_blue": load_template_from_array(spec_d["npc_cat_blue"], p_cat),
+            "btn_attack": load_template_from_array(spec_d["btn_attack"], p_atk),
+            "btn_charge": load_template_from_array(spec_d["btn_charge"], p_chg),
+        }
+
+        # 1) Stale detected_scale=1.25 heals cleanly back to None / 1.0 once 1.0x nav template matches
+        f_village = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+        f_village[0:780, 480:1440] = (45, 85, 55)
+        place_patch(f_village, p_room, 600, 340)
+
+        # 2) Forest map in Fierce Cats with hud_cp_icon + stray red decoration (NO blue CP bar, NO btn_attack)
+        f_forest = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+        f_forest[0:780, 480:1440] = (42, 92, 52)
+        place_patch(f_forest, p_cp, 540, 40)
+        place_patch(f_forest, p_cat, 1140, 420)
+        # Stray red ribbon/tile in top-right (previously triggered false in_battle lock!)
+        cv2.rectangle(f_forest, (1160, 180), (1290, 186), (18, 28, 220), -1)
+
+        # 3) Forest map where NPC moved out of template view -> generic_forest_walk fallback engages after >= 2.2s
+        f_forest_no_npc = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+        f_forest_no_npc[0:780, 480:1440] = (42, 92, 52)
+        place_patch(f_forest_no_npc, p_cp, 540, 40)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BotConfig(
+                mission_mode="fierce_cats",
+                auto_recruit_friends=False,
+                auto_login_enabled=False,
+                poll_interval_seconds=0.01,
+                post_action_wait_seconds=0.01,
+                click_delay_range=(0.0, 0.0),
+                templates=spec_d,
+            )
+            scr = FakeScreenBackend([f_forest])
+            runner = BossMissionRunner(cfg, loaded, scr, inp, clock=clk, base_dir=Path(tmp))
+            runner._cross_pc_scale = 1.25
+            runner.scene_engine.update_pc_calibration(detected_scale=1.25, stage_w=960, stage_h=780)
+
+            runner._reset_step_caches(id(f_village))
+            res_room = runner._inspect("btn_mission_room", f_village, 0, 0)
+            self.assertIsNotNone(res_room)
+            assert res_room is not None
+            self.assertTrue(res_room.matched)
+            self.assertTrue(runner._verified_native_1x)
+            self.assertIsNone(runner._cross_pc_scale)
+            self.assertAlmostEqual(float(runner.scene_engine.pc_calibration.get("detected_scale", 0.0)), 1.0)
+
+            runner.left_main_menu = True
+            runner._reset_step_caches(id(f_forest))
+            self.assertFalse(runner._has_active_battle_enemy_hud(f_forest, 0, 0))
+            out_cat = runner.step()
+            self.assertEqual(out_cat.action, "click_npc_cat_blue")
+            self.assertFalse(runner.in_battle)
+
+            # Even if in_battle was entered prematurely with battle_turn_count=0, resets after >= 3.5s cleanly
+            runner._mark_in_battle(clk())
+            runner._battle_turn_ui_seen = False
+            self.assertTrue(runner.in_battle)
+            clk.advance(4.0)
+            runner.screen = FakeScreenBackend([f_forest])
+            out_unstick = runner.step()
+            self.assertEqual(out_unstick.action, "click_npc_cat_blue")
+            self.assertFalse(runner.in_battle)
+
+            # If no NPC template is visible for >= 2.2s on Forest Map, falls back to generic_forest_walk!
+            runner._sticky_forest_npc = None
+            runner.last_nav_click_name = "banner_click_continue"
+            runner.last_nav_click_at = clk()
+            clk.advance(2.5)
+            runner.screen = FakeScreenBackend([f_forest_no_npc])
+            out_walk = runner.step()
+            self.assertEqual(out_walk.action, "generic_forest_walk")
+
+    def test_card_minigame_4_remaining_yellow_clouds_and_scroll_grey_deck_no_poison(self) -> None:
+        from bot.card_minigame import (
+            MemoryPairGridSolver,
+            PAIR_GRID_XS_REL,
+            PAIR_GRID_YS_REL,
+            SCROLL_DECK_XS_REL,
+            SCROLL_DECK_Y_REL,
+            SCROLL_ICON_XS_REL,
+            SCROLL_ICON_Y_REL,
+            SCROLL_START_BOX_REL,
+            SCROLL_W_REF,
+            SCROLL_X0_REL,
+            SCROLL_Y0_REL,
+            ScrollCardSequenceSolver,
+            is_pair_card_board_visible,
+            match_target_sequence_to_deck,
+        )
+
+        # 1) Late-game 4-card Pair Grid with pale-yellow swirl clouds on cream scroll (must not click empty slot #0!)
+        f_4rem = np.full((780, 960, 3), 38, dtype=np.uint8)
+        cv2.rectangle(f_4rem, (176, 134), (792, 514), (204, 248, 250), -1)
+        # Draw pale-yellow decorative cloud patches on empty slots 0, 18, 19 (B ~ 142)
+        for empty_idx in (0, 18, 19):
+            ex = int(round(PAIR_GRID_XS_REL[empty_idx % 5]))
+            ey = int(round(PAIR_GRID_YS_REL[empty_idx // 5]))
+            cv2.circle(f_4rem, (ex, ey), 26, (142, 248, 253), -1)
+        card_back = np.full((60, 48, 3), 24, dtype=np.uint8)
+        cv2.rectangle(card_back, (2, 2), (45, 57), (32, 95, 205), 3)
+        cv2.circle(card_back, (24, 30), 13, (25, 130, 230), -1)
+        active_4 = (1, 3, 5, 13)
+        active_pts = []
+        for idx in active_4:
+            cx = int(round(PAIR_GRID_XS_REL[idx % 5]))
+            cy = int(round(PAIR_GRID_YS_REL[idx // 5]))
+            active_pts.append((cx, cy))
+            f_4rem[cy - 30 : cy + 30, cx - 24 : cx + 24] = card_back
+        self.assertTrue(is_pair_card_board_visible(f_4rem))
+        pair_solver = MemoryPairGridSolver()
+        act_pair = pair_solver.step(f_4rem, 50.0)
+        self.assertIsNotNone(act_pair)
+        assert act_pair is not None
+        self.assertEqual(act_pair.kind, "click_card")
+        self.assertIn(act_pair.click_point, active_pts)
+        self.assertEqual(len(pair_solver.solved), 16)
+
+        # 2) ScrollCardSequenceSolver: colored blue targets vs greyscale deck + non-back Start frame must NOT poison!
+        def _make_seal_card(kind: int, *, greyscale: bool = False) -> np.ndarray:
+            card = np.full((80, 66, 3), 18, dtype=np.uint8)
+            cv2.rectangle(card, (2, 2), (63, 77), (30, 30, 30), 2)
+            # Bottom orange flame
+            cv2.ellipse(card, (33, 72), (24, 10), 0, 0, 360, (25, 115, 235), -1)
+            fg = (235, 135, 35)
+            if kind == 0:
+                cv2.rectangle(card, (16, 20), (50, 32), fg, -1)
+            elif kind == 1:
+                cv2.circle(card, (33, 30), 14, fg, -1)
+            elif kind == 2:
+                cv2.rectangle(card, (26, 12), (40, 52), fg, -1)
+            elif kind == 3:
+                cv2.line(card, (14, 16), (52, 52), fg, 6)
+            elif kind == 4:
+                cv2.line(card, (52, 16), (14, 52), fg, 6)
+            elif kind == 5:
+                cv2.fillPoly(card, [np.array([[33, 12], [50, 48], [16, 48]], dtype=np.int32)], fg)
+            elif kind == 6:
+                cv2.rectangle(card, (14, 38), (52, 52), fg, -1)
+            elif kind == 7:
+                cv2.circle(card, (33, 30), 15, fg, 4)
+            elif kind == 8:
+                cv2.line(card, (14, 30), (52, 30), fg, 6)
+                cv2.line(card, (33, 12), (33, 48), fg, 6)
+            else:
+                cv2.rectangle(card, (18, 16), (48, 48), fg, 4)
+            if greyscale:
+                g = cv2.cvtColor(card, cv2.COLOR_BGR2GRAY)
+                card = cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
+            return card
+
+        colored_deck = [_make_seal_card(i, greyscale=False) for i in range(10)]
+        grey_deck = [_make_seal_card(i, greyscale=True) for i in range(10)]
+        target_seq = [8, 9, 1, 4, 5, 3, 6, 7]
+        assigned_grey = match_target_sequence_to_deck([colored_deck[i] for i in target_seq], grey_deck)
+        self.assertEqual(assigned_grey, target_seq)
+
+        upper_back = np.full((80, 66, 3), 24, dtype=np.uint8)
+        cv2.circle(upper_back, (33, 62), 18, (25, 130, 240), -1)
+        cv2.putText(upper_back, "NS", (14, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (240, 240, 240), 2)
+
+        def _render_scroll(start_btn: bool, top_cards: list[np.ndarray] | None, use_grey_deck: bool) -> np.ndarray:
+            fr = np.full((820, 987, 3), 42, dtype=np.uint8)
+            gx, gy = 17.0, 20.0
+            sx0, sy0 = int(gx + SCROLL_X0_REL), int(gy + SCROLL_Y0_REL)
+            cv2.rectangle(fr, (sx0, sy0), (sx0 + int(SCROLL_W_REF), sy0 + 360), (210, 248, 250), -1)
+            if start_btn:
+                sbx0, sby0, sbx1, sby1 = SCROLL_START_BOX_REL
+                cv2.rectangle(fr, (int(gx + sbx0 + 25), int(gy + sby0 + 8)), (int(gx + sbx1 - 25), int(gy + sby1 - 8)), (18, 22, 195), -1)
+            if top_cards is not None:
+                for pos_i, patch in enumerate(top_cards):
+                    cx = int(round(gx + SCROLL_ICON_XS_REL[1 + pos_i]))
+                    cy = int(round(gy + SCROLL_ICON_Y_REL))
+                    fr[cy - 40 : cy + 40, cx - 33 : cx + 33] = patch
+            deck_src = grey_deck if use_grey_deck else colored_deck
+            for d_i, patch in enumerate(deck_src):
+                cx = int(round(gx + SCROLL_DECK_XS_REL[d_i]))
+                cy = int(round(gy + SCROLL_DECK_Y_REL))
+                fr[cy - 40 : cy + 40, cx - 33 : cx + 33] = patch
+            return fr
+
+        # Start screen with previous round's non-back deck[0] & non-back top card #1 must NOT poison card_back_ref / icon_back_ref!
+        f_retry_start = _render_scroll(start_btn=True, top_cards=[colored_deck[8], colored_deck[3]], use_grey_deck=True)
+        seq_solver = ScrollCardSequenceSolver()
+        a_start = seq_solver.step(f_retry_start, 200.0)
+        self.assertIsNotNone(a_start)
+        assert a_start is not None
+        self.assertEqual(a_start.kind, "click_start")
+        self.assertIsNone(seq_solver.card_back_ref)
+        self.assertIsNone(seq_solver.icon_back_ref)
+
+        # Preview all 8 colored targets while bottom deck is greyscale
+        f_preview = _render_scroll(start_btn=False, top_cards=[colored_deck[i] for i in target_seq], use_grey_deck=True)
+        a_prev = seq_solver.step(f_preview, 201.0)
+        self.assertIsNotNone(a_prev)
+        self.assertEqual(len(seq_solver.observed_targets), 8)
+
+        # Cards flip face-down & deck turns colored -> must queue ALL 8 exact clicks!
+        f_ans = _render_scroll(start_btn=False, top_cards=[upper_back for _ in range(8)], use_grey_deck=False)
+        a_flip = seq_solver.step(f_ans, 222.0)
+        self.assertIsNotNone(a_flip)
+        self.assertEqual(seq_solver.state, "answering")
+        self.assertEqual(seq_solver.answer_queue, target_seq)
+
+        # 3) Multi-round transition WITHOUT Start button (READY staggered reveal + greyed slot #1 back before fiery #2..4)
+        for step_i in range(8):
+            seq_solver.step(f_ans, 222.2 + step_i * 0.25)
+        self.assertEqual(seq_solver.state, "cooldown")
+        # Even at +1.8s when old round's finished seals still sit on screen, MUST NOT re-observe stale round!
+        f_old_still = _render_scroll(start_btn=False, top_cards=[colored_deck[i] for i in target_seq], use_grey_deck=False)
+        a_cd = seq_solver.step(f_old_still, 226.0)
+        self.assertIsNotNone(a_cd)
+        assert a_cd is not None
+        self.assertEqual(a_cd.kind, "wait_result")
+        self.assertEqual(seq_solver.state, "cooldown")
+
+        # Next round READY staggered 1-by-1 reveal: slot 0 open, slots 1..3 still backs -> then all 4 open!
+        seq2 = [3, 6, 1, 8]
+        f_ready_step1 = _render_scroll(
+            start_btn=False,
+            top_cards=[colored_deck[seq2[0]], upper_back, upper_back, upper_back],
+            use_grey_deck=True,
+        )
+        seq_solver.step(f_ready_step1, 226.5)
+        self.assertEqual(seq_solver.state, "observing")
+        self.assertEqual(len(seq_solver.observed_targets), 1)
+        f_ready_all4 = _render_scroll(
+            start_btn=False,
+            top_cards=[colored_deck[i] for i in seq2],
+            use_grey_deck=True,
+        )
+        seq_solver.step(f_ready_all4, 228.0)
+        self.assertEqual(len(seq_solver.observed_targets), 4)
+
+        # Force icon_back_ref=None & place BRIGHT GREYED back at Slot #1 (first!) + fiery backs at Slots #2..4
+        seq_solver.icon_back_ref = None
+        grey_upper_back = np.clip(upper_back.astype(np.int16) + np.array([82, 82, 82]), 0, 255).astype(np.uint8)
+        f_flip_4 = _render_scroll(
+            start_btn=False,
+            top_cards=[grey_upper_back, upper_back, upper_back, upper_back],
+            use_grey_deck=False,
+        )
+        a_r2 = seq_solver.step(f_flip_4, 245.0)
+        self.assertIsNotNone(a_r2)
+        self.assertEqual(seq_solver.state, "answering")
+        self.assertEqual(seq_solver.answer_queue, seq2)
+
+        # 4) Verify all 10 canonical Ninja Saga hand seals (1. Hare .. 10. Tiger) load and self-classify 10/10
+        from bot.card_minigame import classify_canonical_seal_names, load_canonical_hand_seals
+
+        canon_seals = load_canonical_hand_seals()
+        self.assertEqual(len(canon_seals), 10)
+        expected_names = ["Hare", "Dragon", "Ram", "Bird", "Dog", "Boar", "Snake", "Ox", "Rat", "Tiger"]
+        self.assertEqual([nm for nm, _ in canon_seals], expected_names)
+        shuffled_idx = [7, 9, 6, 3, 5, 4, 2, 1, 0, 8]
+        deck_canon_crops = [canon_seals[i][1] for i in shuffled_idx]
+        self.assertEqual(classify_canonical_seal_names(deck_canon_crops), [expected_names[i] for i in shuffled_idx])
+        target_idxs = [0, 3, 9, 4, 6]
+        self.assertEqual(
+            match_target_sequence_to_deck([canon_seals[i][1] for i in target_idxs], deck_canon_crops),
+            [shuffled_idx.index(i) for i in target_idxs],
+        )
+
+        # 5) Verify 81-entry TP Jutsu OCR dictionary (including Water Shark Missile 2-seal & 4-seal variants)
+        from bot.card_minigame import (
+            load_tp_jutsu_seals,
+            match_jutsu_name_from_ocr,
+            resolve_deck_indices_from_seal_names,
+        )
+
+        jutsu_entries = load_tp_jutsu_seals()
+        self.assertEqual(len(jutsu_entries), 81)
+        m_tw = match_jutsu_name_from_ocr("Twister", seal_count=2)
+        self.assertEqual(m_tw, ("Twister", ("Bird", "Snake")))
+        m_wsm2 = match_jutsu_name_from_ocr("Water Shark Missile", seal_count=2)
+        m_wsm4 = match_jutsu_name_from_ocr("Water Shark Missile", seal_count=4)
+        self.assertEqual(m_wsm2, ("Water Shark Missile", ("Snake", "Boar")))
+        self.assertEqual(m_wsm4, ("Water Shark Missile", ("Hare", "Boar", "Snake", "Ox")))
+        m_dws = match_jutsu_name_from_ocr("Dual Water Sphere 1", seal_count=8)
+        self.assertIsNotNone(m_dws)
+        assert m_dws is not None
+        self.assertEqual(m_dws[0], "Dual Water Sphere")
+        self.assertEqual(len(m_dws[1]), 8)
+        resolved = resolve_deck_indices_from_seal_names(m_dws[1], deck_canon_crops)
+        self.assertIsNotNone(resolved)
+        assert resolved is not None
+        self.assertEqual([deck_canon_crops[idx].shape for idx in resolved], [(44, 36, 3)] * 8)
+        self.assertEqual([classify_canonical_seal_names([deck_canon_crops[idx]])[0] for idx in resolved], list(m_dws[1]))
+
 
 if __name__ == "__main__":
     unittest.main()
