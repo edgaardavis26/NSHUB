@@ -114,7 +114,9 @@ def _patch_cream_frac_and_std(
     if x0 < 0 or y0 < 0 or x1 > fw or y1 > fh or (x1 - x0) < 10 or (y1 - y0) < 10:
         return None
     patch = frame_bgr[y0:y1, x0:x1]
-    cream = (patch[:, :, 2] >= 232) & (patch[:, :, 1] >= 232) & (patch[:, :, 0] >= 165) & (patch[:, :, 0] <= 232)
+    # Include both cream parchment and pale yellow swirl clouds (warm_diff >= 10) while excluding white/grey card faces.
+    warm = (patch[:, :, 2].astype(np.int16) - patch[:, :, 0].astype(np.int16)) >= 10
+    cream = (patch[:, :, 2] >= 225) & (patch[:, :, 1] >= 220) & (patch[:, :, 0] >= 125) & (patch[:, :, 0] <= 238) & warm
     return float(cream.mean()), float(patch.std())
 
 
@@ -182,6 +184,50 @@ def pair_card_similarity(crop_a: np.ndarray, crop_b: np.ndarray) -> float:
     return 0.5 * (_one_way(crop_a, crop_b) + _one_way(crop_b, crop_a))
 
 
+def seal_card_similarity(target_bgr: np.ndarray, deck_bgr: np.ndarray) -> float:
+    """Color-agnostic, multi-scale edge+luma similarity for scroll hand-seal matching."""
+    if (
+        target_bgr is None
+        or deck_bgr is None
+        or target_bgr.shape != deck_bgr.shape
+        or target_bgr.shape[0] < 24
+        or target_bgr.shape[1] < 20
+    ):
+        return -1.0
+    if float(target_bgr.std()) < 4.0 or float(deck_bgr.std()) < 4.0:
+        return -1.0
+
+    gt = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gd = cv2.cvtColor(deck_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gt_b = cv2.GaussianBlur(gt, (3, 3), 0.5)
+    gd_b = cv2.GaussianBlur(gd, (3, 3), 0.5)
+    et = np.hypot(cv2.Sobel(gt_b, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gt_b, cv2.CV_32F, 0, 1, ksize=3))
+    ed = np.hypot(cv2.Sobel(gd_b, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gd_b, cv2.CV_32F, 0, 1, ksize=3))
+
+    # Focus on upper-center hand gesture region, excluding bottom fire glow and outer frame.
+    core_g = gt[4:32, 5:31]
+    core_e = et[4:32, 5:31]
+    if float(core_g.std()) < 3.0:
+        return card_similarity(target_bgr, deck_bgr)
+
+    best = -1.0
+    search_g = gd[0:38, :]
+    search_e = ed[0:38, :]
+    for sc in (0.84, 0.92, 1.0, 1.08):
+        tw = max(14, int(round(core_g.shape[1] * sc)))
+        th = max(16, int(round(core_g.shape[0] * sc)))
+        if tw >= search_g.shape[1] or th >= search_g.shape[0]:
+            continue
+        cg = cv2.resize(core_g, (tw, th), interpolation=cv2.INTER_AREA)
+        ce = cv2.resize(core_e, (tw, th), interpolation=cv2.INTER_AREA)
+        rg = cv2.matchTemplate(search_g, cg, cv2.TM_CCOEFF_NORMED)
+        re = cv2.matchTemplate(search_e, ce, cv2.TM_CCOEFF_NORMED)
+        val = float((0.50 * rg + 0.50 * re).max())
+        if val > best:
+            best = val
+    return best if best > -1.0 else card_similarity(target_bgr, deck_bgr)
+
+
 def match_target_sequence_to_deck(
     target_crops: Sequence[np.ndarray],
     deck_crops: Sequence[np.ndarray],
@@ -192,7 +238,7 @@ def match_target_sequence_to_deck(
     if m == 0 or n == 0:
         return []
 
-    scores = [[card_similarity(t, d) for d in deck_crops] for t in target_crops]
+    scores = [[seal_card_similarity(t, d) for d in deck_crops] for t in target_crops]
     if m <= n and n <= 12:
         memo: dict[int, tuple[float, tuple[int, ...]]] = {}
 
@@ -228,10 +274,10 @@ def match_target_sequence_to_deck(
 
     # Safeguard for repeated handsigns in an 8/10-card skill: if forcing distinctness
     # paired a target with a noticeably weaker card while an already-used deck card is
-    # a clear exact match (>= 0.90 and margin >= 0.18), allow reusing that exact card.
+    # a clear exact match (>= 0.92 and margin >= 0.20), allow reusing that exact card.
     for row in range(m):
         best_any = max(range(n), key=lambda c: scores[row][c])
-        if scores[row][best_any] >= 0.90 and (scores[row][best_any] - scores[row][out[row]]) >= 0.18:
+        if scores[row][best_any] >= 0.92 and (scores[row][best_any] - scores[row][out[row]]) >= 0.20:
             out[row] = best_any
     return out
 
@@ -358,22 +404,28 @@ class ScrollCardSequenceSolver:
     card_back_ref: np.ndarray | None = None
     icon_back_ref: np.ndarray | None = None
     observed_targets: dict[int, tuple[float, np.ndarray]] = field(default_factory=dict)
+    last_answered_targets: dict[int, np.ndarray] = field(default_factory=dict)
     deck_crops: list[np.ndarray] = field(default_factory=list)
     answer_queue: list[int] = field(default_factory=list)
     round_started_at: float = 0.0
     last_reveal_at: float = 0.0
     next_click_at: float = 0.0
+    cooldown_started_at: float = 0.0
     cooldown_until: float = 0.0
     last_board_seen_at: float = 0.0
 
     def reset(self) -> None:
         self.state = "idle"
+        self.card_back_ref = None
+        self.icon_back_ref = None
         self.observed_targets.clear()
+        self.last_answered_targets.clear()
         self.deck_crops.clear()
         self.answer_queue.clear()
         self.round_started_at = 0.0
         self.last_reveal_at = 0.0
         self.next_click_at = 0.0
+        self.cooldown_started_at = 0.0
         self.cooldown_until = 0.0
         self.last_board_seen_at = 0.0
 
@@ -419,9 +471,8 @@ class ScrollCardSequenceSolver:
         if board.start_visible:
             d0_x, d0_y = board.deck_centers[0]
             back_sample = crop_card_face(frame_bgr, d0_x - offset_x, d0_y - offset_y, half_w, half_h)
-            if back_sample is not None and float(back_sample.std()) >= 25.0:
+            if back_sample is not None and _is_card_back_like(back_sample):
                 self.card_back_ref = back_sample
-            fallback_icon_back: np.ndarray | None = None
             for ix, iy in board.icon_centers:
                 lx, ly = ix - offset_x, iy - offset_y
                 stats = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
@@ -433,11 +484,7 @@ class ScrollCardSequenceSolver:
                 if _is_card_back_like(icon_sample):
                     self.icon_back_ref = icon_sample
                     break
-                if fallback_icon_back is None and float(icon_sample.std()) >= 45.0:
-                    fallback_icon_back = icon_sample
-            else:
-                if fallback_icon_back is not None and self.icon_back_ref is None:
-                    self.icon_back_ref = fallback_icon_back
+            self.last_answered_targets.clear()
             self._clear_round_buffers(now)
             self.state = "observing"
             return CardSolverAction(
@@ -447,15 +494,53 @@ class ScrollCardSequenceSolver:
                 wait_seconds=0.14,
             )
 
+        target_half_w = max(9, int(round(26.0 * board.scale)))
+        target_half_h = max(11, int(round(32.0 * board.scale)))
+
         if self.state == "cooldown":
+            ready_next = False
             if now >= self.cooldown_until:
-                self.state = "idle"
-            return CardSolverAction(
-                kind="wait_result",
-                click_point=None,
-                description="menunggu hasil ronde kartu...",
-                wait_seconds=0.10,
-            )
+                if (now - self.cooldown_started_at) >= 12.0 or not self.last_answered_targets:
+                    ready_next = True
+                else:
+                    # Wait while finished round's upper seals stay unchanged; transition on READY/all-backs/new cards.
+                    upper_non_empty: list[tuple[int, np.ndarray, np.ndarray]] = []
+                    for idx, (ix, iy) in enumerate(board.icon_centers):
+                        lx, ly = ix - offset_x, iy - offset_y
+                        st_u = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
+                        if st_u is None or st_u[0] >= 0.55 or st_u[1] < 35.0:
+                            continue
+                        u_crop = crop_card_face(frame_bgr, lx, ly, half_w, half_h)
+                        if u_crop is None:
+                            continue
+                        if self.icon_back_ref is None and _is_card_back_like(u_crop) and float(u_crop.std()) >= 65.0:
+                            self.icon_back_ref = u_crop
+                        u_wide = crop_card_face(frame_bgr, lx, ly, target_half_w, target_half_h)
+                        upper_non_empty.append((idx, u_crop, u_wide if u_wide is not None else u_crop))
+
+                    face_up_matches_old = 0
+                    changed_or_all_back = len(upper_non_empty) != len(self.last_answered_targets)
+                    for idx, u_crop, u_match in upper_non_empty:
+                        if self._is_icon_back_crop(u_crop):
+                            continue
+                        old_crop = self.last_answered_targets.get(idx)
+                        if old_crop is not None and card_similarity(u_match, old_crop) >= 0.72:
+                            face_up_matches_old += 1
+                        else:
+                            changed_or_all_back = True
+                    if changed_or_all_back or face_up_matches_old == 0:
+                        ready_next = True
+
+            if not ready_next:
+                return CardSolverAction(
+                    kind="wait_result",
+                    click_point=None,
+                    description="menunggu hasil ronde kartu...",
+                    wait_seconds=0.10,
+                )
+            self.last_answered_targets.clear()
+            self._clear_round_buffers(now)
+            self.state = "observing"
 
         if self.state == "answering":
             if now < self.next_click_at:
@@ -467,7 +552,8 @@ class ScrollCardSequenceSolver:
                 )
             if not self.answer_queue:
                 self.state = "cooldown"
-                self.cooldown_until = now + 0.90
+                self.cooldown_started_at = now
+                self.cooldown_until = now + 1.50
                 return CardSolverAction(
                     kind="wait_result",
                     click_point=None,
@@ -478,7 +564,8 @@ class ScrollCardSequenceSolver:
             self.next_click_at = now + 0.22
             if not self.answer_queue:
                 self.state = "cooldown"
-                self.cooldown_until = now + 0.90
+                self.cooldown_started_at = now
+                self.cooldown_until = now + 1.50
             return CardSolverAction(
                 kind="click_card",
                 click_point=board.deck_centers[deck_idx],
@@ -502,20 +589,27 @@ class ScrollCardSequenceSolver:
             elif (now - self.round_started_at) > 45.0:
                 self._clear_round_buffers(now)
 
+        deck_half_w = max(10, int(round(28.0 * board.scale)))
+        deck_half_h = max(12, int(round(36.0 * board.scale)))
+
         current_deck: list[np.ndarray] = []
         non_back_count = 0
         for dx, dy in board.deck_centers:
-            crop = crop_card_face(frame_bgr, dx - offset_x, dy - offset_y, half_w, half_h)
+            lx_d, ly_d = dx - offset_x, dy - offset_y
+            back_probe = crop_card_face(frame_bgr, lx_d, ly_d, half_w, half_h)
+            crop_wide = crop_card_face(frame_bgr, lx_d, ly_d, deck_half_w, deck_half_h)
+            crop = crop_wide if crop_wide is not None else back_probe
             if crop is None:
                 current_deck = []
                 break
             current_deck.append(crop)
-            if not self._is_back_crop(crop):
+            if back_probe is not None and not self._is_back_crop(back_probe):
                 non_back_count += 1
         if len(current_deck) == 10 and non_back_count >= 8:
             self.deck_crops = current_deck
 
-        flipped_count = 0
+        # Pass 1: locate active upper slots & discover card-back reference BEFORE classifying slot #1 (which dims grey).
+        upper_slots: list[tuple[int, int, int, np.ndarray]] = []
         for idx, (ix, iy) in enumerate(board.icon_centers):
             lx, ly = ix - offset_x, iy - offset_y
             stats = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
@@ -526,13 +620,21 @@ class ScrollCardSequenceSolver:
                 continue
             if self.icon_back_ref is None and _is_card_back_like(crop) and float(crop.std()) >= 65.0:
                 self.icon_back_ref = crop
+            upper_slots.append((idx, lx, ly, crop))
+
+        # Pass 2: record target seals vs count flipped face-down backs.
+        active_upper_slots = len(upper_slots)
+        flipped_count = 0
+        for idx, lx, ly, crop in upper_slots:
             is_back = self._is_icon_back_crop(crop)
             if not is_back:
                 self.last_reveal_at = now
+                match_wide = crop_card_face(frame_bgr, lx, ly, target_half_w, target_half_h)
+                match_crop = match_wide if match_wide is not None else crop
                 sharp = float(crop.std())
                 prev = self.observed_targets.get(idx)
                 if prev is None or sharp > prev[0]:
-                    self.observed_targets[idx] = (sharp, crop)
+                    self.observed_targets[idx] = (sharp, match_crop)
             elif idx in self.observed_targets:
                 flipped_count += 1
 
@@ -544,16 +646,22 @@ class ScrollCardSequenceSolver:
                 cur = crop_card_face(frame_bgr, ix - offset_x, iy - offset_y, half_w, half_h)
                 if cur is None:
                     continue
-                if self._is_icon_back_crop(cur) or card_similarity(cur, stored_crop) < 0.62:
+                cur_wide = crop_card_face(frame_bgr, ix - offset_x, iy - offset_y, target_half_w, target_half_h)
+                cur_match = cur_wide if cur_wide is not None else cur
+                if self._is_icon_back_crop(cur) or card_similarity(cur_match, stored_crop) < 0.62:
                     flipped_count += 1
 
+        all_upper_captured = len(self.observed_targets) >= max(2, active_upper_slots)
+        reveal_settled = self.last_reveal_at > 0.0 and (now - self.last_reveal_at) >= 1.50
         if (
             len(self.observed_targets) >= 2
             and len(self.deck_crops) == 10
             and flipped_count >= len(self.observed_targets)
+            and (all_upper_captured or reveal_settled)
         ):
             ordered_keys = sorted(self.observed_targets.keys())
             targets = [self.observed_targets[k][1] for k in ordered_keys]
+            self.last_answered_targets = {k: self.observed_targets[k][1] for k in ordered_keys}
             self.answer_queue = match_target_sequence_to_deck(targets, self.deck_crops)
             self.state = "answering"
             self.next_click_at = now + 0.12
@@ -691,8 +799,10 @@ def _detect_dynamic_pair_cards_on_scroll(
     scale: float,
     offset_x: int,
     offset_y: int,
+    *,
+    min_cards: int = 6,
 ) -> list[tuple[int, int]]:
-    """Dynamically detect 5x2 (10 cards) or 5x4 (20 cards) active pair tiles inside the cream scroll."""
+    """Dynamically detect 5x2 (10 cards), 5x4 (20 cards), or late-game remaining tiles inside the cream scroll."""
     fh, fw = frame_bgr.shape[:2]
     rx0 = max(0, int(round(gx + 185.0 * scale)))
     rx1 = min(fw, int(round(gx + 785.0 * scale)))
@@ -704,7 +814,8 @@ def _detect_dynamic_pair_cards_on_scroll(
     b = roi[:, :, 0]
     g = roi[:, :, 1]
     r = roi[:, :, 2]
-    cream = (r >= 230) & (g >= 225) & (b >= 140) & (b <= 232)
+    warm = (r.astype(np.int16) - b.astype(np.int16)) >= 10
+    cream = (r >= 225) & (g >= 220) & (b >= 125) & (b <= 238) & warm
     non_cream = (~cream).astype(np.uint8) * 255
     n_lbl, _lbls, stats, _cents = cv2.connectedComponentsWithStats(non_cream, connectivity=8)
 
@@ -730,7 +841,7 @@ def _detect_dynamic_pair_cards_on_scroll(
             continue
         raw_centers.append((offset_x + rx0 + bx + bw // 2, offset_y + ry0 + by + bh // 2))
 
-    if not (6 <= len(raw_centers) <= 22):
+    if not (max(2, min_cards) <= len(raw_centers) <= 22):
         return []
     raw_centers.sort(key=lambda pt: pt[1])
     rows: list[list[tuple[int, int]]] = []
@@ -745,11 +856,12 @@ def _detect_dynamic_pair_cards_on_scroll(
                 break
         if not placed:
             rows.append([pt])
-    if not (2 <= len(rows) <= 4):
+    if not (1 <= len(rows) <= 4):
         return []
-    rows_with_cards = sum(1 for row in rows if len(row) >= 3)
-    if rows_with_cards < 2:
-        return []
+    if min_cards >= 6:
+        rows_with_cards = sum(1 for row in rows if len(row) >= 3)
+        if len(rows) < 2 or rows_with_cards < 2:
+            return []
     rows.sort(key=lambda row: sum(p[1] for p in row) / float(len(row)))
     ordered: list[tuple[int, int]] = []
     for row in rows:
@@ -772,7 +884,7 @@ def is_pair_card_board_visible(
 
     if _detect_pair_start_button(frame_bgr, gx, gy, scale, 0, 0, on_cream_scroll=True) is not None:
         return True
-    if len(_detect_dynamic_pair_cards_on_scroll(frame_bgr, gx, gy, scale, 0, 0)) >= 6:
+    if len(_detect_dynamic_pair_cards_on_scroll(frame_bgr, gx, gy, scale, 0, 0, min_cards=2)) >= 2:
         return True
 
     half_w = max(8, int(round(CARD_CROP_HALF_W_REF * scale)))
@@ -785,7 +897,7 @@ def is_pair_card_board_visible(
             st = _patch_cream_frac_and_std(frame_bgr, lx, ly, half_w, half_h)
             if st is not None and st[0] < 0.55 and st[1] >= 24.0:
                 active_tiles += 1
-    return active_tiles >= 6
+    return active_tiles >= 2
 
 
 @dataclass
@@ -964,7 +1076,7 @@ class MemoryPairGridSolver:
                         wait_seconds=0.06,
                     )
                 cand_pool = [idx for idx in active_indices if crops[idx] is not None]
-                min_peers = 2
+                min_peers = 1 if len(cand_pool) <= 4 else 2
             else:
                 cand_pool = [
                     idx for idx in active_indices if crops[idx] is not None and _is_card_back_like(crops[idx])
@@ -993,25 +1105,26 @@ class MemoryPairGridSolver:
             if on_cream_scroll and len(centers) >= 6:
                 self.dynamic_centers = list(centers)
 
+        active_set = set(active_indices)
         face_up_indices: list[int] = []
         mid_flip_indices: list[int] = []
         for idx, crop in enumerate(crops):
             st = slot_stats[idx]
-            is_pure_empty = (crop is None) or (st is None) or (st[0] >= 0.85 and st[1] < 36.0)
-            if is_pure_empty:
+            just_clicked = idx == self.last_clicked_idx and (now - self.last_click_at) < 0.70
+            is_pure_empty = (crop is None) or (st is None) or (st[0] >= 0.85) or (st[0] >= 0.72 and st[1] < 40.0)
+            if is_pure_empty and not just_clicked:
                 self.solved.add(idx)
                 self.empty_seen_counts.pop(idx, None)
                 self.known_faces.pop(idx, None)
                 self.known_face_sharpness.pop(idx, None)
                 continue
             assert crop is not None and st is not None
-            is_partial_empty = st[0] >= 0.55 or st[1] < 24.0
+            is_partial_empty = is_pure_empty or st[0] >= 0.55 or st[1] < 24.0
             if is_partial_empty:
                 self.empty_seen_counts[idx] = self.empty_seen_counts.get(idx, 0) + 1
-                just_clicked = idx == self.last_clicked_idx and (now - self.last_click_at) < 0.70
                 if just_clicked:
                     mid_flip_indices.append(idx)
-                elif self.empty_seen_counts[idx] >= 2:
+                elif st[1] < 38.0 or self.empty_seen_counts[idx] >= 2:
                     self.solved.add(idx)
                 continue
             self.empty_seen_counts.pop(idx, None)
@@ -1078,7 +1191,7 @@ class MemoryPairGridSolver:
                 return CardSolverAction(kind="wait_reveal", click_point=None, description="tunggu kartu terbuka penuh", wait_seconds=0.05)
 
         def _is_unavailable(i: int) -> bool:
-            return (i in self.solved) or (now < self.paired_until.get(i, 0.0))
+            return (i not in active_set) or (i in self.solved) or (now < self.paired_until.get(i, 0.0))
 
         def _pair_key(a: int, b: int) -> tuple[int, int]:
             return (min(a, b), max(a, b))

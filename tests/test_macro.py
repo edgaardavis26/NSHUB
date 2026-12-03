@@ -11593,6 +11593,180 @@ class V21UpgradeTests(unittest.TestCase):
             out_walk = runner.step()
             self.assertEqual(out_walk.action, "generic_forest_walk")
 
+    def test_card_minigame_4_remaining_yellow_clouds_and_scroll_grey_deck_no_poison(self) -> None:
+        from bot.card_minigame import (
+            MemoryPairGridSolver,
+            PAIR_GRID_XS_REL,
+            PAIR_GRID_YS_REL,
+            SCROLL_DECK_XS_REL,
+            SCROLL_DECK_Y_REL,
+            SCROLL_ICON_XS_REL,
+            SCROLL_ICON_Y_REL,
+            SCROLL_START_BOX_REL,
+            SCROLL_W_REF,
+            SCROLL_X0_REL,
+            SCROLL_Y0_REL,
+            ScrollCardSequenceSolver,
+            is_pair_card_board_visible,
+            match_target_sequence_to_deck,
+        )
+
+        # 1) Late-game 4-card Pair Grid with pale-yellow swirl clouds on cream scroll (must not click empty slot #0!)
+        f_4rem = np.full((780, 960, 3), 38, dtype=np.uint8)
+        cv2.rectangle(f_4rem, (176, 134), (792, 514), (204, 248, 250), -1)
+        # Draw pale-yellow decorative cloud patches on empty slots 0, 18, 19 (B ~ 142)
+        for empty_idx in (0, 18, 19):
+            ex = int(round(PAIR_GRID_XS_REL[empty_idx % 5]))
+            ey = int(round(PAIR_GRID_YS_REL[empty_idx // 5]))
+            cv2.circle(f_4rem, (ex, ey), 26, (142, 248, 253), -1)
+        card_back = np.full((60, 48, 3), 24, dtype=np.uint8)
+        cv2.rectangle(card_back, (2, 2), (45, 57), (32, 95, 205), 3)
+        cv2.circle(card_back, (24, 30), 13, (25, 130, 230), -1)
+        active_4 = (1, 3, 5, 13)
+        active_pts = []
+        for idx in active_4:
+            cx = int(round(PAIR_GRID_XS_REL[idx % 5]))
+            cy = int(round(PAIR_GRID_YS_REL[idx // 5]))
+            active_pts.append((cx, cy))
+            f_4rem[cy - 30 : cy + 30, cx - 24 : cx + 24] = card_back
+        self.assertTrue(is_pair_card_board_visible(f_4rem))
+        pair_solver = MemoryPairGridSolver()
+        act_pair = pair_solver.step(f_4rem, 50.0)
+        self.assertIsNotNone(act_pair)
+        assert act_pair is not None
+        self.assertEqual(act_pair.kind, "click_card")
+        self.assertIn(act_pair.click_point, active_pts)
+        self.assertEqual(len(pair_solver.solved), 16)
+
+        # 2) ScrollCardSequenceSolver: colored blue targets vs greyscale deck + non-back Start frame must NOT poison!
+        def _make_seal_card(kind: int, *, greyscale: bool = False) -> np.ndarray:
+            card = np.full((80, 66, 3), 18, dtype=np.uint8)
+            cv2.rectangle(card, (2, 2), (63, 77), (30, 30, 30), 2)
+            # Bottom orange flame
+            cv2.ellipse(card, (33, 72), (24, 10), 0, 0, 360, (25, 115, 235), -1)
+            fg = (235, 135, 35)
+            if kind == 0:
+                cv2.rectangle(card, (16, 20), (50, 32), fg, -1)
+            elif kind == 1:
+                cv2.circle(card, (33, 30), 14, fg, -1)
+            elif kind == 2:
+                cv2.rectangle(card, (26, 12), (40, 52), fg, -1)
+            elif kind == 3:
+                cv2.line(card, (14, 16), (52, 52), fg, 6)
+            elif kind == 4:
+                cv2.line(card, (52, 16), (14, 52), fg, 6)
+            elif kind == 5:
+                cv2.fillPoly(card, [np.array([[33, 12], [50, 48], [16, 48]], dtype=np.int32)], fg)
+            elif kind == 6:
+                cv2.rectangle(card, (14, 38), (52, 52), fg, -1)
+            elif kind == 7:
+                cv2.circle(card, (33, 30), 15, fg, 4)
+            elif kind == 8:
+                cv2.line(card, (14, 30), (52, 30), fg, 6)
+                cv2.line(card, (33, 12), (33, 48), fg, 6)
+            else:
+                cv2.rectangle(card, (18, 16), (48, 48), fg, 4)
+            if greyscale:
+                g = cv2.cvtColor(card, cv2.COLOR_BGR2GRAY)
+                card = cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
+            return card
+
+        colored_deck = [_make_seal_card(i, greyscale=False) for i in range(10)]
+        grey_deck = [_make_seal_card(i, greyscale=True) for i in range(10)]
+        target_seq = [8, 9, 1, 4, 5, 3, 6, 7]
+        assigned_grey = match_target_sequence_to_deck([colored_deck[i] for i in target_seq], grey_deck)
+        self.assertEqual(assigned_grey, target_seq)
+
+        upper_back = np.full((80, 66, 3), 24, dtype=np.uint8)
+        cv2.circle(upper_back, (33, 62), 18, (25, 130, 240), -1)
+        cv2.putText(upper_back, "NS", (14, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (240, 240, 240), 2)
+
+        def _render_scroll(start_btn: bool, top_cards: list[np.ndarray] | None, use_grey_deck: bool) -> np.ndarray:
+            fr = np.full((820, 987, 3), 42, dtype=np.uint8)
+            gx, gy = 17.0, 20.0
+            sx0, sy0 = int(gx + SCROLL_X0_REL), int(gy + SCROLL_Y0_REL)
+            cv2.rectangle(fr, (sx0, sy0), (sx0 + int(SCROLL_W_REF), sy0 + 360), (210, 248, 250), -1)
+            if start_btn:
+                sbx0, sby0, sbx1, sby1 = SCROLL_START_BOX_REL
+                cv2.rectangle(fr, (int(gx + sbx0 + 25), int(gy + sby0 + 8)), (int(gx + sbx1 - 25), int(gy + sby1 - 8)), (18, 22, 195), -1)
+            if top_cards is not None:
+                for pos_i, patch in enumerate(top_cards):
+                    cx = int(round(gx + SCROLL_ICON_XS_REL[1 + pos_i]))
+                    cy = int(round(gy + SCROLL_ICON_Y_REL))
+                    fr[cy - 40 : cy + 40, cx - 33 : cx + 33] = patch
+            deck_src = grey_deck if use_grey_deck else colored_deck
+            for d_i, patch in enumerate(deck_src):
+                cx = int(round(gx + SCROLL_DECK_XS_REL[d_i]))
+                cy = int(round(gy + SCROLL_DECK_Y_REL))
+                fr[cy - 40 : cy + 40, cx - 33 : cx + 33] = patch
+            return fr
+
+        # Start screen with previous round's non-back deck[0] & non-back top card #1 must NOT poison card_back_ref / icon_back_ref!
+        f_retry_start = _render_scroll(start_btn=True, top_cards=[colored_deck[8], colored_deck[3]], use_grey_deck=True)
+        seq_solver = ScrollCardSequenceSolver()
+        a_start = seq_solver.step(f_retry_start, 200.0)
+        self.assertIsNotNone(a_start)
+        assert a_start is not None
+        self.assertEqual(a_start.kind, "click_start")
+        self.assertIsNone(seq_solver.card_back_ref)
+        self.assertIsNone(seq_solver.icon_back_ref)
+
+        # Preview all 8 colored targets while bottom deck is greyscale
+        f_preview = _render_scroll(start_btn=False, top_cards=[colored_deck[i] for i in target_seq], use_grey_deck=True)
+        a_prev = seq_solver.step(f_preview, 201.0)
+        self.assertIsNotNone(a_prev)
+        self.assertEqual(len(seq_solver.observed_targets), 8)
+
+        # Cards flip face-down & deck turns colored -> must queue ALL 8 exact clicks!
+        f_ans = _render_scroll(start_btn=False, top_cards=[upper_back for _ in range(8)], use_grey_deck=False)
+        a_flip = seq_solver.step(f_ans, 222.0)
+        self.assertIsNotNone(a_flip)
+        self.assertEqual(seq_solver.state, "answering")
+        self.assertEqual(seq_solver.answer_queue, target_seq)
+
+        # 3) Multi-round transition WITHOUT Start button (READY staggered reveal + greyed slot #1 back before fiery #2..4)
+        for step_i in range(8):
+            seq_solver.step(f_ans, 222.2 + step_i * 0.25)
+        self.assertEqual(seq_solver.state, "cooldown")
+        # Even at +1.8s when old round's finished seals still sit on screen, MUST NOT re-observe stale round!
+        f_old_still = _render_scroll(start_btn=False, top_cards=[colored_deck[i] for i in target_seq], use_grey_deck=False)
+        a_cd = seq_solver.step(f_old_still, 226.0)
+        self.assertIsNotNone(a_cd)
+        assert a_cd is not None
+        self.assertEqual(a_cd.kind, "wait_result")
+        self.assertEqual(seq_solver.state, "cooldown")
+
+        # Next round READY staggered 1-by-1 reveal: slot 0 open, slots 1..3 still backs -> then all 4 open!
+        seq2 = [3, 6, 1, 8]
+        f_ready_step1 = _render_scroll(
+            start_btn=False,
+            top_cards=[colored_deck[seq2[0]], upper_back, upper_back, upper_back],
+            use_grey_deck=True,
+        )
+        seq_solver.step(f_ready_step1, 226.5)
+        self.assertEqual(seq_solver.state, "observing")
+        self.assertEqual(len(seq_solver.observed_targets), 1)
+        f_ready_all4 = _render_scroll(
+            start_btn=False,
+            top_cards=[colored_deck[i] for i in seq2],
+            use_grey_deck=True,
+        )
+        seq_solver.step(f_ready_all4, 228.0)
+        self.assertEqual(len(seq_solver.observed_targets), 4)
+
+        # Force icon_back_ref=None & place BRIGHT GREYED back at Slot #1 (first!) + fiery backs at Slots #2..4
+        seq_solver.icon_back_ref = None
+        grey_upper_back = np.clip(upper_back.astype(np.int16) + np.array([82, 82, 82]), 0, 255).astype(np.uint8)
+        f_flip_4 = _render_scroll(
+            start_btn=False,
+            top_cards=[grey_upper_back, upper_back, upper_back, upper_back],
+            use_grey_deck=False,
+        )
+        a_r2 = seq_solver.step(f_flip_4, 245.0)
+        self.assertIsNotNone(a_r2)
+        self.assertEqual(seq_solver.state, "answering")
+        self.assertEqual(seq_solver.answer_queue, seq2)
+
 
 if __name__ == "__main__":
     unittest.main()
