@@ -62,6 +62,13 @@ from bot.custom_missions import CustomMissionSpec, load_custom_missions
 from bot.mission_ocr import (
     compute_confirm_modal_title_box,
     compute_mission_list_row_title_boxes,
+    detect_cannot_recruit_popup_ocr,
+    detect_character_play_button_ocr,
+    detect_mission_room_grade_button_ocr,
+    detect_mission_success_ocr,
+    detect_select_character_banner_ocr,
+    detect_token_confirm_popup_ocr,
+    detect_victory_modal_vision,
     extract_clean_mission_title_name,
     is_mission_title_match,
     match_mission_row_by_title,
@@ -588,6 +595,8 @@ class BossMissionRunner:
         self._runtime_row_templates: dict[str, LoadedTemplate] = {}
         self._last_scale_probe_at: float = -10.0
         self._last_auto_recal_at: float = -100.0
+        self._startup_scroll_until: float = self.clock() + 8.0
+        self._last_startup_scroll_at: float = -10.0
         self._last_scale_matched: dict[str, tuple[float, np.ndarray]] = {}
         self.scene_engine = ActiveSceneEngine(self.base_dir)
         try:
@@ -1109,6 +1118,15 @@ class BossMissionRunner:
             probe_scales = tuple(candidates)
 
         probing_new_scale = self._cross_pc_scale is None or abs(self._cross_pc_scale - 1.0) <= 0.02
+        # Never lock a brand-new cross-PC scale from generic small circular OK/X buttons (they cross-match across modals).
+        if probing_new_scale and name in (
+            "btn_mission_confirm_ok",
+            "btn_mission_victory_ok",
+            "btn_mission_success_ok",
+            "btn_win_close",
+            "btn_recruit_error_ok",
+        ):
+            return None
         min_hit = max(0.84, tmpl.spec.threshold) if probing_new_scale else max(0.78, tmpl.spec.threshold - 0.03)
         best_sc: float | None = None
         best_cand: MatchResult | None = None
@@ -1146,6 +1164,163 @@ class BossMissionRunner:
                 if float(crop.std()) >= 16.0:
                     self._last_scale_matched[name] = (best_sc, crop.copy())
             return best_cand
+        return None
+
+    def _inspect_ocr_or_icon_fallback(
+        self,
+        name: str,
+        frame: np.ndarray,
+        offset_x: int,
+        offset_y: int,
+    ) -> MatchResult | None:
+        """Cross-renderer OCR / icon-only fallback for PPAPI Flash (FlashBrowser) vs Ruffle."""
+        if name == "btn_grade_a_mission":
+            stage_rect = self._get_stage_rect(frame)
+            box = detect_mission_room_grade_button_ocr(
+                frame,
+                stage_rect,
+                offset_x=offset_x,
+                offset_y=offset_y,
+            )
+            if box is not None:
+                return MatchResult(
+                    name=name,
+                    matched=True,
+                    score=0.92,
+                    box=box,
+                    center=(box[0] + box[2] // 2, box[1] + box[3] // 2),
+                    reason="ocr_grade_a_mission",
+                )
+        elif name == "popup_select_character":
+            stage_rect = self._get_stage_rect(frame)
+            box = detect_select_character_banner_ocr(
+                frame,
+                stage_rect,
+                offset_x=offset_x,
+                offset_y=offset_y,
+            )
+            if box is not None:
+                return MatchResult(
+                    name=name,
+                    matched=True,
+                    score=0.92,
+                    box=box,
+                    center=(box[0] + box[2] // 2, box[1] + box[3] // 2),
+                    reason="ocr_select_character_banner",
+                )
+        elif name in ("btn_play_character", "btn_char_play"):
+            hdr = self._inspect("popup_select_character", frame, offset_x, offset_y, allow_scale_probe=False)
+            if hdr is not None and hdr.matched and hdr.box is not None:
+                box = detect_character_play_button_ocr(
+                    frame,
+                    hdr.box,
+                    offset_x=offset_x,
+                    offset_y=offset_y,
+                )
+                if box is not None:
+                    return MatchResult(
+                        name=name,
+                        matched=True,
+                        score=0.92,
+                        box=box,
+                        center=(box[0] + box[2] // 2, box[1] + box[3] // 2),
+                        reason="ocr_play_button",
+                    )
+        elif name == "popup_token_confirm":
+            stage_rect = self._get_stage_rect(frame)
+            if detect_token_confirm_popup_ocr(frame, stage_rect):
+                sx0, sy0, sw, sh = stage_rect
+                box = (
+                    offset_x + sx0 + int(round(sw * 0.28)),
+                    offset_y + sy0 + int(round(sh * 0.38)),
+                    max(80, int(round(sw * 0.44))),
+                    max(24, int(round(sh * 0.06))),
+                )
+                return MatchResult(
+                    name=name,
+                    matched=True,
+                    score=0.90,
+                    box=box,
+                    center=(box[0] + box[2] // 2, box[1] + box[3] // 2),
+                    reason="ocr_token_confirm",
+                )
+        elif name == "popup_cannot_recruit":
+            stage_rect = self._get_stage_rect(frame)
+            if detect_cannot_recruit_popup_ocr(frame, stage_rect):
+                sx0, sy0, sw, sh = stage_rect
+                box = (
+                    offset_x + sx0 + int(round(sw * 0.20)),
+                    offset_y + sy0 + int(round(sh * 0.22)),
+                    max(120, int(round(sw * 0.60))),
+                    max(30, int(round(sh * 0.14))),
+                )
+                return MatchResult(
+                    name=name,
+                    matched=True,
+                    score=0.92,
+                    box=box,
+                    center=(box[0] + box[2] // 2, box[1] + box[3] // 2),
+                    reason="ocr_cannot_recruit",
+                )
+        elif name in ("mission_success_banner", "popup_mission_success"):
+            stage_rect = self._get_stage_rect(frame)
+            if detect_mission_success_ocr(frame, stage_rect):
+                sx0, sy0, sw, sh = stage_rect
+                box = (
+                    offset_x + sx0 + int(round(sw * 0.22)),
+                    offset_y + sy0 + int(round(sh * 0.06)),
+                    max(120, int(round(sw * 0.56))),
+                    max(32, int(round(sh * 0.12))),
+                )
+                return MatchResult(
+                    name=name,
+                    matched=True,
+                    score=0.92,
+                    box=box,
+                    center=(box[0] + box[2] // 2, box[1] + box[3] // 2),
+                    reason="ocr_mission_success",
+                )
+        elif name == "mission_victory_banner":
+            stage_rect = self._get_stage_rect(frame)
+            if detect_victory_modal_vision(frame, stage_rect):
+                sx0, sy0, sw, sh = stage_rect
+                box = (
+                    offset_x + sx0 + int(round(sw * 0.34)),
+                    offset_y + sy0 + int(round(sh * 0.04)),
+                    max(100, int(round(sw * 0.32))),
+                    max(28, int(round(sh * 0.10))),
+                )
+                return MatchResult(
+                    name=name,
+                    matched=True,
+                    score=0.92,
+                    box=box,
+                    center=(box[0] + box[2] // 2, box[1] + box[3] // 2),
+                    reason="vision_victory_modal",
+                )
+        elif name in ("btn_attack", "btn_charge"):
+            anchor = locate_battle_anchor_with_scale(
+                frame,
+                self.matcher,
+                self.templates,
+                hint_scale=self._cross_pc_scale,
+            )
+            if anchor is not None:
+                anc_box, _src, sc = anchor
+                ax, ay, aw, ah = anc_box
+                if name == "btn_attack":
+                    box = (offset_x + ax, offset_y + ay, aw, ah)
+                else:
+                    cy = ay + int(round(55.0 * sc))
+                    box = (offset_x + ax, offset_y + cy, aw, ah)
+                return MatchResult(
+                    name=name,
+                    matched=True,
+                    score=0.86,
+                    box=box,
+                    center=(box[0] + box[2] // 2, box[1] + box[3] // 2),
+                    reason="paired_icon_anchor",
+                )
         return None
 
     def _inspect(
@@ -1248,6 +1423,10 @@ class BossMissionRunner:
                         fb = self._inspect_cross_pc_fallback(name, frame, offset_x, offset_y)
                         if fb is not None and fb.matched:
                             res = fb
+                if not res.matched and not self._is_visually_disabled(res):
+                    ocr_fb = self._inspect_ocr_or_icon_fallback(name, frame, offset_x, offset_y)
+                    if ocr_fb is not None and ocr_fb.matched:
+                        res = ocr_fb
                 _store_if_safe(res)
                 return res
 
@@ -1272,6 +1451,10 @@ class BossMissionRunner:
                 fb = self._inspect_cross_pc_fallback(name, frame, offset_x, offset_y)
                 if fb is not None and fb.matched:
                     res = fb
+        if not res.matched and not self._is_visually_disabled(res):
+            ocr_fb = self._inspect_ocr_or_icon_fallback(name, frame, offset_x, offset_y)
+            if ocr_fb is not None and ocr_fb.matched:
+                res = ocr_fb
         _store_if_safe(res)
         return res
 
@@ -1738,6 +1921,8 @@ class BossMissionRunner:
         self.unknown_since = None
         self.last_nav_click_name = None
         self.last_nav_click_at = 0.0
+        self._startup_scroll_until = now + 8.0
+        self._last_startup_scroll_at = -10.0
         self._last_page_flip_thumb = None
         self._custom_page_flips = 0
         self._mission_other_tab_clicked = False
@@ -3392,7 +3577,14 @@ class BossMissionRunner:
         effective_team_count = (
             team_status.current_count if team_status is not None else self._last_known_team_count
         )
-        if is_max_friends or (team_status is not None and target_count > 0 and team_status.current_count >= target_count):
+        is_team_full = (
+            team_status is not None
+            and (
+                team_status.current_count >= 2
+                or (target_count > 0 and team_status.current_count >= target_count)
+            )
+        )
+        if is_max_friends or is_team_full:
             self.recruit_done_this_round = True
         elif (
             target_count > 0
@@ -3412,7 +3604,7 @@ class BossMissionRunner:
         else:
             self.recruit_done_this_round = True
 
-        for ok_name in ("btn_recruit_error_ok", "btn_token_ok", "btn_level_up_ok"):
+        for ok_name in ("btn_recruit_error_ok", "btn_mission_victory_ok", "btn_token_ok", "btn_level_up_ok"):
             ok_btn = self._inspect(ok_name, frame, ox, oy)
             if ok_btn and ok_btn.matched:
                 pt = self._perform_click(
@@ -4509,6 +4701,16 @@ class BossMissionRunner:
         if eff_mode == "assassins_plot":
             confirm_txt = self._inspect("mission_assassins_confirm", frame, ox, oy)
             confirm_ready = bool(confirm_txt and confirm_txt.matched)
+            if not confirm_ready:
+                ok_cand = self._inspect("btn_mission_confirm_ok", frame, ox, oy)
+                if ok_cand and ok_cand.matched and ok_cand.box is not None:
+                    sc_ok = self._mission_ui_scale(frame, ok_cand.box, "btn_mission_confirm_ok")
+                    tx0, ty0, tx1, ty1 = compute_confirm_modal_title_box(ok_cand.box, frame.shape, sc_ok, ox=ox, oy=oy)
+                    t_crop = frame[ty0:ty1, tx0:tx1]
+                    if preprocess_outlined_title_crop(t_crop) is not None:
+                        ocr_hits = ocr_title_crops_batch([t_crop])
+                        if ocr_hits and is_mission_title_match(ocr_hits[0], "The Assassins' Plot"):
+                            confirm_ready = True
         else:
             ok_cand = self._inspect("btn_mission_confirm_ok", frame, ox, oy)
             if ok_cand and ok_cand.matched:
@@ -6799,6 +7001,8 @@ class BossMissionRunner:
         self.unknown_since = None
         self.last_nav_click_name = None
         self.last_nav_click_at = 0.0
+        self._startup_scroll_until = now + 8.0
+        self._last_startup_scroll_at = -10.0
         self._last_page_flip_thumb = None
         self._custom_page_flips = 0
         self._mission_other_tab_clicked = False
@@ -6887,6 +7091,20 @@ class BossMissionRunner:
             )
             self.stop_reason = StopReason.SESSION_TIME_REACHED
             return StepOutcome(action="stop", stop_reason=self.stop_reason)
+
+        if (
+            not self.in_battle
+            and now <= self._startup_scroll_until
+            and (now - self._last_startup_scroll_at) >= 0.85
+        ):
+            self._last_startup_scroll_at = now
+            session = getattr(self.screen, "session", None)
+            scroll_fn = getattr(session, "scroll_game_into_view_if_needed", None)
+            if callable(scroll_fn):
+                try:
+                    scroll_fn()
+                except Exception:
+                    pass
 
         t_grab0 = time.monotonic()
         frame, ox, oy = self.screen.grab(self.config.game_region)
@@ -7336,7 +7554,7 @@ class BossMissionRunner:
             if cannot_recruit_outcome is not None:
                 return cannot_recruit_outcome
 
-        # 1c. 'Mission Success!' screen (always handled regardless of mission_mode) & Grade A 'Victory!' popup
+        # 1c. 'Mission Success!' screen (always handled regardless of mission_mode): always prefer round red 'X'
         suc_banner = self._inspect("mission_success_banner", frame, ox, oy)
         suc_popup = self._inspect("popup_mission_success", frame, ox, oy)
         suc_ok_direct = self._inspect("btn_mission_success_ok", frame, ox, oy)
@@ -7347,11 +7565,42 @@ class BossMissionRunner:
         )
         if mission_success_hit:
             self.unknown_since = None
-            if self.last_nav_click_name == "btn_mission_success_ok" and (now - self.last_nav_click_at) < 0.20:
+            if (
+                self.last_nav_click_name in ("btn_mission_success_ok", "post_mission_share_close")
+                and (now - self.last_nav_click_at) < 0.25
+            ):
                 self.inputs.sleep(self.config.poll_interval_seconds)
                 return StepOutcome(action="debounce_nav")
-            for ok_name in ("btn_mission_success_ok", "btn_mission_victory_ok", "btn_level_up_ok", "btn_win_close"):
-                ok_btn = suc_ok_direct if ok_name == "btn_mission_success_ok" else self._inspect(ok_name, frame, ox, oy)
+            close_x = self._inspect("btn_win_close", frame, ox, oy)
+            if not (close_x and close_x.matched):
+                canvas_rect = estimate_village_canvas_bounds(
+                    frame,
+                    stage_rect=self._get_live_cdp_stage_rect(frame),
+                )
+                x_act = detect_village_popup_close_x(
+                    frame,
+                    canvas_rect,
+                    zy1_frac=0.82,
+                    offset_x=ox,
+                    offset_y=oy,
+                )
+                if x_act is not None:
+                    close_x = MatchResult(
+                        name="btn_win_close",
+                        matched=True,
+                        score=0.95,
+                        box=x_act.box,
+                        center=x_act.click_point,
+                        reason="mission_success_close_x_vision",
+                    )
+            ok_candidates: list[tuple[str, MatchResult | None]] = [
+                ("btn_win_close", close_x),
+                ("btn_mission_success_ok", suc_ok_direct),
+                ("btn_mission_victory_ok", None),
+                ("btn_level_up_ok", None),
+            ]
+            for ok_name, pre_match in ok_candidates:
+                ok_btn = pre_match if pre_match is not None else self._inspect(ok_name, frame, ox, oy)
                 if ok_btn and ok_btn.matched:
                     self._reset_battle_state()
                     self._reset_minigame_solvers()
@@ -7364,7 +7613,7 @@ class BossMissionRunner:
                     self._recent_playbook_steps.clear()
                     self._reset_recruit_state()
                     desc_txt = (
-                        "tutup popup Share with teammates / akhir misi (tanda silang X)"
+                        "tutup popup Share with teammates / akhir misi (tombol X bulat merah)"
                         if ok_name == "btn_win_close"
                         else "centang hijau 'Mission Success!'"
                     )
@@ -7428,53 +7677,59 @@ class BossMissionRunner:
             if share_close_out is not None:
                 return share_close_out
 
-        if is_grade_a_flow:
-            vic_banner = self._inspect("mission_victory_banner", frame, ox, oy)
-            if vic_banner and vic_banner.matched:
-                self.unknown_since = None
-                if self.last_nav_click_name == "btn_mission_victory_ok" and (now - self.last_nav_click_at) < 0.16:
-                    self.inputs.sleep(self.config.poll_interval_seconds)
-                    return StepOutcome(action="debounce_nav")
-                for ok_name in ("btn_mission_victory_ok", "btn_mission_confirm_ok", "btn_level_up_ok"):
-                    ok_btn = self._inspect(ok_name, frame, ox, oy)
-                    if ok_btn and ok_btn.matched:
-                        self._reset_battle_state()
-                        pt = self._perform_click(ok_btn, "centang hijau kotak Victory!")
-                        self.last_nav_click_name = "btn_mission_victory_ok"
-                        self.last_nav_click_at = self.clock()
-                        self.inputs.sleep(self.config.post_action_wait_seconds)
-                        return StepOutcome(
-                            action="click_mission_victory_ok",
-                            clicked_template=ok_name,
-                            click_point=pt,
-                        )
-            if self._effective_mission_mode() == "save_the_temple" and (self.in_battle or self.left_main_menu):
-                atk_g = self._inspect("btn_attack", frame, ox, oy)
-                chg_g = self._inspect("btn_charge", frame, ox, oy)
-                nxt_g = self._inspect("btn_mission_next_page", frame, ox, oy)
-                if not ((atk_g and atk_g.matched) or (chg_g and chg_g.matched) or (nxt_g and nxt_g.matched)):
-                    fail_ok_pt = detect_target_mission_fail_ok(
-                        frame,
-                        stage_rect=self._get_stage_rect(frame),
-                        offset_x=ox,
-                        offset_y=oy,
+        # 1c-3. Battle 'Victory!' scroll modal (always handled regardless of mission_mode)
+        vic_banner = self._inspect("mission_victory_banner", frame, ox, oy)
+        if vic_banner and vic_banner.matched:
+            self.unknown_since = None
+            if self.last_nav_click_name == "btn_mission_victory_ok" and (now - self.last_nav_click_at) < 0.16:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="debounce_nav")
+            for ok_name in (
+                "btn_mission_victory_ok",
+                "btn_recruit_error_ok",
+                "btn_mission_confirm_ok",
+                "btn_level_up_ok",
+            ):
+                ok_btn = self._inspect(ok_name, frame, ox, oy)
+                if ok_btn and ok_btn.matched:
+                    self._reset_battle_state()
+                    pt = self._perform_click(ok_btn, "centang hijau kotak Victory!")
+                    self.last_nav_click_name = "btn_mission_victory_ok"
+                    self.last_nav_click_at = self.clock()
+                    self.inputs.sleep(self.config.post_action_wait_seconds)
+                    return StepOutcome(
+                        action="click_mission_victory_ok",
+                        clicked_template=ok_name,
+                        click_point=pt,
                     )
-                    if fail_ok_pt is not None:
-                        self.unknown_since = None
-                        self._reset_battle_state()
-                        fk_target = MatchResult(
-                            name="btn_temple_fail_ok",
-                            matched=True,
-                            score=1.0,
-                            box=(fail_ok_pt[0] - 18, fail_ok_pt[1] - 10, 36, 20),
-                            center=fail_ok_pt,
-                            reason="temple_fail_ok",
-                        )
-                        pt = self._perform_click(fk_target, "tutup popup Mission Fail Save the temple! (tetap dapat EXP)", allow_self_heal=False)
-                        self.last_nav_click_name = "dismiss_temple_defeat_ok"
-                        self.last_nav_click_at = self.clock()
-                        self.inputs.sleep(self.config.post_action_wait_seconds)
-                        return StepOutcome(action="dismiss_temple_defeat_ok", clicked_template="btn_temple_fail_ok", click_point=pt)
+
+        if is_grade_a_flow and self._effective_mission_mode() == "save_the_temple" and (self.in_battle or self.left_main_menu):
+            atk_g = self._inspect("btn_attack", frame, ox, oy)
+            chg_g = self._inspect("btn_charge", frame, ox, oy)
+            nxt_g = self._inspect("btn_mission_next_page", frame, ox, oy)
+            if not ((atk_g and atk_g.matched) or (chg_g and chg_g.matched) or (nxt_g and nxt_g.matched)):
+                fail_ok_pt = detect_target_mission_fail_ok(
+                    frame,
+                    stage_rect=self._get_stage_rect(frame),
+                    offset_x=ox,
+                    offset_y=oy,
+                )
+                if fail_ok_pt is not None:
+                    self.unknown_since = None
+                    self._reset_battle_state()
+                    fk_target = MatchResult(
+                        name="btn_temple_fail_ok",
+                        matched=True,
+                        score=1.0,
+                        box=(fail_ok_pt[0] - 18, fail_ok_pt[1] - 10, 36, 20),
+                        center=fail_ok_pt,
+                        reason="temple_fail_ok",
+                    )
+                    pt = self._perform_click(fk_target, "tutup popup Mission Fail Save the temple! (tetap dapat EXP)", allow_self_heal=False)
+                    self.last_nav_click_name = "dismiss_temple_defeat_ok"
+                    self.last_nav_click_at = self.clock()
+                    self.inputs.sleep(self.config.post_action_wait_seconds)
+                    return StepOutcome(action="dismiss_temple_defeat_ok", clicked_template="btn_temple_fail_ok", click_point=pt)
 
         # 1d. Fast-path story cutscene ('click anywhere to continue') before scanning all 12 combat templates
         if (

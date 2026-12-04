@@ -147,8 +147,29 @@ def pick_target_monitor(
     return primary[0] if primary else monitors[0]
 
 
-def find_browser_executable() -> Path:
-    """Locate Chrome or Edge on Windows or Linux for CDP launch."""
+def _is_electron_browser_exe(exe: Path | None) -> bool:
+    """Return True when exe looks like FlashBrowser / Electron wrapper."""
+    if exe is None:
+        return False
+    low = exe.name.lower()
+    if "flashbrowser" in low or "electron" in low:
+        return True
+    try:
+        return (exe.parent / "resources" / "app" / "browser.html").exists()
+    except OSError:
+        return False
+
+
+def find_browser_executable(custom_exe: str | Path | None = None) -> Path:
+    """Locate custom browser executable, or Chrome/Edge on Windows or Linux for CDP launch."""
+    if custom_exe is not None and str(custom_exe).strip():
+        raw_custom = os.path.expandvars(str(custom_exe).strip().strip('"'))
+        custom_path = Path(raw_custom)
+        if not custom_path.exists():
+            raise FileNotFoundError(
+                f"Executable browser kustom tidak ditemukan: {custom_path}"
+            )
+        return custom_path
     if sys.platform == "win32":
         candidates = [
             Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
@@ -342,32 +363,46 @@ def find_free_cdp_port(host: str, preferred_port: int, scan_count: int = 40) -> 
         return int(s.getsockname()[1])
 
 
+def _is_electron_shell_target(target: dict[str, Any]) -> bool:
+    """Return True for outer Electron UI shells (e.g. FlashBrowser's browser.html) hosting <webview> tabs."""
+    if target.get("type") != "page":
+        return False
+    url = str(target.get("url", "")).lower().split("?", 1)[0].split("#", 1)[0]
+    return url.startswith("file://") and url.endswith("/browser.html")
+
+
 def select_game_page_target(
     targets: list[dict[str, Any]],
     url_hint: str = "ninjasaga",
     *,
     require_hint_match: bool = False,
 ) -> dict[str, Any] | None:
-    """Prefer the Ninja Saga tab, optionally rejecting unrelated webview/app tabs."""
+    """Prefer the Ninja Saga tab (including Electron <webview> tabs), rejecting outer shells and unrelated tabs."""
     pages = [
         t
         for t in targets
-        if t.get("type") == "page" and t.get("webSocketDebuggerUrl")
+        if t.get("type") in ("page", "webview") and t.get("webSocketDebuggerUrl")
     ]
     if not pages:
         return None
+    non_shell = [t for t in pages if not _is_electron_shell_target(t)]
     hint = url_hint.lower().strip()
     if hint:
-        for t in pages:
+        for t in (non_shell or pages):
             if hint in str(t.get("url", "")).lower():
                 return t
         if require_hint_match:
             return None
-    for t in pages:
+    if not non_shell:
+        # Electron shell appeared before its <webview> tab finished spawning; let caller keep polling.
+        return None
+    has_webview = any(t.get("type") == "webview" for t in non_shell)
+    candidates = [t for t in non_shell if t.get("type") == "webview"] if has_webview else non_shell
+    for t in candidates:
         url = str(t.get("url", "")).lower()
         if not url.startswith(("devtools://", "chrome://", "edge://", "chrome-extension://")):
             return t
-    return pages[0]
+    return candidates[0]
 
 
 class CdpBrowserSession:
@@ -429,8 +464,11 @@ class CdpBrowserSession:
         self._reloaded_at: float = 0.0
         self._fast_capture_mode: bool = False
         self._launched_proc: subprocess.Popen[bytes] | None = None
+        self._launched_electron: bool = False
+        self._selected_target_type: str = "page"
         self._owns_port: bool = False
         self._auto_scrolled_startup: bool = False
+        self._scroll_generation: int = 0
         self._amf_lock = threading.Lock()
         self._amf_friends: dict[str, AmfFriendInfo] = {}
         self._amf_friend_aliases: dict[str, str] = {}
@@ -491,7 +529,11 @@ class CdpBrowserSession:
         )
         if target is None:
             if require_hint_match and targets:
-                sample_urls = [str(t.get("url", "")) for t in targets if t.get("type") == "page"][:2]
+                sample_urls = [
+                    str(t.get("url", ""))
+                    for t in targets
+                    if t.get("type") in ("page", "webview") and not _is_electron_shell_target(t)
+                ][:2]
                 logger.info(
                     "Port CDP %d dipakai aplikasi lain (%s), bukan Ninja Saga — diabaikan.",
                     probe_port,
@@ -504,6 +546,7 @@ class CdpBrowserSession:
         ws = CdpWebSocket(ws_host, ws_port, ws_path, timeout=15.0)
         self._ws = ws
         self._active_ws_url = ws_url
+        self._selected_target_type = str(target.get("type") or "page")
         self.port = probe_port
         self._last_shot_shape = None
         logger.info("Terhubung ke tab browser CDP (port %d): %s", self.port, target.get("url", ws_url))
@@ -515,8 +558,90 @@ class CdpBrowserSession:
             self._start_amf_listener(ws_url)
         return True
 
+    def _seed_electron_preferences(
+        self,
+        profile: Path,
+        win_w: int,
+        win_h: int,
+    ) -> None:
+        """Seed FlashBrowser/Electron user-preferences.json on first launch so window size & homepage fit NSHUB."""
+        pref_path = profile / "user-preferences.json"
+        if pref_path.exists():
+            return
+        try:
+            payload: dict[str, Any] = {
+                "windowBounds": {
+                    "width": int(win_w),
+                    "height": int(win_h),
+                    "isMax": bool(self.maximized),
+                }
+            }
+            if self.target_url:
+                payload["homepage"] = self.target_url
+            pref_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except OSError as exc:
+            logger.debug("Gagal menulis user-preferences.json Electron: %s", exc)
+
+    def _move_process_window_win32_locked(
+        self,
+        mon: MonitorBounds,
+        *,
+        maximized: bool,
+    ) -> bool:
+        """Move/resize the launched browser's top-level Win32 window when Browser.getWindowForTarget is unsupported."""
+        if sys.platform != "win32" or self._launched_proc is None:
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            target_pid = int(self._launched_proc.pid)
+            found_hwnds: list[int] = []
+
+            enum_proc_t = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+            def _cb(hwnd: int, _lparam: int) -> bool:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if int(pid.value) == target_pid:
+                    found_hwnds.append(int(hwnd))
+                return True
+
+            user32.EnumWindows(enum_proc_t(_cb), 0)
+            if not found_hwnds:
+                return False
+            hwnd = found_hwnds[0]
+            sw_restore = 9
+            sw_maximize = 3
+            user32.ShowWindow(hwnd, sw_restore)
+            if maximized:
+                safe_x = mon.left + max(40, mon.width // 8)
+                safe_y = mon.top + max(40, mon.height // 8)
+                safe_w = min(960, max(640, mon.width // 2))
+                safe_h = min(720, max(480, mon.height // 2))
+                user32.MoveWindow(hwnd, int(safe_x), int(safe_y), int(safe_w), int(safe_h), True)
+                user32.ShowWindow(hwnd, sw_maximize)
+            else:
+                user32.MoveWindow(
+                    hwnd,
+                    int(mon.left),
+                    int(mon.top),
+                    max(800, int(mon.width)),
+                    max(600, int(mon.height)),
+                    True,
+                )
+            return True
+        except Exception as exc:
+            logger.debug("Fallback Win32 MoveWindow dilewati: %s", exc)
+            return False
+
     def _launch_browser(self, *, safe_gpu: bool = False) -> None:
         exe = self.browser_exe or find_browser_executable()
+        is_electron = _is_electron_browser_exe(exe)
+        self._launched_electron = is_electron
         mon = pick_target_monitor(self.prefer_monitor, self.monitor_index)
         # Keep window tall enough for the full Ninja Saga stage while staying inside monitor height
         win_w = min(mon.width, max(1060, mon.width))
@@ -525,6 +650,8 @@ class CdpBrowserSession:
         profile = self.profile_dir or (Path.cwd() / "browser_profile")
         profile.mkdir(parents=True, exist_ok=True)
         self.profile_dir = profile
+        if is_electron:
+            self._seed_electron_preferences(profile, win_w, win_h)
 
         if not is_tcp_port_available(self.host, self.port):
             old_port = self.port
@@ -543,8 +670,6 @@ class CdpBrowserSession:
             f"--user-data-dir={profile}",
             f"--window-position={mon.left},{mon.top}",
             f"--window-size={win_w},{win_h}",
-            "--no-first-run",
-            "--no-default-browser-check",
             "--force-device-scale-factor=1",
             "--high-dpi-support=1",
             "--disable-background-timer-throttling",
@@ -552,28 +677,32 @@ class CdpBrowserSession:
             "--disable-backgrounding-occluded-windows",
             "--disable-features=CalculateNativeWinOcclusion",
             "--disable-ipc-flooding-protection",
-            "--new-window",
         ]
+        if not is_electron:
+            cmd.extend(["--no-first-run", "--no-default-browser-check", "--new-window"])
         if not safe_gpu:
             cmd.append("--enable-gpu-rasterization")
-        if self.maximized:
+        if self.maximized and not is_electron:
             cmd.append("--start-maximized")
         if self.low_resource_browser_mode:
-            cmd.extend(
-                [
-                    "--mute-audio",
-                    "--disable-extensions",
-                    "--disable-component-update",
-                    "--disable-background-networking",
-                ]
-            )
+            cmd.append("--mute-audio")
+            if not is_electron:
+                cmd.extend(
+                    [
+                        "--disable-extensions",
+                        "--disable-component-update",
+                        "--disable-background-networking",
+                    ]
+                )
         if sys.platform != "win32":
             cmd.append("--disable-dev-shm-usage")
             if Path("/.dockerenv").exists() or os.environ.get("CHROME_NO_SANDBOX") == "1":
                 cmd.append("--no-sandbox")
-        cmd.append(self.target_url)
+        if not is_electron:
+            cmd.append(self.target_url)
         logger.info(
-            "Membuka browser khusus di monitor %s (%dx%d di %d,%d, port CDP %d)...",
+            "Membuka browser khusus (%s) di monitor %s (%dx%d di %d,%d, port CDP %d)...",
+            exe.name,
             self.prefer_monitor,
             win_w,
             win_h,
@@ -600,6 +729,22 @@ class CdpBrowserSession:
             win_info = self._call_locked("Browser.getWindowForTarget", {})
         except Exception as exc:
             logger.debug("Browser.getWindowForTarget tidak tersedia: %s", exc)
+            if self._move_process_window_win32_locked(mon, maximized=use_max):
+                self._last_shot_shape = None
+                self._raw_shot_shape = None
+                self._stage_css_width = 0.0
+                self._stage_probe_at = 0.0
+                self._norm_x = 1.0
+                self._norm_y = 1.0
+                self._invalidate_crop_cache()
+                logger.info(
+                    "Jendela browser dipindahkan via Win32 ke layar %dx%d di (%d, %d) [maximized=%s].",
+                    mon.width,
+                    mon.height,
+                    mon.left,
+                    mon.top,
+                    use_max,
+                )
             return
         wid = win_info.get("windowId")
         if wid is None:
@@ -688,68 +833,80 @@ class CdpBrowserSession:
             " const curY = window.scrollY || window.pageYOffset || 0;"
             f" if ({cond}) {{"
             "  window.scrollTo({ top: maxScroll, behavior: 'instant' });"
-            "  return { scrolled: true, maxScroll: maxScroll, ready: document.readyState };"
+            "  const newY = window.scrollY || window.pageYOffset || 0;"
+            "  return { scrolled: true, maxScroll: maxScroll, curY: newY, atBottom: newY >= maxScroll - 6, ready: document.readyState };"
             " }"
-            " return { scrolled: false, maxScroll: maxScroll, ready: document.readyState };"
+            " return { scrolled: false, maxScroll: maxScroll, curY: curY, atBottom: maxScroll > 0 && curY >= maxScroll - 6, ready: document.readyState };"
             "})()"
         )
 
-    def _schedule_startup_scroll(self) -> None:
-        if self._auto_scrolled_startup:
+    def _schedule_startup_scroll(self, *, delay_before_first: float = 0.0) -> None:
+        if self._auto_scrolled_startup and delay_before_first <= 0.0:
             return
-        try:
-            res = self._call_locked(
-                "Runtime.evaluate",
-                {"expression": self._scroll_bottom_expr(only_if_needed=False), "returnByValue": True},
-            )
-            val = res.get("result", {}).get("value") or {}
-            if isinstance(val, dict) and val.get("scrolled") and val.get("ready") == "complete":
-                self._auto_scrolled_startup = True
-                self._invalidate_crop_cache()
-                logger.info("Browser otomatis scroll ke bawah agar area game terlihat penuh.")
-                if self.low_resource_browser_mode:
-                    self.apply_browser_anti_lag(True)
-                return
-        except Exception:
-            pass
+        self._scroll_generation += 1
+        gen = self._scroll_generation
+        if delay_before_first <= 0.0:
+            try:
+                res = self._call_locked(
+                    "Runtime.evaluate",
+                    {"expression": self._scroll_bottom_expr(only_if_needed=False), "returnByValue": True},
+                )
+                val = res.get("result", {}).get("value") or {}
+                if isinstance(val, dict) and val.get("scrolled") and int(val.get("maxScroll") or 0) > 0 and val.get("ready") == "complete":
+                    self._invalidate_crop_cache()
+                    logger.info("Browser otomatis scroll ke paling bawah agar area game terlihat penuh.")
+            except Exception:
+                pass
 
         def _wait_and_scroll() -> None:
-            for _ in range(18):
-                time.sleep(0.45)
+            if delay_before_first > 0.0:
+                time.sleep(delay_before_first)
+            stable_bottom_hits = 0
+            last_max_scroll = -1
+            for _ in range(30):
+                with self._lock:
+                    if gen != self._scroll_generation or self._auto_scrolled_startup:
+                        return
                 try:
-                    with self._lock:
-                        if self._ws is None or self._auto_scrolled_startup:
-                            return
-                        res = self._call_locked(
-                            "Runtime.evaluate",
-                            {"expression": self._scroll_bottom_expr(only_if_needed=False), "returnByValue": True},
-                        )
+                    res = self.call(
+                        "Runtime.evaluate",
+                        {"expression": self._scroll_bottom_expr(only_if_needed=False), "returnByValue": True},
+                    )
                     val = res.get("result", {}).get("value") or {}
                     if isinstance(val, dict) and val.get("ready") == "complete":
+                        max_sc = int(val.get("maxScroll") or 0)
+                        at_bottom = bool(val.get("atBottom"))
                         if val.get("scrolled"):
-                            self._auto_scrolled_startup = True
                             self._invalidate_crop_cache()
-                            if self.low_resource_browser_mode:
-                                self.apply_browser_anti_lag(True)
-                            return
-                        if int(val.get("maxScroll") or 0) > 0:
-                            self._auto_scrolled_startup = True
-                            self._invalidate_crop_cache()
-                            if self.low_resource_browser_mode:
-                                self.apply_browser_anti_lag(True)
-                            return
+                            logger.info("Browser otomatis scroll ke paling bawah (maxScroll=%d).", max_sc)
+                            stable_bottom_hits = 1 if (at_bottom and max_sc == last_max_scroll) else 0
+                        elif at_bottom and max_sc > 0 and max_sc == last_max_scroll:
+                            stable_bottom_hits += 1
+                            if stable_bottom_hits >= 3:
+                                self._auto_scrolled_startup = True
+                                self._invalidate_crop_cache()
+                                if self.low_resource_browser_mode:
+                                    with self._lock:
+                                        if self._ws is not None:
+                                            self.apply_browser_anti_lag(True)
+                                return
+                        else:
+                            stable_bottom_hits = 0
+                        last_max_scroll = max_sc
                 except Exception:
-                    return
+                    # Page.reload destroys transient execution contexts; wait and keep retrying.
+                    stable_bottom_hits = 0
+                time.sleep(0.45)
 
         threading.Thread(target=_wait_and_scroll, name="BrowserStartupScroll", daemon=True).start()
 
-    def scroll_game_into_view_if_needed(self) -> bool:
+    def scroll_game_into_view_if_needed(self, *, force: bool = False) -> bool:
         """Scroll Ninja Saga /play to bottom so game canvas & bottom bar stay completely visible."""
         try:
             res = self.call(
                 "Runtime.evaluate",
                 {
-                    "expression": self._scroll_bottom_expr(only_if_needed=True),
+                    "expression": self._scroll_bottom_expr(only_if_needed=not force),
                     "returnByValue": True,
                 },
             )
@@ -818,9 +975,11 @@ class CdpBrowserSession:
             deadline = time.monotonic() + wait_seconds
             while time.monotonic() < deadline:
                 if self._connect_existing(require_hint_match=False):
-                    if self.maximized:
+                    if self._launched_electron or self._selected_target_type == "webview":
+                        self._navigate_tab_if_needed_locked()
+                    if self.maximized or self._launched_electron:
                         target_mon = pick_target_monitor(self.prefer_monitor, self.monitor_index)
-                        self._apply_monitor_bounds_locked(target_mon, maximized=True)
+                        self._apply_monitor_bounds_locked(target_mon, maximized=self.maximized)
                     self._schedule_startup_scroll()
                     return
                 if self._launched_proc is not None and self._launched_proc.poll() is not None:
@@ -1578,9 +1737,8 @@ class CdpBrowserSession:
         try:
             self.call("Page.reload", {"ignoreCache": ignore_cache})
             logger.info("Tab browser CDP berhasil di-refresh (ignore_cache=%s).", ignore_cache)
-            if self.low_resource_browser_mode:
-                self._auto_scrolled_startup = False
-                self._schedule_startup_scroll()
+            self._auto_scrolled_startup = False
+            self._schedule_startup_scroll(delay_before_first=0.85)
             return True
         except Exception as exc:
             logger.warning("Gagal me-refresh tab browser CDP: %s", exc)
@@ -1710,9 +1868,13 @@ class CdpBrowserSession:
     const st = window.getComputedStyle(el);
     return r.width > 5 && r.height > 5 && st.visibility !== 'hidden' && st.display !== 'none';
   }};
-  for (const g of document.querySelectorAll('canvas, ruffle-player, embed, object')) {{
+  for (const g of document.querySelectorAll('canvas, ruffle-player, embed, object, iframe')) {{
     const r = g.getBoundingClientRect();
-    if (r.width >= 400 && r.height >= 300 && isVis(g)) return 'in_game';
+    if (r.width >= 400 && r.height >= 300 && isVis(g)) {{
+      if (g.tagName !== 'IFRAME') return 'in_game';
+      const src = String(g.src || '').toLowerCase();
+      if (src.includes('.swf') || src.includes('cdn.ninjasaga')) return 'in_game';
+    }}
   }}
   const allInputs = Array.from(document.querySelectorAll('input')).filter(isVis);
   const pwInput = allInputs.find(el => (el.type || '').toLowerCase() === 'password');
@@ -1759,6 +1921,12 @@ class CdpBrowserSession:
         try:
             res = self.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
             val = str(res.get("result", {}).get("value") or "none")
+            if val in ("clicked_play_now", "submitted_login"):
+                with self._lock:
+                    self._auto_scrolled_startup = False
+                    self._schedule_startup_scroll(delay_before_first=1.0)
+            elif val == "in_game" and not self._auto_scrolled_startup:
+                self.scroll_game_into_view_if_needed()
             return val
         except Exception as exc:
             logger.debug("Pengecekan auto-login DOM dilewati: %s", exc)

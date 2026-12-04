@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from typing import Sequence
 
 import cv2
@@ -162,6 +163,26 @@ def match_mission_row_by_title(
     return None
 
 
+def _trim_preprocessed_for_fast_ocr(gray: np.ndarray, *, pad: int = 12, bg_val: int = 255) -> np.ndarray | None:
+    """Tightly crop around foreground ink and cap oversized dimensions so WinRT OCR stays sub-50ms."""
+    ys, xs = np.where(gray < 195)
+    if len(xs) == 0 or len(ys) == 0:
+        return None
+    y0, y1 = max(0, int(ys.min()) - 2), min(gray.shape[0], int(ys.max()) + 3)
+    x0, x1 = max(0, int(xs.min()) - 2), min(gray.shape[1], int(xs.max()) + 3)
+    tight = gray[y0:y1, x0:x1]
+    if tight.shape[0] < 6 or tight.shape[1] < 8:
+        return None
+    if tight.shape[1] > 680:
+        scale = 680.0 / float(tight.shape[1])
+        tight = cv2.resize(
+            tight,
+            (680, max(8, int(round(tight.shape[0] * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return cv2.copyMakeBorder(tight, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=bg_val)
+
+
 def preprocess_outlined_title_crop(crop_bgr: np.ndarray | None) -> np.ndarray | None:
     """Convert white-outlined or dark-on-light Ninja Saga title crops into crisp OCR-ready grayscale PNG arrays."""
     if crop_bgr is None or crop_bgr.ndim != 3:
@@ -178,13 +199,13 @@ def preprocess_outlined_title_crop(crop_bgr: np.ndarray | None) -> np.ndarray | 
         white_txt = (hsv[:, :, 2] >= 185) & (hsv[:, :, 1] <= 65)
         clean = np.where(white_txt, 0, 255).astype(np.uint8)
         clean = cv2.GaussianBlur(clean, (3, 3), 0)
-        return cv2.copyMakeBorder(clean, 18, 18, 18, 18, cv2.BORDER_CONSTANT, value=255)
+        return _trim_preprocessed_for_fast_ocr(clean, pad=14, bg_val=255)
 
     dark_frac = float((hsv_small[:, :, 2] <= 115).mean())
     if white_frac > 0.55 and dark_frac >= 0.015:
         big = cv2.resize(crop_bgr, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
         gray = cv2.cvtColor(big, cv2.COLOR_BGR2GRAY)
-        return cv2.copyMakeBorder(gray, 18, 18, 18, 18, cv2.BORDER_CONSTANT, value=255)
+        return _trim_preprocessed_for_fast_ocr(gray, pad=14, bg_val=255)
 
     return None
 
@@ -201,7 +222,22 @@ def preprocess_dark_banner_crop(crop_bgr: np.ndarray | None) -> np.ndarray | Non
     if int(gray_small.min()) > 120 or float((gray_small < 100).mean()) < 0.008:
         return None
     big = cv2.resize(gray_small, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-    return cv2.copyMakeBorder(big, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=240)
+    return _trim_preprocessed_for_fast_ocr(big, pad=14, bg_val=240)
+
+
+def preprocess_gold_banner_crop(crop_bgr: np.ndarray | None) -> np.ndarray | None:
+    """Extract orange-gold Ninja Saga banner headers (e.g. 'Mission Success!') into dark-on-light OCR grayscale."""
+    if crop_bgr is None or crop_bgr.ndim != 3 or crop_bgr.shape[0] < 16 or crop_bgr.shape[1] < 60:
+        return None
+    hsv_small = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+    gold_small = (hsv_small[:, :, 2] >= 160) & (hsv_small[:, :, 0] >= 12) & (hsv_small[:, :, 0] <= 38) & (hsv_small[:, :, 1] >= 90)
+    if float(gold_small.mean()) < 0.012:
+        return None
+    up = cv2.resize(crop_bgr, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+    hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
+    mask = ((hsv[:, :, 2] >= 160) & (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 38) & (hsv[:, :, 1] >= 90)).astype(np.uint8) * 255
+    gray = np.where(mask > 0, 20, 240).astype(np.uint8)
+    return _trim_preprocessed_for_fast_ocr(gray, pad=14, bg_val=240)
 
 
 _PS_WINRT_WORKER_SCRIPT = r"""
@@ -369,7 +405,7 @@ class _WinRtOcrWorker:
             pre = preprocess_fn(crop)
             if pre is None:
                 continue
-            ok, buf = cv2.imencode(".png", pre)
+            ok, buf = cv2.imencode(".png", pre, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
             if ok:
                 encoded_items.append((idx, base64.b64encode(buf.tobytes()).decode("ascii")))
         if not encoded_items:
@@ -490,3 +526,451 @@ def compute_confirm_modal_title_box(
     y0 = max(0, min(fh - 1, int(round(ocy - 264.0 * sc))))
     y1 = max(y0 + 1, min(fh, int(round(ocy - 222.0 * sc))))
     return (x0, y0, x1, y1)
+
+
+_UI_OCR_CACHE_LOCK = threading.Lock()
+_UI_OCR_CACHE: dict[str, tuple[float, np.ndarray, object]] = {}
+
+
+def _ui_ocr_thumb(roi: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+    return cv2.resize(gray, (24, 16), interpolation=cv2.INTER_AREA)
+
+
+def _get_cached_ui_ocr(key: str, roi: np.ndarray, ttl: float = 3.5) -> tuple[bool, object]:
+    thumb = _ui_ocr_thumb(roi)
+    now = time.monotonic()
+    with _UI_OCR_CACHE_LOCK:
+        entry = _UI_OCR_CACHE.get(key)
+        if entry is not None:
+            ts, prev_thumb, val = entry
+            if (now - ts) <= ttl and prev_thumb.shape == thumb.shape:
+                diff = float(np.mean(np.abs(thumb.astype(np.int16) - prev_thumb.astype(np.int16))))
+                if diff < 2.5:
+                    return True, val
+    return False, thumb
+
+
+def _put_cached_ui_ocr(key: str, thumb: np.ndarray, val: object) -> None:
+    with _UI_OCR_CACHE_LOCK:
+        _UI_OCR_CACHE[key] = (time.monotonic(), thumb, val)
+
+
+def detect_select_character_banner_ocr(
+    frame_bgr: np.ndarray,
+    stage_rect: tuple[int, int, int, int],
+    *,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[int, int, int, int] | None:
+    """Locate 'Select Character' banner box via WinRT OCR when Ruffle/PPAPI fonts differ."""
+    if frame_bgr.ndim != 3:
+        return None
+    fh, fw = frame_bgr.shape[:2]
+    sx0, sy0, sw, sh = (int(v) for v in stage_rect)
+    if sw < 320 or sh < 240:
+        return None
+    sc = max(0.55, min(2.2, float(sw) / 960.0))
+    rx0 = max(0, sx0 + int(round(sw * 0.08)))
+    rx1 = min(fw, sx0 + int(round(sw * 0.56)))
+    ry0 = max(0, sy0 + int(round(sh * 0.10)))
+    ry1 = min(fh, sy0 + int(round(sh * 0.25)))
+    if (rx1 - rx0) < 80 or (ry1 - ry0) < 20:
+        return None
+
+    roi = frame_bgr[ry0:ry1, rx0:rx1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    cream_mask = (hsv[:, :, 1] >= 18) & (hsv[:, :, 1] <= 110) & (hsv[:, :, 2] >= 165)
+    green_mask = (hsv[:, :, 0] >= 32) & (hsv[:, :, 0] <= 82) & (hsv[:, :, 1] >= 75)
+    if float(cream_mask.mean()) < 0.08 or float(green_mask.mean()) < 0.015:
+        return None
+
+    hit, cached = _get_cached_ui_ocr("select_char_banner", roi, ttl=1.5)
+    if hit:
+        box = cached
+        if not isinstance(box, tuple):
+            return None
+        return (box[0] + offset_x, box[1] + offset_y, box[2], box[3])
+
+    texts = ocr_title_crops_batch([roi], timeout=2.5)
+    norm = re.sub(r"[^a-z]+", " ", (texts[0] if texts else "").lower()).strip()
+    if "select" not in norm or ("char" not in norm and "character" not in norm):
+        _put_cached_ui_ocr("select_char_banner", cached, None)
+        return None
+
+    local_box = (
+        max(0, sx0 + int(round(92.0 * sc))),
+        max(0, sy0 + int(round(108.0 * sc))),
+        max(80, int(round(310.0 * sc))),
+        max(20, int(round(52.0 * sc))),
+    )
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(cream_mask.astype(np.uint8) * 255)
+    best_parch = None
+    best_area = 0
+    for idx in range(1, n_lbl):
+        cx, cy, cw, ch, area = stats[idx]
+        if cw >= int(round(140 * sc)) and ch >= int(round(18 * sc)) and area > best_area:
+            best_area = int(area)
+            best_parch = (rx0 + int(cx), ry0 + int(cy), int(cw), int(ch))
+    if best_parch is not None:
+        px, py, pw, ph = best_parch
+        local_box = (
+            max(0, px - int(round(10.0 * sc))),
+            max(0, py - int(round(6.0 * sc))),
+            max(80, int(round(310.0 * sc))),
+            max(20, min(int(round(60.0 * sc)), ph + int(round(12.0 * sc)))),
+        )
+    _put_cached_ui_ocr("select_char_banner", cached, local_box)
+    return (local_box[0] + offset_x, local_box[1] + offset_y, local_box[2], local_box[3])
+
+
+def detect_character_play_button_ocr(
+    frame_bgr: np.ndarray,
+    header_box: tuple[int, int, int, int],
+    *,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[int, int, int, int] | None:
+    """Locate green 'Play' button below character slots via color contour + WinRT OCR."""
+    if frame_bgr.ndim != 3:
+        return None
+    fh, fw = frame_bgr.shape[:2]
+    hx = int(header_box[0]) - (offset_x if offset_x > 0 and header_box[0] >= offset_x else 0)
+    hy = int(header_box[1]) - (offset_y if offset_y > 0 and header_box[1] >= offset_y else 0)
+    sc = max(0.55, min(2.2, float(header_box[2]) / 310.0)) if header_box[2] >= 120 else 1.0
+
+    rx0 = max(0, hx + int(round(520.0 * sc)))
+    rx1 = min(fw, hx + int(round(860.0 * sc)))
+    ry0 = max(0, hy + int(round(350.0 * sc)))
+    ry1 = min(fh, hy + int(round(530.0 * sc)))
+    if (rx1 - rx0) < 60 or (ry1 - ry0) < 24:
+        return None
+
+    roi = frame_bgr[ry0:ry1, rx0:rx1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    green_mask = ((hsv[:, :, 0] >= 36) & (hsv[:, :, 0] <= 84) & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 75)).astype(
+        np.uint8
+    ) * 255
+    kernel = np.ones((3, 5), np.uint8)
+    green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_CLOSE, kernel)
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(green_mask)
+
+    cands: list[tuple[int, int, int, int]] = []
+    for idx in range(1, n_lbl):
+        cx, cy, cw, ch, area = stats[idx]
+        if cw < int(round(75 * sc)) or ch < int(round(24 * sc)) or cw > int(round(165 * sc)):
+            continue
+        aspect = float(cw) / float(max(1, ch))
+        if 2.0 <= aspect <= 4.5 and area >= int(cw * ch * 0.50):
+            cands.append((rx0 + int(cx), ry0 + int(cy), int(cw), int(ch)))
+    if not cands:
+        return None
+
+    cands.sort(key=lambda b: (b[1], b[0]), reverse=True)
+    crops = [frame_bgr[b[1] : b[1] + b[3], b[0] : b[0] + b[2]] for b in cands[:3]]
+    texts = ocr_title_crops_batch(crops, timeout=2.5)
+    for box, txt in zip(cands[:3], texts):
+        norm = re.sub(r"[^a-z]+", "", (txt or "").lower())
+        if "play" in norm:
+            return (box[0] + offset_x, box[1] + offset_y, box[2], box[3])
+    return None
+
+
+def detect_mission_room_grade_button_ocr(
+    frame_bgr: np.ndarray,
+    stage_rect: tuple[int, int, int, int],
+    *,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[int, int, int, int] | None:
+    """Locate 'Grade A Mission' scroll button in Mission Room via white-in-blue contour + WinRT OCR."""
+    if frame_bgr.ndim != 3:
+        return None
+    fh, fw = frame_bgr.shape[:2]
+    sx0, sy0, sw, sh = (int(v) for v in stage_rect)
+    if sw < 320 or sh < 240:
+        return None
+    sc = max(0.55, min(2.2, float(sw) / 960.0))
+
+    rx0 = max(0, sx0 + int(round(sw * 0.45)))
+    rx1 = min(fw, sx0 + int(round(sw * 0.92)))
+    ry0 = max(0, sy0 + int(round(sh * 0.24)))
+    ry1 = min(fh, sy0 + int(round(sh * 0.60)))
+    if (rx1 - rx0) < 120 or (ry1 - ry0) < 40:
+        return None
+
+    roi = frame_bgr[ry0:ry1, rx0:rx1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    # Grade A scroll has strong blue ends/top around the white inner rectangle
+    blue_px = float(((hsv[:, :, 0] >= 92) & (hsv[:, :, 0] <= 128) & (hsv[:, :, 1] >= 120)).mean())
+    if blue_px < 0.025:
+        return None
+
+    hit, cached = _get_cached_ui_ocr("mission_grade_a", roi, ttl=1.2)
+    if hit:
+        box = cached
+        if not isinstance(box, tuple):
+            return None
+        return (box[0] + offset_x, box[1] + offset_y, box[2], box[3])
+
+    white_mask = ((hsv[:, :, 1] <= 45) & (hsv[:, :, 2] >= 205)).astype(np.uint8) * 255
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(white_mask)
+    cands: list[tuple[int, int, int, int]] = []
+    for idx in range(1, n_lbl):
+        cx, cy, cw, ch, area = stats[idx]
+        if cw < int(round(130 * sc)) or ch < int(round(20 * sc)) or ch > int(round(62 * sc)):
+            continue
+        aspect = float(cw) / float(max(1, ch))
+        if 4.0 <= aspect <= 12.0 and area >= int(cw * ch * 0.55):
+            # Confirm surrounding pixels on left/right have blue scroll tint
+            pad = max(6, int(round(10 * sc)))
+            lx0 = max(0, int(cx) - pad)
+            rx_end = min(roi.shape[1], int(cx + cw) + pad)
+            strip_hsv = hsv[int(cy) : int(cy + ch), lx0:rx_end]
+            has_blue = float(((strip_hsv[:, :, 0] >= 92) & (strip_hsv[:, :, 0] <= 128) & (strip_hsv[:, :, 1] >= 110)).mean())
+            if has_blue >= 0.06:
+                cands.append((rx0 + int(cx), ry0 + int(cy), int(cw), int(ch)))
+
+    if not cands:
+        _put_cached_ui_ocr("mission_grade_a", cached, None)
+        return None
+
+    cands.sort(key=lambda b: b[1])
+    crops = [frame_bgr[b[1] : b[1] + b[3], b[0] : b[0] + b[2]] for b in cands[:3]]
+    texts = ocr_dark_banner_crops_batch(crops, timeout=2.5)
+    for (wx, wy, ww, wh), txt in zip(cands[:3], texts):
+        norm = re.sub(r"[^a-z0-9]+", " ", (txt or "").lower()).strip()
+        toks = set(norm.split())
+        if "grade" in toks and "a" in toks and "b" not in toks and "c" not in toks:
+            bx = max(0, wx - int(round(25.0 * sc)))
+            by = max(0, wy - int(round(10.0 * sc)))
+            bw = min(fw - bx, ww + int(round(50.0 * sc)))
+            bh = min(fh - by, wh + int(round(20.0 * sc)))
+            local_box = (bx, by, bw, bh)
+            _put_cached_ui_ocr("mission_grade_a", cached, local_box)
+            return (bx + offset_x, by + offset_y, bw, bh)
+
+    _put_cached_ui_ocr("mission_grade_a", cached, None)
+    return None
+
+
+def detect_token_confirm_popup_ocr(
+    frame_bgr: np.ndarray,
+    stage_rect: tuple[int, int, int, int],
+) -> bool:
+    """Detect 'Are you sure to use 30 Token to fill full heart?' popup via WinRT OCR."""
+    if frame_bgr.ndim != 3:
+        return False
+    fh, fw = frame_bgr.shape[:2]
+    sx0, sy0, sw, sh = (int(v) for v in stage_rect)
+    if sw < 320 or sh < 240:
+        return False
+    rx0 = max(0, sx0 + int(round(sw * 0.18)))
+    rx1 = min(fw, sx0 + int(round(sw * 0.82)))
+    ry0 = max(0, sy0 + int(round(sh * 0.30)))
+    ry1 = min(fh, sy0 + int(round(sh * 0.56)))
+    if (rx1 - rx0) < 120 or (ry1 - ry0) < 30:
+        return False
+    roi = frame_bgr[ry0:ry1, rx0:rx1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    # Dark brown popup panel with bright white text
+    dark_brown = float(((hsv[:, :, 2] <= 115) & (hsv[:, :, 1] >= 40)).mean())
+    bright_txt = float(((hsv[:, :, 2] >= 210) & (hsv[:, :, 1] <= 45)).mean())
+    if dark_brown < 0.25 or bright_txt < 0.015:
+        return False
+    hit, cached = _get_cached_ui_ocr("token_confirm", roi, ttl=1.2)
+    if hit:
+        return bool(cached)
+    texts = ocr_title_crops_batch([roi], timeout=2.5)
+    norm = re.sub(r"[^a-z0-9]+", " ", (texts[0] if texts else "").lower()).strip()
+    ok = ("30" in norm and "token" in norm) and ("heart" in norm or "fill" in norm)
+    _put_cached_ui_ocr("token_confirm", cached, ok)
+    return ok
+
+
+def detect_cannot_recruit_popup_ocr(
+    frame_bgr: np.ndarray,
+    stage_rect: tuple[int, int, int, int],
+) -> bool:
+    """Detect 'You cannot recruit new teammate while you are in team...' modal via Smart WinRT OCR."""
+    if frame_bgr.ndim != 3:
+        return False
+    fh, fw = frame_bgr.shape[:2]
+    sx0, sy0, sw, sh = (int(v) for v in stage_rect)
+    if sw < 320 or sh < 240:
+        return False
+    rx0 = max(0, sx0 + int(round(sw * 0.14)))
+    rx1 = min(fw, sx0 + int(round(sw * 0.86)))
+    ry0 = max(0, sy0 + int(round(sh * 0.16)))
+    ry1 = min(fh, sy0 + int(round(sh * 0.46)))
+    if (rx1 - rx0) < 140 or (ry1 - ry0) < 35:
+        return False
+    roi = frame_bgr[ry0:ry1, rx0:rx1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    # Brown wood panel with white bold notice text
+    brown_bg = float(((hsv[:, :, 0] >= 5) & (hsv[:, :, 0] <= 24) & (hsv[:, :, 1] >= 45) & (hsv[:, :, 2] <= 155)).mean())
+    bright_txt = float(((hsv[:, :, 2] >= 195) & (hsv[:, :, 1] <= 55)).mean())
+    if brown_bg < 0.30 or bright_txt < 0.015:
+        return False
+    hit, cached = _get_cached_ui_ocr("cannot_recruit", roi, ttl=3.5)
+    if hit:
+        return bool(cached)
+    texts = ocr_title_crops_batch([roi], timeout=2.5)
+    norm = re.sub(r"[^a-z0-9]+", " ", (texts[0] if texts else "").lower()).strip()
+    ok = ("cannot" in norm and "recruit" in norm) or ("in team with" in norm) or ("new teammate" in norm)
+    _put_cached_ui_ocr("cannot_recruit", cached, ok)
+    return ok
+
+
+def detect_mission_success_ocr(
+    frame_bgr: np.ndarray,
+    stage_rect: tuple[int, int, int, int],
+) -> bool:
+    """Detect 'Mission Success!' / 'Share with Teammates!' post-mission screen via Smart WinRT OCR."""
+    if frame_bgr.ndim != 3:
+        return False
+    fh, fw = frame_bgr.shape[:2]
+    sx0, sy0, sw, sh = (int(v) for v in stage_rect)
+    if sw < 320 or sh < 240:
+        return False
+
+    # Fast pre-checks: top white mission-success backdrop + bottom brown Share with Teammates panel
+    tx0 = max(0, sx0 + int(round(sw * 0.18)))
+    tx1 = min(fw, sx0 + int(round(sw * 0.82)))
+    ty0 = max(0, sy0 + int(round(sh * 0.03)))
+    ty1 = min(fh, sy0 + int(round(sh * 0.24)))
+
+    bx0 = max(0, sx0 + int(round(sw * 0.14)))
+    bx1 = min(fw, sx0 + int(round(sw * 0.86)))
+    by0 = max(0, sy0 + int(round(sh * 0.56)))
+    by1 = min(fh, sy0 + int(round(sh * 0.90)))
+    if (tx1 - tx0) < 120 or (ty1 - ty0) < 30 or (bx1 - bx0) < 120 or (by1 - by0) < 40:
+        return False
+
+    top_roi = frame_bgr[ty0:ty1, tx0:tx1]
+    bot_roi = frame_bgr[by0:by1, bx0:bx1]
+
+    top_hsv = cv2.cvtColor(top_roi, cv2.COLOR_BGR2HSV)
+    top_white = float(((top_hsv[:, :, 1] <= 35) & (top_hsv[:, :, 2] >= 225)).mean())
+    top_gold = float(
+        ((top_hsv[:, :, 0] >= 12) & (top_hsv[:, :, 0] <= 38) & (top_hsv[:, :, 1] >= 90) & (top_hsv[:, :, 2] >= 160)).mean()
+    )
+    bot_hsv = cv2.cvtColor(bot_roi, cv2.COLOR_BGR2HSV)
+    bot_brown = float(((bot_hsv[:, :, 0] <= 24) & (bot_hsv[:, :, 1] >= 35) & (bot_hsv[:, :, 2] <= 155)).mean())
+    bot_white = float(((bot_hsv[:, :, 2] >= 195) & (bot_hsv[:, :, 1] <= 55)).mean())
+
+    has_top_cue = top_white >= 0.30 and top_gold >= 0.015
+    has_bot_cue = bot_brown >= 0.30 and bot_white >= 0.015
+    if not (has_top_cue or has_bot_cue):
+        return False
+
+    cache_roi = top_roi if has_top_cue else bot_roi
+    hit, cached = _get_cached_ui_ocr("mission_success", cache_roi, ttl=3.5)
+    if hit:
+        return bool(cached)
+
+    ok = False
+    if has_top_cue:
+        top_texts = _GLOBAL_OCR_WORKER.recognize_batch(
+            [top_roi],
+            timeout=2.5,
+            preprocess_fn=preprocess_gold_banner_crop,
+        )
+        t_norm = re.sub(r"[^a-z]+", " ", (top_texts[0] if top_texts else "").lower()).strip()
+        if "mission" in t_norm and "success" in t_norm:
+            ok = True
+    if not ok and has_bot_cue:
+        bot_texts = ocr_title_crops_batch([bot_roi], timeout=2.5)
+        b_norm = re.sub(r"[^a-z]+", " ", (bot_texts[0] if bot_texts else "").lower()).strip()
+        if (
+            ("share" in b_norm and ("teammate" in b_norm or "wall" in b_norm or "friends" in b_norm))
+            or ("completed" in b_norm and "mission" in b_norm)
+        ):
+            ok = True
+
+    _put_cached_ui_ocr("mission_success", cached, ok)
+    return ok
+
+
+def detect_victory_modal_vision(
+    frame_bgr: np.ndarray,
+    stage_rect: tuple[int, int, int, int],
+) -> bool:
+    """Smart OCR + HSV detector for the centered battle 'Victory!' scroll modal (red header + taupe XP body)."""
+    if frame_bgr.ndim != 3:
+        return False
+    fh, fw = frame_bgr.shape[:2]
+    sx0, sy0, sw, sh = (int(v) for v in stage_rect)
+    if sw < 320 or sh < 240:
+        return False
+
+    hx0 = max(0, sx0 + int(round(sw * 0.28)))
+    hx1 = min(fw, sx0 + int(round(sw * 0.72)))
+    hy0 = max(0, sy0 + int(round(sh * 0.09)))
+    hy1 = min(fh, sy0 + int(round(sh * 0.31)))
+
+    bx0 = max(0, sx0 + int(round(sw * 0.30)))
+    bx1 = min(fw, sx0 + int(round(sw * 0.70)))
+    by0 = max(0, sy0 + int(round(sh * 0.26)))
+    by1 = min(fh, sy0 + int(round(sh * 0.85)))
+
+    xx0 = max(0, sx0 + int(round(sw * 0.32)))
+    xx1 = min(fw, sx0 + int(round(sw * 0.56)))
+    xy0 = max(0, sy0 + int(round(sh * 0.24)))
+    xy1 = min(fh, sy0 + int(round(sh * 0.56)))
+    if (hx1 - hx0) < 100 or (hy1 - hy0) < 24 or (bx1 - bx0) < 100 or (by1 - by0) < 60:
+        return False
+
+    hdr = frame_bgr[hy0:hy1, hx0:hx1]
+    hdr_hsv = cv2.cvtColor(hdr, cv2.COLOR_BGR2HSV)
+    # Red scroll header + yellow-gold Victory! lettering
+    red_hdr = float(
+        (((hdr_hsv[:, :, 0] <= 10) | (hdr_hsv[:, :, 0] >= 170)) & (hdr_hsv[:, :, 1] >= 130) & (hdr_hsv[:, :, 2] >= 75)).mean()
+    )
+    gold_txt = float(
+        ((hdr_hsv[:, :, 0] >= 15) & (hdr_hsv[:, :, 0] <= 38) & (hdr_hsv[:, :, 1] >= 110) & (hdr_hsv[:, :, 2] >= 140)).mean()
+    )
+    if red_hdr < 0.14 or gold_txt < 0.030:
+        return False
+
+    body = frame_bgr[by0:by1, bx0:bx1]
+    body_hsv = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)
+    # Warm taupe/tan inner Victory panel (Saturation up to ~115 under JPEG/PPAPI Flash)
+    taupe = float(
+        (
+            (body_hsv[:, :, 0] <= 24)
+            & (body_hsv[:, :, 1] >= 10)
+            & (body_hsv[:, :, 1] <= 120)
+            & (body_hsv[:, :, 2] >= 75)
+            & (body_hsv[:, :, 2] <= 190)
+        ).mean()
+    )
+    if taupe < 0.35:
+        return False
+
+    xp_roi = frame_bgr[xy0:xy1, xx0:xx1]
+    xp_hsv = cv2.cvtColor(xp_roi, cv2.COLOR_BGR2HSV)
+    green_xp = float(
+        ((xp_hsv[:, :, 0] >= 30) & (xp_hsv[:, :, 0] <= 85) & (xp_hsv[:, :, 1] >= 85) & (xp_hsv[:, :, 2] >= 110)).mean()
+    )
+    if green_xp < 0.008:
+        return False
+
+    hit, cached = _get_cached_ui_ocr("victory_modal", hdr, ttl=3.5)
+    if hit:
+        return bool(cached)
+
+    texts = _GLOBAL_OCR_WORKER.recognize_batch(
+        [hdr],
+        timeout=2.0,
+        preprocess_fn=preprocess_gold_banner_crop,
+    )
+    norm = re.sub(r"[^a-z]+", "", (texts[0] if texts else "").lower())
+    if "victory" in norm:
+        ok = True
+    elif not norm and red_hdr >= 0.22 and gold_txt >= 0.05 and taupe >= 0.45 and green_xp >= 0.015:
+        ok = True
+    else:
+        ok = False
+    _put_cached_ui_ocr("victory_modal", cached, ok)
+    return ok

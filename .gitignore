@@ -1,6 +1,8 @@
 .venv/
 .tools/
 browser_profile/
+browser_profile_flash/
+*.chrome_bak.json
 debug/
 recordings/
 __pycache__/
