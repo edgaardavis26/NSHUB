@@ -17,6 +17,7 @@ BUILTIN_MISSION_MODES: dict[str, str] = {
     "msn144": "assassins_plot",
     "msn214": "fierce_cats",
     "msn219": "save_the_temple",
+    "msn223": "the_legendary_weapon",
 }
 
 _GRADE_CONFIG: tuple[tuple[str, str, str], ...] = (

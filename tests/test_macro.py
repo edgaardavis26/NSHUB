@@ -12754,6 +12754,207 @@ class V21UpgradeTests(unittest.TestCase):
             self.assertIn("other.example.com", hosts)
             self.assertFalse(reset_profile_host_zoom(prof, host_hint="ninjasaga"))
 
+    def test_legendary_weapon_two_location_brown_first_and_combat_ai(self) -> None:
+        from dataclasses import replace
+        from bot.combat_slots import BattleHudSnapshot, SlotState
+        from bot.game_catalog import load_game_catalog
+        from bot.self_learning import DetectedEnemyTarget
+
+        base_dir = Path(__file__).resolve().parent.parent
+        base_cfg = load_config(base_dir / "config.json")
+        tmpls = load_templates(base_cfg, base_dir)
+        for req_t in (
+            "mission_legendary_weapon",
+            "npc_toxic_loc1",
+            "arrow_toxic_go",
+            "npc_toxic_cave_brown",
+            "npc_toxic_jounin",
+        ):
+            self.assertIn(req_t, tmpls)
+
+        # 1) cat_msn223 automatically resolves to dedicated 'the_legendary_weapon' mode
+        class SeqScreen:
+            def __init__(self, seq: list[np.ndarray]) -> None:
+                self.seq = seq
+                self.idx = 0
+
+            def grab(self, region: Any = None) -> tuple[np.ndarray, int, int]:
+                return self.seq[min(self.idx, len(self.seq) - 1)], 0, 0
+
+            def close(self) -> None:
+                pass
+
+        f_loc1 = np.full((600, 960, 3), 50, dtype=np.uint8)
+        t_l1 = tmpls["npc_toxic_loc1"]
+        f_loc1[240 : 240 + t_l1.height, 420 : 420 + t_l1.width] = t_l1.bgr
+
+        f_go = np.full((600, 960, 3), 50, dtype=np.uint8)
+        t_go = tmpls["arrow_toxic_go"]
+        f_go[260 : 260 + t_go.height, 800 : 800 + t_go.width] = t_go.bgr
+
+        f_loc2_both = np.full((600, 960, 3), 30, dtype=np.uint8)
+        t_br = tmpls["npc_toxic_cave_brown"]
+        t_jn = tmpls["npc_toxic_jounin"]
+        f_loc2_both[360 : 360 + t_br.height, 560 : 560 + t_br.width] = t_br.bgr
+        f_loc2_both[180 : 180 + t_jn.height, 730 : 730 + t_jn.width] = t_jn.bgr
+
+        f_loc2_boss = np.full((600, 960, 3), 30, dtype=np.uint8)
+        f_loc2_boss[180 : 180 + t_jn.height, 730 : 730 + t_jn.width] = t_jn.bgr
+
+        scr = SeqScreen([f_loc1, f_go, f_loc2_both, f_loc2_boss])
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        runner = BossMissionRunner(
+            replace(
+                base_cfg,
+                mission_mode="cat_msn223",
+                auto_login_enabled=False,
+                auto_recruit_friends=False,
+            ),
+            templates=tmpls,
+            screen=scr,
+            inputs=inp,
+            clock=clk,
+            dry_run=False,
+        )
+        self.assertEqual(runner._effective_mission_mode(), "the_legendary_weapon")
+
+        # Loc 1 Ninja -> Go! Right -> Loc 2 Brown FIRST -> (Combat 2 done) -> Loc 2 Jounin Boss!
+        out1 = runner.step()
+        self.assertEqual(out1.action, "click_npc_toxic_loc1")
+
+        scr.idx = 1
+        clk.advance(1.5)
+        out2 = runner.step()
+        self.assertEqual(out2.action, "click_lw_go_right")
+
+        scr.idx = 2
+        clk.advance(1.5)
+        out3 = runner.step()
+        self.assertEqual(out3.action, "click_npc_toxic_cave_brown")
+        self.assertEqual(runner._current_mission_battle_number(), 2)
+
+        # Simulate Combat 2 finishing -> marks lower brown ninja defeated
+        runner.in_battle = True
+        runner.battle_turn_count = 2
+        runner._reset_battle_state()
+        self.assertTrue(runner._lw_brown_defeated)
+
+        scr.idx = 3
+        clk.advance(1.5)
+        out4 = runner.step()
+        self.assertEqual(out4.action, "click_npc_toxic_jounin")
+        self.assertEqual(runner._current_mission_battle_number(), 3)
+
+        # 2) Combat AI: C1/C2 Attack only; C3 burst Jounin (Hell Fire -> Extreme Starfire -> Flame Ghost -> random); C3 minions Attack only!
+        cat = load_game_catalog(base_dir)
+        skills_map = cat.get("skills", {})
+
+        def _find_sid(substr: str) -> str:
+            for sid, info in skills_map.items():
+                if substr in str((info or {}).get("name", "")).lower():
+                    return str(sid)
+            return ""
+
+        sid_hell = _find_sid("hell fire")
+        sid_star = _find_sid("extreme starfire")
+        sid_ghost = _find_sid("flame ghost")
+        sid_other = _find_sid("starfire strike kick")
+        self.assertTrue(sid_hell and sid_star and sid_ghost and sid_other)
+        equipped = (sid_other, sid_ghost, sid_star, sid_hell)  # B1=other, B2=Flame Ghost, B3=Extreme Starfire, B4=Hell Fire
+
+        def _make_slot(slot_id: str, kind: str, x: int, y: int, status: str = "ready") -> SlotState:
+            return SlotState(
+                slot_id=slot_id,
+                kind=kind,
+                box=(x - 16, y - 16, 32, 32),
+                center=(x, y),
+                status=status,
+            )
+
+        def _make_hud(ready_slots: tuple[str, ...]) -> BattleHudSnapshot:
+            basics = {
+                f"B{i}": _make_slot(f"B{i}", "basic", 200 + i * 50, 500, "ready" if f"B{i}" in ready_slots else "cooldown")
+                for i in range(1, 5)
+            }
+            return BattleHudSnapshot(
+                anchor_box=(436, 358, 48, 48),
+                anchor_source="test",
+                hp_ratio=0.95,
+                cp_ratio=0.95,
+                basic_slots=basics,
+                talent_slots={},
+                ring_slots={},
+                attack_slot=_make_slot("btn_attack", "attack", 460, 382, "ready"),
+                charge_slot=_make_slot("btn_charge", "charge", 460, 437, "ready"),
+            )
+
+        e_chunin = DetectedEnemyTarget(
+            index=0, hp_ratio=0.9, bar_box=(620, 420, 120, 8), click_point=(680, 380), bar_width=120, name="Lv80 Toxic Village Chunin", est_max_hp=2400, est_cur_hp=2160
+        )
+        e_genin = DetectedEnemyTarget(
+            index=1, hp_ratio=0.8, bar_box=(760, 440, 120, 8), click_point=(820, 400), bar_width=120, name="Lv78 Toxic Village Genin", est_max_hp=2000, est_cur_hp=1600
+        )
+        e_jounin = DetectedEnemyTarget(
+            index=2, hp_ratio=1.0, bar_box=(700, 290, 120, 8), click_point=(760, 250), bar_width=120, name="Lv80 Toxic Village Jounin", est_max_hp=8500, est_cur_hp=8500
+        )
+
+        # C1 & C2 -> pure Attack even when all burst skills are ready!
+        for bnum in (1, 2):
+            c_out = runner._handle_legendary_weapon_combat_turn(
+                battle_num=bnum,
+                hud=_make_hud(("B1", "B2", "B3", "B4")),
+                _get=lambda _n: None,
+                enemies=[e_chunin, e_genin],
+                primary_enemy_hp=0.9,
+                equipped_skill_ids=equipped,
+                bloodline_skill_ids=(),
+                senjutsu_skill_ids=(),
+                effective_blocked=set(),
+            )
+            self.assertIsNotNone(c_out)
+            assert c_out is not None
+            self.assertEqual(c_out.action, "lw78_attack")
+
+        # C3 Boss Wave: exact burst priority Hell Fire (B4) -> Extreme Starfire (B3) -> Flame Ghost (B2) -> Other random (B1)!
+        expected_seq = [
+            (("B1", "B2", "B3", "B4"), "lw78_boss_B4"),  # Hell Fire first
+            (("B1", "B2", "B3"), "lw78_boss_B3"),        # Extreme Starfire second
+            (("B1", "B2"), "lw78_boss_B2"),              # Flame Ghost third
+            (("B1",), "lw78_boss_B1"),                   # Remaining other jutsu random
+        ]
+        for ready, exp_act in expected_seq:
+            b_out = runner._handle_legendary_weapon_combat_turn(
+                battle_num=3,
+                hud=_make_hud(ready),
+                _get=lambda _n: None,
+                enemies=[e_chunin, e_genin, e_jounin],
+                primary_enemy_hp=0.9,
+                equipped_skill_ids=equipped,
+                bloodline_skill_ids=(),
+                senjutsu_skill_ids=(),
+                effective_blocked=set(),
+            )
+            self.assertIsNotNone(b_out)
+            assert b_out is not None
+            self.assertEqual(b_out.action, exp_act)
+
+        # C3 after Jounin is defeated (only 2 minions left) -> switches to fast Basic Attack only!
+        m_out = runner._handle_legendary_weapon_combat_turn(
+            battle_num=3,
+            hud=_make_hud(("B1", "B2", "B3", "B4")),
+            _get=lambda _n: None,
+            enemies=[e_chunin, e_genin],
+            primary_enemy_hp=0.9,
+            equipped_skill_ids=equipped,
+            bloodline_skill_ids=(),
+            senjutsu_skill_ids=(),
+            effective_blocked=set(),
+        )
+        self.assertIsNotNone(m_out)
+        assert m_out is not None
+        self.assertEqual(m_out.action, "lw78_attack")
+
 
 if __name__ == "__main__":
     unittest.main()

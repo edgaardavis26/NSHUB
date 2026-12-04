@@ -231,7 +231,14 @@ ACTION_DEFINITIONS: dict[str, tuple[str, str, str]] = {
 SLOT_DX_FROM_ATTACK: tuple[int, ...] = (-217, -164, -111, -58, 114, 167, 221, 274)
 SLOT_DY_FROM_ATTACK: int = 35
 SLOT_DY_FROM_CHARGE: int = -21
-GRADE_A_MISSION_MODES: tuple[str, ...] = ("assassins_plot", "blacksmith_trouble", "rock_village", "fierce_cats", "save_the_temple")
+GRADE_A_MISSION_MODES: tuple[str, ...] = (
+    "assassins_plot",
+    "blacksmith_trouble",
+    "rock_village",
+    "fierce_cats",
+    "save_the_temple",
+    "the_legendary_weapon",
+)
 OTHER_TAB_MISSION_CATEGORIES: tuple[str, ...] = ("special", "daily", "tp")
 GRADE_A_FAST_NAV_NAMES: tuple[str, ...] = (
     "btn_mission_room",
@@ -245,6 +252,7 @@ GRADE_A_FAST_NAV_NAMES: tuple[str, ...] = (
     "mission_rock_village",
     "mission_fierce_cats",
     "mission_save_the_temple",
+    "mission_legendary_weapon",
 )
 _GRADE_A_ACTIVE_MISSION_NAV_NAMES: frozenset[str] = frozenset(
     {
@@ -257,6 +265,10 @@ _GRADE_A_ACTIVE_MISSION_NAV_NAMES: frozenset[str] = frozenset(
         "arrow_go_right",
         "npc_temple_white",
         "npc_temple_black",
+        "npc_toxic_loc1",
+        "arrow_toxic_go",
+        "npc_toxic_cave_brown",
+        "npc_toxic_jounin",
         "npc_cat_blue",
         "npc_cat_orange",
         "npc_battle_dog",
@@ -291,6 +303,7 @@ _CROSS_PC_NAV_TEMPLATES: frozenset[str] = frozenset(
         "mission_rock_village",
         "mission_fierce_cats",
         "mission_save_the_temple",
+        "mission_legendary_weapon",
         "mission_assassins_plot",
         "hud_cp_icon",
         "level_up_banner",
@@ -643,6 +656,13 @@ class BossMissionRunner:
         self._temple_white_engaged: bool = False
         self._temple_white_defeated: bool = False
         self._temple_white_absent_streak: int = 0
+        self._lw_go_seen_at: float = 0.0
+        self._lw_go_y: int | None = None
+        self._lw_brown_engaged: bool = False
+        self._lw_brown_defeated: bool = False
+        self._lw_brown_absent_streak: int = 0
+        self._lw_boss_engaged: bool = False
+        self._lw_jounin_defeated: bool = False
         self._run_walk_seconds: float = 0.0
         self._run_walk_started_at: float | None = None
         self._run_combat_seconds: float = 0.0
@@ -780,19 +800,33 @@ class BossMissionRunner:
         self._reset_temple_state()
 
     def _reset_temple_state(self) -> None:
-        """Reset multi-location Save the temple! transition & White-First tracking state."""
+        """Reset multi-location Save the temple! & The Legendary Weapon tracking state."""
         self._temple_go_seen_at = 0.0
         self._temple_go_y = None
         self._temple_white_engaged = False
         self._temple_white_defeated = False
         self._temple_white_absent_streak = 0
+        self._lw_go_seen_at = 0.0
+        self._lw_go_y = None
+        self._lw_brown_engaged = False
+        self._lw_brown_defeated = False
+        self._lw_brown_absent_streak = 0
+        self._lw_boss_engaged = False
+        self._lw_jounin_defeated = False
 
     def _current_mission_battle_number(self) -> int:
         """Return 1-based combat/wave number within the current mission run (1, 2, 3...)."""
-        if self._effective_mission_mode() == "save_the_temple":
+        eff_mode = self._effective_mission_mode()
+        if eff_mode == "save_the_temple":
             if self._temple_white_defeated or self.last_nav_click_name == "npc_temple_black":
                 return 3
             if self._temple_white_engaged or self.last_nav_click_name == "npc_temple_white":
+                return 2
+            return max(1, min(2, int(self._run_wave_count) or 1))
+        if eff_mode == "the_legendary_weapon":
+            if self._lw_boss_engaged or self._lw_brown_defeated or self.last_nav_click_name == "npc_toxic_jounin":
+                return 3
+            if self._lw_brown_engaged or self.last_nav_click_name == "npc_toxic_cave_brown":
                 return 2
             return max(1, min(2, int(self._run_wave_count) or 1))
         return max(1, int(self._run_wave_count) or 1)
@@ -803,6 +837,8 @@ class BossMissionRunner:
             return self.daily_chain.current_stage()
         if mode == "cat_msn219":
             return "save_the_temple"
+        if mode == "cat_msn223":
+            return "the_legendary_weapon"
         return mode
 
     def _advance_full_daily_chain(self, stage_reason: str) -> bool:
@@ -1807,6 +1843,17 @@ class BossMissionRunner:
         ):
             self._temple_white_defeated = True
             self._temple_white_engaged = False
+        if (
+            self.in_battle
+            and self._lw_brown_engaged
+            and (
+                self.battle_turn_count >= 1
+                or (self.battle_started_at is not None and (self.clock() - self.battle_started_at) >= 1.5)
+            )
+        ):
+            self._lw_brown_defeated = True
+            self._lw_brown_engaged = False
+        self._lw_jounin_defeated = False
         if self.in_battle and self.battle_started_at is not None:
             self._run_combat_seconds += max(0.0, self.clock() - self.battle_started_at)
         if self.in_battle and self.battle_turn_count > 0:
@@ -2818,8 +2865,10 @@ class BossMissionRunner:
                 )
 
         # Always collect enemy telemetry, AMF loadout, and HUD stats so Auto-Learn works in EVERY mode!
+        is_lw_mode = self._effective_mission_mode() == "the_legendary_weapon"
+        lw_battle_num = self._current_mission_battle_number() if is_lw_mode else 0
         need_enemy_ocr = (
-            self.config.combat_skill_mode == "smart_ai"
+            (self.config.combat_skill_mode == "smart_ai" or (is_lw_mode and lw_battle_num >= 3))
             and not self.config.manual_attack_override
         )
         enemies = self._detect_enriched_enemies(frame, ox, oy, allow_ocr=need_enemy_ocr)
@@ -2851,6 +2900,11 @@ class BossMissionRunner:
         if hud is not None:
             self._last_battle_cp_ratio = hud.cp_ratio
             self.brain.observe_turn_hud(hud, max(1, self.battle_turn_count), enemy_hp_ratio=primary_enemy_hp)
+
+        if is_lw_mode and not self.config.manual_attack_override and lw_battle_num < 3:
+            # Combat 1 & 2 (Toxic Village Chunin & Genin): skip Offense Class buff & all CP skills -> pure Basic Attack!
+            early_attack_only = True
+            effective_priority = ("attack", "charge")
 
         if (
             not self.config.manual_attack_override
@@ -2917,6 +2971,24 @@ class BossMissionRunner:
                 last_cast_t = self._battle_slot_last_cast_turn.get(slot_key)
                 if last_cast_t is not None and (cur_turn_num - last_cast_t) < min_cd:
                     effective_blocked.add(slot_key)
+
+        # Dedicated High-ROI Combat AI for Grade A Lv 78 'The Legendary Weapon':
+        # - Combat 1 & 2 (Toxic Village Chunin/Genin): fast Basic Attack only (zero CP/animation waste)
+        # - Combat 3 (Toxic Village Jounin + 2 minions): burst Jounin with Hell Fire -> Extreme Starfire -> Flame Ghost -> random ready jutsu; Basic Attack only for remaining 2 minions!
+        if is_lw_mode and not self.config.manual_attack_override:
+            lw_out = self._handle_legendary_weapon_combat_turn(
+                battle_num=lw_battle_num,
+                hud=hud,
+                _get=_get,
+                enemies=enemies,
+                primary_enemy_hp=primary_enemy_hp,
+                equipped_skill_ids=equipped_skill_ids,
+                bloodline_skill_ids=bloodline_skill_ids,
+                senjutsu_skill_ids=senjutsu_skill_ids,
+                effective_blocked=effective_blocked,
+            )
+            if lw_out is not None:
+                return lw_out
 
         # Smart AI Combat Engine (Evaluates HP, CP, Cooldown, Damage, Effect, ML & Multi-Enemy Target)
         if (
@@ -3770,6 +3842,11 @@ class BossMissionRunner:
                 actor_res = self._inspect(actor_tmpl, frame, ox, oy, allow_scale_probe=False)
                 if actor_res and actor_res.matched:
                     return False
+        if not combat_btn_visible and self._effective_mission_mode() == "the_legendary_weapon":
+            for actor_tmpl in ("npc_toxic_cave_brown", "npc_toxic_jounin", "npc_toxic_loc1", "arrow_toxic_go", "arrow_go_right"):
+                actor_res = self._inspect(actor_tmpl, frame, ox, oy, allow_scale_probe=False)
+                if actor_res and actor_res.matched:
+                    return False
         enemies = detect_battle_enemies_with_hp(frame, offset_x=ox, offset_y=oy)
         if not enemies:
             return False
@@ -4075,6 +4152,339 @@ class BossMissionRunner:
                 return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
 
         # Fallback only if NO map NPC / Go! arrow matched: detect battle transition during attack animations
+        if not recent_post_battle_ok and self._has_active_battle_enemy_hud(frame, ox, oy):
+            self._mark_in_battle(now)
+            return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
+
+        return None
+
+    def _find_legendary_weapon_jounin_target(
+        self,
+        enemies: Sequence[DetectedEnemyTarget],
+    ) -> DetectedEnemyTarget | None:
+        """Identify the Toxic Village Jounin boss among alive Combat 3 enemies, or None if only minions remain."""
+        if not enemies:
+            return None
+        # 1. Exact OCR / hint name match ('Toxic Village Jounin')
+        for e in enemies:
+            low_name = str(e.name or "").lower()
+            if "jounin" in low_name or "jonin" in low_name:
+                self._lw_jounin_defeated = False
+                return e
+
+        # 2. If all visible enemy names clearly read as Chunin/Genin (no Jounin), Jounin is defeated!
+        named_minions = [
+            e for e in enemies
+            if ("chunin" in str(e.name or "").lower() or "genin" in str(e.name or "").lower())
+        ]
+        if named_minions and len(named_minions) == len(enemies):
+            self._lw_jounin_defeated = True
+            return None
+
+        # 3. Structural fallback when OCR didn't read names cleanly:
+        #    - 3 enemies alive => Boss is guaranteed alive (pick highest est_max_hp / est_cur_hp, or top-most slot)
+        #    - 1-2 enemies alive => Boss only if not yet confirmed defeated AND clearly high max HP (>= 4800 or >= 1.45x other)
+        if len(enemies) >= 3:
+            self._lw_jounin_defeated = False
+            return max(
+                enemies,
+                key=lambda e: (
+                    int(e.est_max_hp or 0),
+                    int(e.est_cur_hp or 0),
+                    round(float(e.hp_ratio or 0.0), 3),
+                    -int(e.click_point[1]),
+                ),
+            )
+        if self._lw_jounin_defeated:
+            return None
+        max_hps = [int(e.est_max_hp or 0) for e in enemies]
+        top_hp = max(max_hps) if max_hps else 0
+        min_hp = min(max_hps) if max_hps else 0
+        if top_hp >= 4800 or (len(enemies) == 2 and min_hp > 0 and top_hp >= int(min_hp * 1.45)):
+            return max(enemies, key=lambda e: (int(e.est_max_hp or 0), int(e.est_cur_hp or 0)))
+        return None
+
+    def _handle_legendary_weapon_combat_turn(
+        self,
+        *,
+        battle_num: int,
+        hud: object | None,
+        _get: Callable[[str], MatchResult | None],
+        enemies: Sequence[DetectedEnemyTarget],
+        primary_enemy_hp: float | None,
+        equipped_skill_ids: tuple[str, ...],
+        bloodline_skill_ids: tuple[str, ...],
+        senjutsu_skill_ids: tuple[str, ...],
+        effective_blocked: set[str],
+    ) -> StepOutcome | None:
+        """Ultra-fast high-ROI combat AI for Grade A Lv 78 'The Legendary Weapon'."""
+        turn_idx = max(1, self.battle_turn_count)
+
+        def _click_basic_attack(reason_txt: str, focus_enemy: DetectedEnemyTarget | None) -> StepOutcome | None:
+            if focus_enemy is not None and len(enemies) >= 2:
+                self._click_ai_enemy_target(focus_enemy, "lowest_hp", len(enemies))
+            if hud is not None and hud.attack_slot.status == "ready" and "attack" not in effective_blocked:
+                dec = CombatDecision(
+                    action_key="attack",
+                    skill_kind="attack",
+                    slot=hud.attack_slot,
+                    reason=reason_txt,
+                )
+                self.brain.record_skill_cast(
+                    "attack",
+                    turn_idx,
+                    focus_enemy.hp_ratio if focus_enemy is not None else primary_enemy_hp,
+                    hud.cp_ratio,
+                )
+                return self._execute_hud_decision(
+                    dec,
+                    action_prefix="lw78",
+                    log_label=reason_txt,
+                )
+            atk_res = _get("btn_attack")
+            if atk_res and atk_res.matched and "attack" not in effective_blocked:
+                pt = self._perform_click(atk_res, reason_txt)
+                self.action_taken_this_turn = True
+                self.last_turn_action_kind = "attack"
+                self.last_turn_action_at = self.clock()
+                self.last_battle_activity_at = self.last_turn_action_at
+                self.inputs.sleep(self.config.post_action_wait_seconds * 0.6)
+                return StepOutcome(action="lw78_attack", clicked_template="btn_attack", click_point=pt)
+            return None
+
+        # Combat 1 & 2 (Toxic Village Chunin & Genin): pure fast Basic Attack (zero CP / animation waste!)
+        if battle_num < 3:
+            target_minion = (
+                choose_ai_enemy_target(list(enemies), strategy="lowest_hp", prefer_finisher=True)
+                if len(enemies) >= 2
+                else (enemies[0] if enemies else None)
+            )
+            return _click_basic_attack(
+                f"Lv78 Combat {battle_num} (Chunin/Genin darah tipis -> Attack biasa cepat)",
+                target_minion,
+            )
+
+        # Combat 3: Check if Toxic Village Jounin boss is still alive!
+        jounin = self._find_legendary_weapon_jounin_target(enemies)
+        if jounin is None:
+            # Only the 2 low-HP minions remain -> fast Basic Attack!
+            target_minion = (
+                choose_ai_enemy_target(list(enemies), strategy="lowest_hp", prefer_finisher=True)
+                if len(enemies) >= 2
+                else (enemies[0] if enemies else None)
+            )
+            return _click_basic_attack(
+                "Lv78 Combat 3 (Jounin tumbang, 2 sisa darah tipis -> Attack biasa cepat)",
+                target_minion,
+            )
+
+        # Toxic Village Jounin is ALIVE -> lock target onto Jounin and burst:
+        # Priority: Hell Fire -> Extreme Starfire -> Flame Ghost -> random other ready jutsu -> fallback Attack!
+        if len(enemies) >= 2:
+            self._click_ai_enemy_target(jounin, "highest_hp", len(enemies))
+
+        if hud is not None and not self.restriction_seen_this_turn:
+            priority_queries = ("hell fire", "extreme starfire", "flame ghost")
+            priority_slot_keys: list[tuple[str, str]] = []
+            for q in priority_queries:
+                b_idx = resolve_skill_name_to_slot(q, equipped_skill_ids, self.base_dir)
+                if b_idx is not None:
+                    b_key = f"B{b_idx}"
+                    if b_key in hud.basic_slots and b_key not in effective_blocked:
+                        st = hud.basic_slots[b_key]
+                        if st.status == "ready":
+                            priority_slot_keys.append((b_key, q))
+                            continue
+                t_idx = resolve_talent_name_to_slot(q, bloodline_skill_ids, senjutsu_skill_ids, self.base_dir)
+                if t_idx is not None:
+                    t_key = f"T{t_idx}"
+                    if t_key in hud.talent_slots and t_key not in effective_blocked:
+                        st_t = hud.talent_slots[t_key]
+                        if st_t.status == "ready":
+                            priority_slot_keys.append((t_key, q))
+
+            chosen_key: str | None = None
+            chosen_slot = None
+            chosen_kind = "basic"
+            chosen_label = ""
+            if priority_slot_keys:
+                chosen_key, q_label = priority_slot_keys[0]
+                if chosen_key.startswith("B"):
+                    chosen_slot = hud.basic_slots[chosen_key]
+                    chosen_kind = "basic"
+                else:
+                    chosen_slot = hud.talent_slots[chosen_key]
+                    chosen_kind = "talent"
+                chosen_label = f"Lv78 Boss Jounin -> Burst '{q_label.title()}' [{chosen_key}]"
+            else:
+                # Random among remaining ready basic jutsu (then ready talents if basics are on CD)
+                other_basic = [
+                    (k, s)
+                    for k, s in hud.basic_slots.items()
+                    if s.status == "ready" and k not in effective_blocked
+                ]
+                if other_basic:
+                    chosen_key, chosen_slot = self.rng.choice(other_basic)
+                    chosen_kind = "basic"
+                    chosen_label = f"Lv78 Boss Jounin -> Jutsu lain acak [{chosen_key}]"
+                else:
+                    other_talent = [
+                        (k, s)
+                        for k, s in hud.talent_slots.items()
+                        if s.status == "ready" and k not in effective_blocked
+                    ]
+                    if other_talent:
+                        chosen_key, chosen_slot = self.rng.choice(other_talent)
+                        chosen_kind = "talent"
+                        chosen_label = f"Lv78 Boss Jounin -> Talent lain acak [{chosen_key}]"
+
+            if chosen_key is not None and chosen_slot is not None:
+                dec = CombatDecision(
+                    action_key=chosen_key,
+                    skill_kind=chosen_kind,
+                    slot=chosen_slot,
+                    reason=chosen_label,
+                )
+                self._battle_slot_last_cast_turn[chosen_key] = turn_idx
+                self.brain.record_skill_cast(
+                    chosen_key,
+                    turn_idx,
+                    jounin.hp_ratio,
+                    hud.cp_ratio,
+                )
+                return self._execute_hud_decision(
+                    dec,
+                    action_prefix="lw78_boss",
+                    log_label=chosen_label,
+                )
+
+        # Fallback if restricted / all skills on CD / low CP -> Basic Attack on Jounin
+        return _click_basic_attack("Lv78 Boss Jounin (skill CD/CP habis -> Attack biasa)", jounin)
+
+    def _handle_legendary_weapon_map(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Ultra-fast 2-location state machine for Grade A Lv 78 'The Legendary Weapon'.
+
+        Flow: Loc1 Ninja -> Go! Right -> Loc2 Lower Brown Ninja FIRST -> Loc2 Upper Jounin Boss.
+        """
+        if self.in_battle:
+            return None
+        recent_post_battle_ok = (
+            self.last_nav_click_name in ("btn_mission_victory_ok", "btn_mission_success_ok")
+            and (now - self.last_nav_click_at) < 0.85
+        )
+
+        # Priority 1: Location 2 Lower Brown Ninja MUST ALWAYS be engaged before Upper Jounin Boss
+        brown_res = self._inspect("npc_toxic_cave_brown", frame, ox, oy)
+        if brown_res and brown_res.matched:
+            self._lw_brown_absent_streak = 0
+            self._lw_go_seen_at = 0.0
+            self._lw_brown_engaged = True
+            self._lw_boss_engaged = False
+            brown_out = self._handle_forest_walk_right(
+                now,
+                frame,
+                ox,
+                oy,
+                "npc_toxic_cave_brown",
+                "jalan mendekati musuh baju coklat bawah dulu (WAJIB - The Legendary Weapon)",
+                "click_npc_toxic_cave_brown",
+            )
+            if brown_out is not None:
+                return brown_out
+            if self.in_battle:
+                return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
+
+        # Priority 2: Location 1 Canyon Ninja (Combat 1)
+        loc1_out = self._handle_forest_walk_right(
+            now,
+            frame,
+            ox,
+            oy,
+            "npc_toxic_loc1",
+            "jalan mendekati musuh lokasi 1 (The Legendary Weapon)",
+            "click_npc_toxic_loc1",
+        )
+        if loc1_out is not None:
+            self._lw_go_seen_at = 0.0
+            return loc1_out
+        if self.in_battle:
+            return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
+
+        jounin_res = self._inspect("npc_toxic_jounin", frame, ox, oy)
+
+        # Priority 3: Blinking orange 'Go!' arrow -> walk immediately to right edge to enter Location 2 cave
+        go_res = self._inspect("arrow_toxic_go", frame, ox, oy)
+        if not (go_res and go_res.matched):
+            go_res = self._inspect("arrow_go_right", frame, ox, oy)
+        if go_res and go_res.matched and go_res.center is not None:
+            self._lw_go_seen_at = now
+            self._lw_go_y = go_res.center[1]
+        go_active = (
+            not (jounin_res and jounin_res.matched)
+            and (
+                bool(go_res and go_res.matched)
+                or (self._lw_go_seen_at > 0.0 and (now - self._lw_go_seen_at) < 5.5)
+            )
+        )
+        if go_active:
+            self.unknown_since = None
+            if self.last_nav_click_name == "arrow_toxic_go" and (now - self.last_nav_click_at) < 0.16:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="debounce_nav")
+            sx0, sy0, sw, sh = self._get_stage_rect(frame)
+            walk_x = ox + sx0 + int(round(sw * 0.96))
+            raw_y = self._lw_go_y if self._lw_go_y is not None else (oy + sy0 + int(round(sh * 0.48)))
+            walk_y = max(oy + sy0 + int(round(sh * 0.28)), min(oy + sy0 + int(round(sh * 0.72)), raw_y))
+            go_target = MatchResult(
+                name="arrow_toxic_go",
+                matched=True,
+                score=float(go_res.score) if (go_res and go_res.matched) else 1.0,
+                box=(walk_x - 14, walk_y - 14, 28, 28),
+                center=(walk_x, walk_y),
+                reason="legendary_weapon_go_right",
+            )
+            pt = self._perform_click(
+                go_target,
+                "ikuti panah Go! ke kanan menuju gua lokasi 2 (The Legendary Weapon)",
+                unhover=True,
+                allow_self_heal=False,
+            )
+            self._note_walk_activity(now)
+            self.last_nav_click_name = "arrow_toxic_go"
+            self.last_nav_click_at = self.clock()
+            self.inputs.sleep(self.config.post_action_wait_seconds)
+            return StepOutcome(action="click_lw_go_right", clicked_template="arrow_toxic_go", click_point=pt)
+
+        # Priority 4: Location 2 Upper Toxic Village Jounin Boss (ONLY after Lower Brown Ninja is defeated or absent >= 3 frames)
+        if jounin_res and jounin_res.matched:
+            self._lw_go_seen_at = 0.0
+            if not self._lw_brown_defeated:
+                self._lw_brown_absent_streak += 1
+                if self._lw_brown_absent_streak < 3:
+                    self.unknown_since = None
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="wait_lw_brown_check")
+            self._lw_boss_engaged = True
+            jounin_out = self._handle_forest_walk_right(
+                now,
+                frame,
+                ox,
+                oy,
+                "npc_toxic_jounin",
+                "jalan mendekati bos Toxic Village Jounin di atas (The Legendary Weapon)",
+                "click_npc_toxic_jounin",
+            )
+            if jounin_out is not None:
+                return jounin_out
+            if self.in_battle:
+                return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
+
         if not recent_post_battle_ok and self._has_active_battle_enemy_hud(frame, ox, oy):
             self._mark_in_battle(now)
             return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
@@ -4388,7 +4798,7 @@ class BossMissionRunner:
         if not (cont and cont.matched):
             return None
         self.unknown_since = None
-        fast_story = self._effective_mission_mode() in ("blacksmith_trouble", "rock_village", "fierce_cats", "save_the_temple")
+        fast_story = self._effective_mission_mode() in ("blacksmith_trouble", "rock_village", "fierce_cats", "save_the_temple", "the_legendary_weapon")
         cont_debounce = 0.015 if fast_story else 0.03
         if self.last_nav_click_name == "banner_click_continue" and (now - self.last_nav_click_at) < cont_debounce:
             self.inputs.sleep(self.config.poll_interval_seconds)
@@ -4506,6 +4916,7 @@ class BossMissionRunner:
             "rock_village": "mission_rock_village",
             "fierce_cats": "mission_fierce_cats",
             "save_the_temple": "mission_save_the_temple",
+            "the_legendary_weapon": "mission_legendary_weapon",
             "blacksmith_trouble": "mission_blacksmith_trouble",
         }
         target_row_tmpl = row_tmpl_map.get(eff_mode)
@@ -4536,6 +4947,7 @@ class BossMissionRunner:
             "rock_village": ("mulai misi 'Request from the Rock Village' (centang hijau)", "confirm_rock_village"),
             "fierce_cats": ("mulai misi 'Fierce Cats Gone Wild' (centang hijau)", "confirm_fierce_cats"),
             "save_the_temple": ("mulai misi 'Save the temple!' (centang hijau)", "confirm_save_the_temple"),
+            "the_legendary_weapon": ("mulai misi 'The Legendary Weapon' (centang hijau)", "confirm_the_legendary_weapon"),
             "assassins_plot": ("mulai misi 'The Assassins' Plot' (centang hijau)", "confirm_assassins_plot"),
         }
         c_spec = self._active_custom_mission()
@@ -4552,6 +4964,7 @@ class BossMissionRunner:
             "rock_village": "Request from the Rock Village",
             "fierce_cats": "Fierce Cats Gone Wild",
             "save_the_temple": "Save the temple!",
+            "the_legendary_weapon": "The Legendary Weapon",
             "assassins_plot": "The Assassins' Plot",
         }
         expected_confirm_title = (
@@ -4646,6 +5059,7 @@ class BossMissionRunner:
             "rock_village": ("mission_rock_village", "pilih misi 'Request from the Rock Village'", "select_rock_village"),
             "fierce_cats": ("mission_fierce_cats", "pilih misi 'Fierce Cats Gone Wild'", "select_fierce_cats"),
             "save_the_temple": ("mission_save_the_temple", "pilih misi 'Save the temple!'", "select_save_the_temple"),
+            "the_legendary_weapon": ("mission_legendary_weapon", "pilih misi 'The Legendary Weapon'", "select_the_legendary_weapon"),
             "assassins_plot": ("mission_assassins_plot", "pilih misi 'The Assassins' Plot'", "select_assassins_plot"),
         }
         builtin_titles = {
@@ -4653,6 +5067,7 @@ class BossMissionRunner:
             "rock_village": "Request from the Rock Village",
             "fierce_cats": "Fierce Cats Gone Wild",
             "save_the_temple": "Save the temple!",
+            "the_legendary_weapon": "The Legendary Weapon",
             "assassins_plot": "The Assassins' Plot",
         }
         if eff_mode not in target_mission_map:
@@ -4705,6 +5120,7 @@ class BossMissionRunner:
             "fierce_cats": 3,
             "assassins_plot": 4,
             "save_the_temple": 4,
+            "the_legendary_weapon": 6,
         }
         min_ocr_flips = builtin_target_flips.get(eff_mode, 0)
         allow_ocr_here = (self._custom_page_flips >= min_ocr_flips) or (self.last_nav_click_name is None)
@@ -4871,6 +5287,7 @@ class BossMissionRunner:
                 "mission_rock_village",
                 "mission_fierce_cats",
                 "mission_save_the_temple",
+                "mission_legendary_weapon",
             )
             or str(self.last_nav_click_name or "").startswith("select_")
         ):
@@ -7270,6 +7687,8 @@ class BossMissionRunner:
                     return combat_fast_out
             if eff_grade_mode_fast == "save_the_temple":
                 map_fast_out = self._handle_save_the_temple_map(now, frame, ox, oy)
+            elif eff_grade_mode_fast == "the_legendary_weapon":
+                map_fast_out = self._handle_legendary_weapon_map(now, frame, ox, oy)
             elif eff_grade_mode_fast == "blacksmith_trouble":
                 map_fast_out = self._handle_forest_walk_right(
                     now,
@@ -7893,6 +8312,7 @@ class BossMissionRunner:
             is_rock_village = eff_grade_mode == "rock_village"
             is_fierce_cats = eff_grade_mode == "fierce_cats"
             is_save_the_temple = eff_grade_mode == "save_the_temple"
+            is_legendary_weapon = eff_grade_mode == "the_legendary_weapon"
 
             # 4a. Story cutscene ('click anywhere to continue') — fallback when in_battle was True
             if not checked_story_early:
@@ -7905,6 +8325,10 @@ class BossMissionRunner:
                 temple_outcome = self._handle_save_the_temple_map(now, frame, ox, oy)
                 if temple_outcome is not None:
                     return temple_outcome
+            elif is_legendary_weapon:
+                lw_outcome = self._handle_legendary_weapon_map(now, frame, ox, oy)
+                if lw_outcome is not None:
+                    return lw_outcome
             elif is_blacksmith:
                 dog_outcome = self._handle_forest_npc_group(
                     now,
@@ -8027,6 +8451,7 @@ class BossMissionRunner:
                     "mission_rock_village",
                     "mission_fierce_cats",
                     "mission_save_the_temple",
+                    "mission_legendary_weapon",
                 ):
                     if nav_name == "btn_grade_a_mission":
                         self._custom_page_flips = 0

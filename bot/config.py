@@ -770,6 +770,52 @@ TEMPLATE_CATALOG: tuple[TemplateCatalogItem, ...] = (
         default_brightness_tolerance=0.40,
         default_check_color=True,
     ),
+    # --- Grade A Mission: The Legendary Weapon (Lv 78) ---
+    TemplateCatalogItem(
+        name="mission_legendary_weapon",
+        title="D11. Misi 'The Legendary Weapon' (Halaman 7)",
+        required=False,
+        instruction="Baris misi 'The Legendary Weapon' (Lv 78, 76,840 XP) pada halaman 7/7 Grade A Mission.",
+        default_threshold=0.80,
+        default_brightness_tolerance=0.30,
+        default_check_color=False,
+    ),
+    TemplateCatalogItem(
+        name="npc_toxic_loc1",
+        title="D12. Musuh Lokasi 1 (The Legendary Weapon)",
+        required=False,
+        instruction="Ninja berkerudung hijau-gelap dual sawblade di lokasi 1 The Legendary Weapon.",
+        default_threshold=0.66,
+        default_brightness_tolerance=0.40,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="arrow_toxic_go",
+        title="D13. Panah 'Go!' Kanan (The Legendary Weapon)",
+        required=False,
+        instruction="Panah oranye berkedip 'Go!' di lokasi 1 untuk masuk ke gua lokasi 2 The Legendary Weapon.",
+        default_threshold=0.72,
+        default_brightness_tolerance=0.40,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="npc_toxic_cave_brown",
+        title="D14. Musuh Baju Coklat Bawah Lokasi 2 - WAJIB PERTAMA (The Legendary Weapon)",
+        required=False,
+        instruction="Ninja baju coklat bawah di gua lokasi 2 The Legendary Weapon (harus didekati lebih dulu).",
+        default_threshold=0.66,
+        default_brightness_tolerance=0.40,
+        default_check_color=True,
+    ),
+    TemplateCatalogItem(
+        name="npc_toxic_jounin",
+        title="D15. Bos Toxic Village Jounin Atas Lokasi 2 (The Legendary Weapon)",
+        required=False,
+        instruction="Bos Toxic Village Jounin berambut ungu tabung racun hijau di atas kanan gua lokasi 2 The Legendary Weapon.",
+        default_threshold=0.66,
+        default_brightness_tolerance=0.40,
+        default_check_color=True,
+    ),
     TemplateCatalogItem(
         name="enemy_turkey",
         title="4-alt1. Kartu Musuh Turkey (Event Thanksgiving)",
@@ -1058,6 +1104,7 @@ MISSION_MODES: tuple[str, ...] = (
     "rock_village",
     "fierce_cats",
     "save_the_temple",
+    "the_legendary_weapon",
 )
 
 MISSION_MODE_LABELS: dict[str, str] = {
@@ -1072,6 +1119,7 @@ MISSION_MODE_LABELS: dict[str, str] = {
     "rock_village": "Grade A (Lv 44) - Request from the Rock Village",
     "fierce_cats": "Grade A (Lv 60) - Fierce Cats Gone Wild",
     "save_the_temple": "Grade A (Lv 70) - Save the temple!",
+    "the_legendary_weapon": "Grade A (Lv 78) - The Legendary Weapon",
 }
 
 DAILY_TP_ROUTINE_KEYS: tuple[str, ...] = (
@@ -1624,6 +1672,8 @@ def load_config(config_path: Path) -> BotConfig:
     mission_mode = str(raw.get("mission_mode", "turkey_pumpkin"))
     if mission_mode == "cat_msn219":
         mission_mode = "save_the_temple"
+    elif mission_mode == "cat_msn223":
+        mission_mode = "the_legendary_weapon"
     if mission_mode not in MISSION_MODES and not mission_mode.startswith(("custom_", "cat_")):
         raise ValueError(f"mission_mode tidak valid: {mission_mode}")
 
@@ -1647,6 +1697,8 @@ def load_config(config_path: Path) -> BotConfig:
     auto_switch_target = str(raw.get("auto_switch_to_mission", "assassins_plot"))
     if auto_switch_target == "cat_msn219":
         auto_switch_target = "save_the_temple"
+    elif auto_switch_target == "cat_msn223":
+        auto_switch_target = "the_legendary_weapon"
     if auto_switch_target not in MISSION_MODES and not auto_switch_target.startswith(("custom_", "cat_")):
         auto_switch_target = "assassins_plot"
 

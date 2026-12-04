@@ -255,7 +255,7 @@
       "has_forest_walk": true
     },
     {
-      "key": "cat_msn223",
+      "key": "the_legendary_weapon",
       "msn_id": "msn223",
       "grade": "A",
       "category": "grade_a",
@@ -265,7 +265,7 @@
       "level": 78,
       "xp": 76840,
       "gold": 3900,
-      "builtin_mode": "",
+      "builtin_mode": "the_legendary_weapon",
       "has_forest_walk": true
     },
     {
