@@ -147,6 +147,55 @@ def pick_target_monitor(
     return primary[0] if primary else monitors[0]
 
 
+def reset_profile_host_zoom(profile_dir: Path | None, host_hint: str = "ninjasaga") -> bool:
+    """Reset any saved non-100% Chrome per-host zoom for `host_hint` in Preferences before launch."""
+    if profile_dir is None:
+        return False
+    pref_path = Path(profile_dir) / "Default" / "Preferences"
+    if not pref_path.is_file():
+        return False
+    try:
+        data = json.loads(pref_path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    partition = data.get("partition")
+    if not isinstance(partition, dict):
+        return False
+    per_host = partition.get("per_host_zoom_levels")
+    if not isinstance(per_host, dict):
+        return False
+
+    hint = str(host_hint or "ninjasaga").strip().lower()
+    changed = False
+    for _bucket_key, hosts in list(per_host.items()):
+        if not isinstance(hosts, dict):
+            continue
+        for host_name in list(hosts.keys()):
+            if not hint or hint in str(host_name).lower():
+                entry = hosts.get(host_name)
+                zval = entry.get("zoom_level") if isinstance(entry, dict) else entry
+                try:
+                    z_float = float(zval)
+                except (TypeError, ValueError):
+                    z_float = 1.0
+                if abs(z_float) > 0.01:
+                    del hosts[host_name]
+                    changed = True
+    if not changed:
+        return False
+    try:
+        tmp_path = pref_path.with_suffix(".tmp_zoom_reset")
+        tmp_path.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        tmp_path.replace(pref_path)
+        logger.info("Zoom browser tersimpan untuk '%s' otomatis di-reset kembali ke 100%%.", host_hint)
+        return True
+    except OSError as exc:
+        logger.debug("Gagal menulis reset zoom Preferences Chrome: %s", exc)
+        return False
+
+
 def find_browser_executable() -> Path:
     """Locate Chrome or Edge on Windows or Linux for CDP launch."""
     if sys.platform == "win32":
@@ -511,6 +560,30 @@ class CdpBrowserSession:
             self._call_locked("Emulation.setFocusEmulationEnabled", {"enabled": True})
         except Exception as exc:
             logger.debug("Emulation.setFocusEmulationEnabled dilewati: %s", exc)
+        try:
+            zres = self._call_locked(
+                "Runtime.evaluate",
+                {
+                    "expression": (
+                        "(() => {"
+                        " const d = document.documentElement;"
+                        " if (d && d.style && d.style.zoom) d.style.zoom = '';"
+                        " return Number(window.devicePixelRatio || 1);"
+                        "})()"
+                    ),
+                    "returnByValue": True,
+                },
+            )
+            dpr_val = float(zres.get("result", {}).get("value") or 1.0)
+            if abs(dpr_val - 1.0) > 0.04:
+                logger.warning(
+                    "Browser terdeteksi sedang ter-zoom %.0f%% (DPR=%.2f)! "
+                    "Tekan Ctrl+0 di jendela Chrome (atau tutup Chrome lalu buka ulang NSHUB) agar kembali ke 100%%.",
+                    dpr_val * 100.0,
+                    dpr_val,
+                )
+        except Exception:
+            pass
         if self.enable_amf_listener:
             self._start_amf_listener(ws_url)
         return True
@@ -525,6 +598,7 @@ class CdpBrowserSession:
         profile = self.profile_dir or (Path.cwd() / "browser_profile")
         profile.mkdir(parents=True, exist_ok=True)
         self.profile_dir = profile
+        reset_profile_host_zoom(profile, host_hint="ninjasaga")
 
         if not is_tcp_port_available(self.host, self.port):
             old_port = self.port

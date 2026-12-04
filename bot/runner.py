@@ -51,6 +51,7 @@ from bot.village_popups import (
     detect_village_popup_close_x,
     estimate_village_canvas_bounds,
 )
+from bot.weight_minigame import WeightScaleSolver, is_weight_scale_screen
 from bot.afk_guard import WindowsKeepAwake, build_overnight_digest
 from bot.autopilot import CareerAutopilot, DailyChainScheduler, FleetScheduler
 from bot.debug_bundle import export_debug_bundle as build_debug_zip_bundle
@@ -555,6 +556,7 @@ class BossMissionRunner:
         self.speed_match_solver = SpeedMatchingSolver()
         self.seal_solver = KekkaiSealSolver()
         self.target_solver = TargetMinigameSolver()
+        self.weight_solver = WeightScaleSolver()
         self._kekkai_signpost_attempts: int = 0
         self._kekkai_last_signpost_side: str | None = None
         self._kekkai_last_floor_seal_at: float = 0.0
@@ -768,6 +770,7 @@ class BossMissionRunner:
         self.speed_match_solver.reset()
         self.seal_solver.reset()
         self.target_solver.reset()
+        self.weight_solver.reset()
         self._set_target_fast_capture(False)
         self._kekkai_signpost_attempts = 0
         self._kekkai_last_signpost_side = None
@@ -6290,8 +6293,53 @@ class BossMissionRunner:
         self.inputs.sleep(max(0.01, float(act.wait_seconds)))
         return StepOutcome(action=f"card_{act.kind}")
 
+    def _handle_weight_minigame(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Pure-vision solver for Senior Ninja Tutor Stage 1-1 ('Weight' Scale minigame)."""
+        st_frame, st_ox, st_oy, _st_rect = self._slice_stage_frame(frame, ox, oy)
+        act = self.weight_solver.step(st_frame, now, offset_x=st_ox, offset_y=st_oy)
+        if act is None:
+            return None
+
+        self.unknown_since = None
+        self.left_main_menu = True
+        self.last_real_progress_at = now
+        if act.point is not None:
+            cx, cy = act.point
+            box = act.box or (cx - 40, cy - 16, 80, 32)
+            target = MatchResult(
+                name=f"weight_{act.kind}",
+                matched=True,
+                score=1.0,
+                box=(box[0] + st_ox, box[1] + st_oy, box[2], box[3]),
+                center=(cx, cy),
+                reason="weight_scale_solver",
+            )
+            pt = self._perform_click(
+                target,
+                act.description or f"Weight Scale ({act.kind})",
+                unhover=True,
+                allow_self_heal=False,
+            )
+            self.last_nav_click_name = f"weight_{act.kind}"
+            self.last_nav_click_at = self.clock()
+            self.inputs.sleep(max(0.02, float(act.wait_seconds)))
+            return StepOutcome(
+                action=f"weight_{act.kind}",
+                clicked_template=f"weight_{act.kind}",
+                click_point=pt,
+            )
+
+        self.inputs.sleep(max(0.02, float(act.wait_seconds)))
+        return StepOutcome(action=f"weight_{act.kind}")
+
     def _is_active_minigame_or_kekkai_screen(self, frame: np.ndarray) -> bool:
-        """Return True if frame displays a card/recipe scroll minigame or Kekkai Seal puzzle/map."""
+        """Return True if frame displays a card/recipe scroll minigame, Weight Scale, or Kekkai Seal puzzle/map."""
         frame_id = id(frame)
         if frame_id != self._step_frame_id:
             self._reset_step_caches(frame_id)
@@ -6305,6 +6353,7 @@ class BossMissionRunner:
             or detect_kekkai_popup_ok(st_frame) is not None
             or detect_kekkai_floor_seal(st_frame) is not None
             or is_kekkai_seals_hud_visible(st_frame)
+            or is_weight_scale_screen(st_frame)
         )
         self._step_minigame_active = active
         return active
@@ -6317,6 +6366,9 @@ class BossMissionRunner:
         "btn_mission_room",
         "btn_hunting_house",
         "btn_event_turkey",
+        "btn_exam_senior_tutor",
+        "btn_exam_stage_start",
+        "btn_weight_play",
         "btn_eudemon_garden",
         "eudemon_garden_header",
         "btn_eudemon_page_next",
@@ -6899,6 +6951,12 @@ class BossMissionRunner:
             target_fast_out = self._handle_target_minigame(now, frame, ox, oy, fast_burst=True)
             if target_fast_out is not None:
                 return target_fast_out
+
+        # 0-weight-fast. Ultra-fast active Weight Scale loop (Senior Ninja Tutor Stage 1-1)
+        if not self.in_battle and self.weight_solver.is_recently_active(now, window_seconds=8.0):
+            weight_fast_out = self._handle_weight_minigame(now, frame, ox, oy)
+            if weight_fast_out is not None:
+                return weight_fast_out
 
         if not self.dry_run and (now - self._last_debug_frame_at) >= 12.0:
             self._last_debug_frame_at = now
@@ -7487,6 +7545,12 @@ class BossMissionRunner:
             if story_outcome is not None:
                 return story_outcome
 
+        # 1e-weight. Pure-vision Senior Ninja Tutor Stage 1-1 ('Weight' Scale) — auto-active in any mode
+        if not self.in_battle:
+            weight_outcome = self._handle_weight_minigame(now, frame, ox, oy)
+            if weight_outcome is not None:
+                return weight_outcome
+
         # 1e. Pure-vision card minigames (e.g. TP Training msn170..msn174)
         if not self.in_battle and self._effective_mission_mode() not in GRADE_A_MISSION_MODES:
             card_outcome = self._handle_card_minigame(now, frame, ox, oy)
@@ -7790,6 +7854,39 @@ class BossMissionRunner:
                 walk_out = self._handle_generic_forest_walk(now, frame, ox, oy)
                 if walk_out is not None:
                     return walk_out
+        elif self._effective_mission_mode() == "senior_tutor_weight":
+            char_grid_outcome = self._handle_character_select_grid(now, frame, ox, oy)
+            if char_grid_outcome is not None:
+                return char_grid_outcome
+
+            weight_out = self._handle_weight_minigame(now, frame, ox, oy)
+            if weight_out is not None:
+                return weight_out
+
+            for nav_name, desc, action_label, debounce_sec in (
+                ("btn_weight_play", "tombol merah 'Play' intro Weight Scale", "click_weight_play", 0.75),
+                ("btn_exam_stage_start", "tombol hijau 'Start' Road to Ninja Tutor Stage 1-1", "click_exam_start", 0.75),
+                ("btn_exam_senior_tutor", "ikon 'Senior Ninja Tutor' di banner Take the exam now!", "click_exam_banner", 0.85),
+                ("btn_char_play", "tombol Play masuk desa (pilih karakter)", "click_char_play", 0.50),
+            ):
+                res = self._inspect(nav_name, frame, ox, oy)
+                if not (res and res.matched):
+                    continue
+                self.unknown_since = None
+                if self.last_nav_click_name == nav_name and (now - self.last_nav_click_at) < debounce_sec:
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="debounce_nav")
+                if nav_name == "btn_exam_senior_tutor":
+                    self.run_counted_this_cycle = False
+                    if self.current_run_started_at is None:
+                        self.current_run_started_at = now
+                if nav_name in ("btn_exam_stage_start", "btn_weight_play"):
+                    self.left_main_menu = True
+                pt = self._perform_click(res, desc, unhover=True)
+                self.last_nav_click_name = nav_name
+                self.last_nav_click_at = self.clock()
+                self.inputs.sleep(self.config.post_action_wait_seconds)
+                return StepOutcome(action=action_label, clicked_template=nav_name, click_point=pt)
         elif self._effective_mission_mode() in GRADE_A_MISSION_MODES:
             eff_grade_mode = self._effective_mission_mode()
             is_blacksmith = eff_grade_mode == "blacksmith_trouble"

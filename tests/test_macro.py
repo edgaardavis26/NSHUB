@@ -12513,6 +12513,247 @@ class V21UpgradeTests(unittest.TestCase):
                 self.assertEqual((repo_local / "shared.py").read_text(encoding="utf-8"), "VALUE = 999  # friend\n")
                 self.assertIn('"secret_local": true', (repo_local / "config.json").read_text(encoding="utf-8"))
 
+    def test_weight_scale_solver_intro_live_pyramid_and_debounce(self) -> None:
+        from PIL import Image, ImageDraw, ImageFont
+        from bot.weight_minigame import (
+            WeightScaleSolver,
+            detect_weight_intro_play,
+            detect_weight_scale_board,
+            is_weight_scale_screen,
+        )
+
+        def _draw_weapon_square(canvas: np.ndarray, x: int, y: int, sz: int, variant: int) -> None:
+            cv2.rectangle(canvas, (x, y), (x + sz - 1, y + sz - 1), (18, 18, 18), -1)
+            b1 = max(2, int(round(sz * 0.04)))
+            cv2.rectangle(canvas, (x + b1, y + b1), (x + sz - 1 - b1, y + sz - 1 - b1), (165, 115, 45), -1)
+            b2 = max(b1 + 3, int(round(sz * 0.12)))
+            cv2.rectangle(canvas, (x + b2, y + b2), (x + sz - 1 - b2, y + sz - 1 - b2), (25, 25, 25), -1)
+            b3 = b2 + 1
+            cv2.rectangle(canvas, (x + b3, y + b3), (x + sz - 1 - b3, y + sz - 1 - b3), (242, 244, 246), -1)
+            cx, cy = x + sz // 2, y + sz // 2
+            pad = max(6, int(round(sz * 0.22)))
+            if variant == 0:
+                cv2.line(canvas, (x + pad, y + pad), (x + sz - pad, y + sz - pad), (120, 75, 130), max(5, sz // 8))
+                cv2.circle(canvas, (x + pad + sz // 7, y + pad + sz // 7), max(4, sz // 7), (145, 95, 155), -1)
+            elif variant == 1:
+                cv2.line(canvas, (x + pad, y + pad), (x + sz - pad, y + sz - pad), (210, 145, 55), max(2, sz // 22))
+            elif variant == 2:
+                pts = np.array(
+                    [[x + pad, y + pad], [cx - sz // 10, cy + sz // 10], [x + sz - pad, y + sz - pad]],
+                    dtype=np.int32,
+                )
+                cv2.polylines(canvas, [pts], False, (35, 35, 95), max(3, sz // 16))
+            elif variant == 3:
+                pts = np.array(
+                    [[x + pad, y + pad], [cx - sz // 14, cy + sz // 8], [cx + sz // 6, cy + sz // 4]],
+                    dtype=np.int32,
+                )
+                cv2.polylines(canvas, [pts], False, (135, 95, 70), max(5, sz // 10))
+                cv2.line(canvas, (cx + sz // 6, cy + sz // 4), (x + sz - pad, y + sz - pad), (125, 45, 125), max(3, sz // 16))
+            else:
+                pts = np.array(
+                    [[x + pad, y + pad + 4], [cx + sz // 8, cy], [cx, cy + sz // 6], [x + pad, y + pad + sz // 4]],
+                    dtype=np.int32,
+                )
+                cv2.fillPoly(canvas, [pts], (115, 115, 115))
+                cv2.line(canvas, (cx, cy + sz // 10), (x + sz - pad, y + sz - pad), (70, 70, 70), max(2, sz // 18))
+
+        def _render_intro_frame() -> np.ndarray:
+            frame = np.full((874, 1024, 3), (62, 95, 148), dtype=np.uint8)
+            cv2.rectangle(frame, (195, 165), (845, 295), (215, 238, 250), -1)
+            for i in range(5):
+                _draw_weapon_square(frame, 266 + i * 110, 190, 75, i)
+            cv2.rectangle(frame, (224, 600), (370, 710), (140, 82, 32), -1)
+            cv2.rectangle(frame, (644, 600), (790, 710), (140, 82, 32), -1)
+            cv2.rectangle(frame, (434, 735), (597, 789), (15, 38, 200), -1)
+            cv2.putText(frame, "Play", (485, 772), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (250, 250, 250), 3, cv2.LINE_AA)
+            return frame
+
+        def _render_live_frame(
+            weights: tuple[int, int, int, int, int],
+            left_boxes_spec: list[tuple[int, int, int]],
+            right_boxes_spec: list[tuple[int, int, int]],
+        ) -> np.ndarray:
+            frame = np.full((865, 1024, 3), (38, 38, 118), dtype=np.uint8)
+            cv2.rectangle(frame, (38, 646), (986, 845), (214, 240, 252), -1)
+            leg_xs = (124, 292, 462, 627, 794)
+            for i, lx in enumerate(leg_xs):
+                _draw_weapon_square(frame, lx, 676, 113, i)
+            pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            draw = ImageDraw.Draw(pil_img)
+            try:
+                font = ImageFont.truetype(r"C:\Windows\Fonts\arial.ttf", 20)
+            except Exception:
+                font = ImageFont.load_default()
+            for lx, wkg in zip(leg_xs, weights):
+                draw.text((lx + 34, 804), f"{wkg} kg", fill=(25, 25, 25), font=font)
+            frame = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+            cv2.rectangle(frame, (180, 544), (359, 600), (22, 165, 22), -1)
+            cv2.putText(frame, "Left", (242, 582), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (250, 250, 250), 2, cv2.LINE_AA)
+            cv2.rectangle(frame, (669, 544), (849, 600), (22, 165, 22), -1)
+            cv2.putText(frame, "Right", (722, 582), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (250, 250, 250), 2, cv2.LINE_AA)
+            for px, py, var in left_boxes_spec:
+                _draw_weapon_square(frame, px, py, 68, var)
+            for px, py, var in right_boxes_spec:
+                _draw_weapon_square(frame, px, py, 68, var)
+            return frame
+
+        blank = np.full((865, 1024, 3), 40, dtype=np.uint8)
+        self.assertFalse(is_weight_scale_screen(blank))
+        self.assertIsNone(detect_weight_intro_play(blank))
+        self.assertIsNone(detect_weight_scale_board(blank))
+
+        solver = WeightScaleSolver()
+        intro = _render_intro_frame()
+        self.assertTrue(is_weight_scale_screen(intro))
+        act_intro = solver.step(intro, 10.0)
+        self.assertIsNotNone(act_intro)
+        assert act_intro is not None
+        self.assertEqual(act_intro.kind, "click_play")
+        assert act_intro.point is not None
+        self.assertTrue(434 <= act_intro.point[0] <= 597)
+        self.assertTrue(735 <= act_intro.point[1] <= 789)
+
+        r1 = _render_live_frame(
+            (19, 9, 11, 16, 17),
+            left_boxes_spec=[(166, 456, 4), (239, 456, 4), (311, 456, 2)],
+            right_boxes_spec=[(653, 457, 0), (725, 457, 3), (797, 457, 2)],
+        )
+        board1 = detect_weight_scale_board(r1)
+        self.assertIsNotNone(board1)
+        assert board1 is not None
+        self.assertEqual([it.weight_kg for it in board1.legend], [19, 9, 11, 16, 17])
+        self.assertEqual(board1.left_total, 45)
+        self.assertEqual(board1.right_total, 46)
+
+        act_r1 = solver.step(r1, 12.0)
+        self.assertIsNotNone(act_r1)
+        assert act_r1 is not None
+        self.assertEqual(act_r1.kind, "click_right")
+        self.assertEqual(act_r1.left_total, 45)
+        self.assertEqual(act_r1.right_total, 46)
+
+        act_deb = solver.step(r1, 12.35)
+        self.assertIsNotNone(act_deb)
+        assert act_deb is not None
+        self.assertEqual(act_deb.kind, "wait_next_round")
+
+        r2 = _render_live_frame(
+            (19, 9, 11, 16, 17),
+            left_boxes_spec=[
+                (166, 456, 0),
+                (234, 456, 0),
+                (302, 456, 0),
+                (200, 388, 0),
+                (268, 388, 0),
+                (234, 320, 0),
+            ],
+            right_boxes_spec=[(689, 457, 3), (762, 457, 1)],
+        )
+        act_r2 = solver.step(r2, 12.5)
+        self.assertIsNotNone(act_r2)
+        assert act_r2 is not None
+        self.assertEqual(act_r2.kind, "click_left")
+        self.assertEqual(act_r2.left_total, 114)
+        self.assertEqual(act_r2.right_total, 25)
+
+    def test_weight_scale_senior_tutor_runner_end_to_end(self) -> None:
+        from dataclasses import replace
+
+        base_dir = Path(__file__).resolve().parent.parent
+        base_cfg = load_config(base_dir / "config.json")
+        tmpls = load_templates(base_cfg, base_dir)
+        self.assertIn("btn_exam_senior_tutor", tmpls)
+        self.assertIn("btn_exam_stage_start", tmpls)
+        self.assertIn("btn_weight_play", tmpls)
+
+        class SeqScreen:
+            def __init__(self, seq: list[np.ndarray]) -> None:
+                self.seq = seq
+                self.idx = 0
+
+            def grab(self, region: Any = None) -> tuple[np.ndarray, int, int]:
+                return self.seq[min(self.idx, len(self.seq) - 1)], 0, 0
+
+            def close(self) -> None:
+                pass
+
+        f_vil = np.full((867, 1024, 3), 45, dtype=np.uint8)
+        t_banner = tmpls["btn_exam_senior_tutor"]
+        f_vil[94 : 94 + t_banner.height, 629 : 629 + t_banner.width] = t_banner.bgr
+
+        f_exam = np.full((832, 1024, 3), 30, dtype=np.uint8)
+        t_start = tmpls["btn_exam_stage_start"]
+        f_exam[725 : 725 + t_start.height, 777 : 777 + t_start.width] = t_start.bgr
+
+        f_intro = np.full((874, 1024, 3), 55, dtype=np.uint8)
+        t_play = tmpls["btn_weight_play"]
+        f_intro[735 : 735 + t_play.height, 434 : 434 + t_play.width] = t_play.bgr
+
+        scr = SeqScreen([f_vil, f_exam, f_intro])
+        clk = FakeClock()
+        inp = FakeInputBackend(clk)
+        runner = BossMissionRunner(
+            replace(
+                base_cfg,
+                mission_mode="senior_tutor_weight",
+                auto_login_enabled=False,
+                auto_recruit_friends=True,
+            ),
+            templates=tmpls,
+            screen=scr,
+            inputs=inp,
+            clock=clk,
+            dry_run=False,
+        )
+
+        out1 = runner.step()
+        self.assertEqual(out1.action, "click_exam_banner")
+        self.assertEqual(out1.clicked_template, "btn_exam_senior_tutor")
+
+        scr.idx = 1
+        clk.advance(2.0)
+        out2 = runner.step()
+        self.assertEqual(out2.action, "click_exam_start")
+        self.assertEqual(out2.clicked_template, "btn_exam_stage_start")
+
+        scr.idx = 2
+        clk.advance(2.0)
+        out3 = runner.step()
+        self.assertEqual(out3.action, "click_weight_play")
+        self.assertEqual(out3.clicked_template, "btn_weight_play")
+
+    def test_reset_profile_host_zoom_clears_150_percent_zoom(self) -> None:
+        from bot.browser_cdp import reset_profile_host_zoom
+
+        with tempfile.TemporaryDirectory() as td:
+            prof = Path(td) / "browser_profile"
+            pref_dir = prof / "Default"
+            pref_dir.mkdir(parents=True)
+            pref_file = pref_dir / "Preferences"
+            pref_file.write_text(
+                json.dumps(
+                    {
+                        "browser": {"window_placement": {"maximized": False}},
+                        "partition": {
+                            "per_host_zoom_levels": {
+                                "x": {
+                                    "ninjasaga.cc": {"last_modified": "13440847747991184", "zoom_level": 2.223901},
+                                    "other.example.com": {"zoom_level": 1.0},
+                                }
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(reset_profile_host_zoom(prof, host_hint="ninjasaga"))
+            updated = json.loads(pref_file.read_text(encoding="utf-8"))
+            hosts = updated["partition"]["per_host_zoom_levels"]["x"]
+            self.assertNotIn("ninjasaga.cc", hosts)
+            self.assertIn("other.example.com", hosts)
+            self.assertFalse(reset_profile_host_zoom(prof, host_hint="ninjasaga"))
+
 
 if __name__ == "__main__":
     unittest.main()

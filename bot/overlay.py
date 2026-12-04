@@ -1574,6 +1574,8 @@ class MacroToggleHUD:
             return "tp"
         if key in ("hunting_house", "eudemon_garden"):
             return "daily"
+        if key == "senior_tutor_weight":
+            return "special"
         if key in ("rock_village", "blacksmith_trouble", "assassins_plot", "fierce_cats", "save_the_temple"):
             return "grade_a"
         for cm in self._catalog_missions:
