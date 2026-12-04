@@ -1,0 +1,98 @@
+{
+  "friend_aliases": {
+    "92593": "Buset",
+    "103612": "Corazonnnn",
+    "100804": "edgaardavis",
+    "95083": "hfsif",
+    "61025": "Mr.DNG",
+    "99997": "Rama",
+    "103522": "siim",
+    "103414": "Wyz"
+  },
+  "friends": [
+    {
+      "name": "edgaar",
+      "level": 78,
+      "uid": "100804",
+      "character_id": "93155",
+      "recruit_last_time": null,
+      "alias_names": [
+        "edgaardavis"
+      ]
+    },
+    {
+      "name": "Angelic War",
+      "level": 67,
+      "uid": "99997",
+      "character_id": "92416",
+      "recruit_last_time": null,
+      "alias_names": [
+        "ramamangkubumi",
+        "Rama"
+      ]
+    },
+    {
+      "name": "Wyz",
+      "level": 67,
+      "uid": "103414",
+      "character_id": "95552",
+      "recruit_last_time": null,
+      "alias_names": [
+        "wyz43"
+      ]
+    },
+    {
+      "name": "hfsif",
+      "level": 62,
+      "uid": "95083",
+      "character_id": "88368",
+      "recruit_last_time": null,
+      "alias_names": []
+    },
+    {
+      "name": "bangdanz",
+      "level": 53,
+      "uid": "61025",
+      "character_id": "54629",
+      "recruit_last_time": null,
+      "alias_names": [
+        "Mr.DNG"
+      ]
+    },
+    {
+      "name": "izzukun",
+      "level": 47,
+      "uid": "92593",
+      "character_id": "86016",
+      "recruit_last_time": null,
+      "alias_names": [
+        "Buset"
+      ]
+    },
+    {
+      "name": "opang67",
+      "level": 34,
+      "uid": "103522",
+      "character_id": "95651",
+      "recruit_last_time": null,
+      "alias_names": [
+        "siim"
+      ]
+    },
+    {
+      "name": "corazonnnn",
+      "level": 30,
+      "uid": "103612",
+      "character_id": "95730",
+      "recruit_last_time": null,
+      "alias_names": []
+    }
+  ],
+  "player_stats": {
+    "name": "emdiphi",
+    "level": 65,
+    "xp": 13731963,
+    "gold": 3214630,
+    "character_id": "00095732"
+  }
+}

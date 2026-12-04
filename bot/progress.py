@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from bot.mission_ocr import ocr_title_crops_batch
 from bot.vision import LoadedTemplate, MatchResult, TemplateMatcher
 
 # Exact verified Ninja Saga XP-to-next-level anchors:
@@ -343,7 +344,12 @@ def read_hud_xp_and_level(
             best_str = candidate
 
     if "/" not in best_str:
-        return None
+        ocr_xp_hits = ocr_title_crops_batch([frame[xp_y0:xp_y1, xp_x0:xp_x1]], timeout=2.0)
+        raw_ocr_xp = (ocr_xp_hits[0] if ocr_xp_hits else "").replace(" ", "")
+        m_xp = re.search(r"(\d{1,8})[/.,|]+(\d{3,8})", raw_ocr_xp)
+        if m_xp is None:
+            return None
+        best_str = f"{m_xp.group(1)}/{m_xp.group(2)}"
     parts = best_str.split("/")
     if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit() or len(parts[1]) < 3:
         return None
@@ -392,7 +398,82 @@ def find_all_recruit_buttons(
                 )
             )
     picked.sort(key=lambda m: m.box[0] if m.box else 0)
-    return picked
+    if picked:
+        return picked
+    return _find_recruit_buttons_ocr_fallback(frame, ox, oy)
+
+
+def _find_recruit_buttons_ocr_fallback(
+    frame: np.ndarray,
+    ox: int,
+    oy: int,
+) -> list[MatchResult]:
+    """Locate orange 'Recruit' buttons via color + WinRT OCR when Ruffle/PPAPI fonts differ."""
+    if frame.ndim != 3 or frame.shape[0] < 200 or frame.shape[1] < 320:
+        return []
+    fh, fw = frame.shape[:2]
+    y_start = int(fh * 0.62)
+    roi = frame[y_start:fh, :]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    orange_mask = ((hsv[:, :, 0] >= 4) & (hsv[:, :, 0] <= 24) & (hsv[:, :, 1] >= 135) & (hsv[:, :, 2] >= 145)).astype(
+        np.uint8
+    ) * 255
+    orange_mask = cv2.morphologyEx(orange_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(orange_mask)
+
+    boxes: list[tuple[int, int, int, int]] = []
+    for idx in range(1, n_lbl):
+        cx, cy, cw, ch, area = stats[idx]
+        if cw < 36 or cw > 98 or ch < 14 or ch > 38:
+            continue
+        aspect = float(cw) / float(max(1, ch))
+        if 1.8 <= aspect <= 4.2 and area >= int(cw * ch * 0.45):
+            boxes.append((int(cx), y_start + int(cy), int(cw), int(ch)))
+    if not boxes:
+        return []
+
+    # Group stacked (Recruit above Visit) orange buttons per friend column
+    boxes.sort(key=lambda b: (b[0], b[1]))
+    cols: list[list[tuple[int, int, int, int]]] = []
+    for b in boxes:
+        cx_mid = b[0] + b[2] * 0.5
+        if cols and abs((cols[-1][0][0] + cols[-1][0][2] * 0.5) - cx_mid) <= 22:
+            cols[-1].append(b)
+        else:
+            cols.append([b])
+
+    upper_cands: list[tuple[int, int, int, int]] = []
+    for col in cols:
+        col.sort(key=lambda b: b[1])
+        if len(col) >= 2 and (col[-1][1] - col[0][1]) >= 18:
+            upper_cands.append(col[0])
+    if not upper_cands:
+        return []
+
+    # Verify via WinRT OCR on up to 3 stacked upper buttons so unrelated orange bars never match
+    probe_crops = [frame[b[1] : b[1] + b[3], b[0] : b[0] + b[2]] for b in upper_cands[:3]]
+    texts = ocr_title_crops_batch(probe_crops, timeout=2.5)
+    if not any("recruit" in re.sub(r"[^a-z]+", "", t.lower()) or "recru" in re.sub(r"[^a-z]+", "", t.lower()) for t in texts):
+        return []
+
+    med_y = float(np.median([b[1] for b in upper_cands]))
+    result: list[MatchResult] = []
+    for x, y, w, h in upper_cands:
+        if abs(y - med_y) > 14:
+            continue
+        box = (ox + x, oy + y, w, h)
+        result.append(
+            MatchResult(
+                name="btn_recruit",
+                matched=True,
+                score=0.90,
+                box=box,
+                center=(box[0] + w // 2, box[1] + h // 2),
+                reason="ocr_recruit_orange_button",
+            )
+        )
+    result.sort(key=lambda m: m.box[0] if m.box else 0)
+    return result
 
 
 @dataclass(frozen=True)

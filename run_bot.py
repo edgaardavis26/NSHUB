@@ -255,6 +255,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cdp-port", type=int, default=None, help="Port Chrome/Edge CDP (default 9222)")
     parser.add_argument("--browser-url", type=str, default=None, help="URL Ninja Saga untuk mode browser_cdp")
     parser.add_argument(
+        "--browser-exe",
+        type=str,
+        default=None,
+        help="Path executable browser kustom (mis. C:\\GITHUP REPO\\FlashBrowser\\FlashBrowser.exe)",
+    )
+    parser.add_argument(
         "--browser-profile-dir",
         type=str,
         default=None,
@@ -392,6 +398,8 @@ def main(argv: list[str] | None = None) -> int:
         config.browser_cdp_port = max(1024, args.cdp_port)
     if args.browser_url is not None:
         config.browser_url = args.browser_url
+    if args.browser_exe is not None:
+        config.browser_executable = args.browser_exe
     if args.browser_profile_dir is not None:
         config.browser_profile_dir = args.browser_profile_dir
 
@@ -474,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cdp_session: CdpBrowserSession | None = None
     if use_cdp:
+        configured_browser_exe = config.resolve_browser_executable(BASE_DIR)
         cdp_session = CdpBrowserSession(
             port=config.browser_cdp_port,
             profile_dir=config.resolve_browser_profile_dir(BASE_DIR),
@@ -482,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
             monitor_index=config.browser_monitor_index,
             maximized=config.browser_maximized,
             auto_launch=True,
+            browser_exe=configured_browser_exe,
             auto_crop_game_area=config.auto_crop_game_area,
             low_resource_browser_mode=config.low_resource_browser_mode,
             enable_amf_listener=True,
@@ -493,14 +503,15 @@ def main(argv: list[str] | None = None) -> int:
             logging.getLogger("ninjasaga_boss_macro").error(
                 "Gagal membuka/terhubung ke browser CDP: %s", exc
             )
+            browser_label = configured_browser_exe.name if configured_browser_exe is not None else "Google Chrome / Edge"
             if not args.no_hud or _STARTED_HEADLESS_STDIO:
                 _show_startup_error(
                     "NSHUB - Gagal Membuka Browser",
                     (
-                        f"Tidak dapat terhubung ke Google Chrome / Edge:\n{exc}\n\n"
+                        f"Tidak dapat terhubung ke {browser_label}:\n{exc}\n\n"
                         "Tips perbaikan cepat:\n"
-                        "1. Pastikan Google Chrome atau Microsoft Edge sudah terinstall.\n"
-                        "2. Jika masih ada jendela Chrome/Edge NSHUB terbuka, tutup dulu semuanya.\n"
+                        f"1. Pastikan {browser_label} tersedia & path browser_executable benar.\n"
+                        "2. Jika masih ada jendela browser NSHUB terbuka, tutup dulu semuanya.\n"
                         "3. Coba jalankan NSHUB.bat lagi."
                     ),
                     tb=traceback.format_exc(),

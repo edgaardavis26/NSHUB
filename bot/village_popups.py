@@ -128,6 +128,17 @@ def estimate_village_canvas_bounds(
             if margin_std < 28.0 and margin_std + 4.0 < center_std:
                 ch = min(fh, 780)
                 return (margin, 0, 960, ch)
+            y_band0 = min(max(0, fh - 20), int(round(fh * 0.14)))
+            y_band1 = max(y_band0 + 20, min(fh, int(round(fh * 0.90))))
+            l_hsv = cv2.cvtColor(frame_bgr[y_band0:y_band1, :margin], cv2.COLOR_BGR2HSV)
+            r_hsv = cv2.cvtColor(frame_bgr[y_band0:y_band1, fw - margin :], cv2.COLOR_BGR2HSV)
+            c_hsv = cv2.cvtColor(frame_bgr[y_band0:y_band1, margin : margin + 960], cv2.COLOR_BGR2HSV)
+            margin_sat = 0.5 * (float(l_hsv[:, :, 1].mean()) + float(r_hsv[:, :, 1].mean()))
+            center_sat = float(c_hsv[:, :, 1].mean())
+            if margin_sat < 26.0 and center_sat > margin_sat + 35.0:
+                cy0 = min(max(0, fh - 300), int(round(fh * 0.105)))
+                ch = min(fh - cy0, 840)
+                return (margin, cy0, 960, ch)
 
     if fw >= 1100 and fh >= 400 and (fw / float(fh)) > 1.55:
         return _trim_uniform_pillarbox(frame_bgr, (0, 0, fw, fh))

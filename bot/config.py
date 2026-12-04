@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1247,6 +1248,7 @@ class BotConfig:
     browser_cdp_port: int = 9222
     browser_profile_dir: str = "browser_profile"
     browser_url: str = "https://ninjasaga.cc/play"
+    browser_executable: str = ""
     browser_prefer_monitor: str = "secondary"
     discord_webhook_url: str = ""
     discord_inactivity_seconds: float = 60.0
@@ -1306,6 +1308,15 @@ class BotConfig:
     def resolve_browser_profile_dir(self, base_dir: Path) -> Path:
         path = Path(self.browser_profile_dir)
         return path if path.is_absolute() else (base_dir / path)
+
+    def resolve_browser_executable(self, base_dir: Path | None = None) -> Path | None:
+        raw = os.path.expandvars(str(self.browser_executable or "").strip().strip('"'))
+        if not raw:
+            return None
+        path = Path(raw)
+        if not path.is_absolute() and base_dir is not None:
+            return base_dir / path
+        return path
 
     def resolve_combat_scripts_dir(self, base_dir: Path) -> Path:
         path = Path(self.combat_scripts_dir)
@@ -1619,6 +1630,7 @@ def load_config(config_path: Path) -> BotConfig:
         browser_cdp_port=max(1024, int(raw.get("browser_cdp_port", 9222))),
         browser_profile_dir=str(raw.get("browser_profile_dir", "browser_profile")),
         browser_url=str(raw.get("browser_url", "https://ninjasaga.cc/play")),
+        browser_executable=str(raw.get("browser_executable", "")).strip(),
         browser_prefer_monitor=prefer_monitor,
         discord_webhook_url=str(raw.get("discord_webhook_url", "")).strip(),
         discord_inactivity_seconds=max(10.0, float(raw.get("discord_inactivity_seconds", 60.0))),
@@ -1710,6 +1722,7 @@ def save_config(config: BotConfig, config_path: Path) -> None:
         "browser_cdp_port": config.browser_cdp_port,
         "browser_profile_dir": config.browser_profile_dir,
         "browser_url": config.browser_url,
+        "browser_executable": config.browser_executable,
         "browser_prefer_monitor": config.browser_prefer_monitor,
         "discord_webhook_url": config.discord_webhook_url,
         "discord_inactivity_seconds": config.discord_inactivity_seconds,

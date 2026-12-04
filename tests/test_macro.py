@@ -1075,6 +1075,24 @@ class CdpBrowserBackendTests(unittest.TestCase):
             ws_server.shutdown()
             ws_server.server_close()
 
+    def test_cdp_reload_schedules_bottom_scroll_even_without_low_resource_mode(self) -> None:
+        from unittest.mock import patch
+
+        session = CdpBrowserSession(port=19222, auto_launch=False, low_resource_browser_mode=False)
+        scroll_calls: list[float] = []
+        with (
+            patch.object(session, "call", return_value={"frameId": "1"}),
+            patch.object(
+                session,
+                "_schedule_startup_scroll",
+                side_effect=lambda delay_before_first=0.45: scroll_calls.append(float(delay_before_first)),
+            ),
+        ):
+            ok = session.reload()
+        self.assertTrue(ok)
+        self.assertEqual(len(scroll_calls), 1)
+        self.assertLessEqual(scroll_calls[0], 1.0)
+
 
 class CloudWebServerTests(unittest.TestCase):
     def test_web_dashboard_health_status_toggle_and_screenshot(self) -> None:
@@ -11808,6 +11826,294 @@ class V21UpgradeTests(unittest.TestCase):
         assert resolved is not None
         self.assertEqual([deck_canon_crops[idx].shape for idx in resolved], [(44, 36, 3)] * 8)
         self.assertEqual([classify_canonical_seal_names([deck_canon_crops[idx]])[0] for idx in resolved], list(m_dws[1]))
+
+    def test_custom_browser_executable_and_flashbrowser_electron_cdp_targets(self) -> None:
+        from unittest.mock import patch
+        from bot.browser_cdp import CdpBrowserSession, MonitorBounds, find_browser_executable
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_exe = root / "FlashBrowser.exe"
+            fake_exe.write_bytes(b"MZ")
+            cfg = BotConfig(
+                input_mode="browser_cdp",
+                browser_executable=str(fake_exe),
+                browser_profile_dir="browser_profile_flash",
+            )
+            cfg_path = root / "config.json"
+            save_config(cfg, cfg_path)
+            reloaded = load_config(cfg_path)
+            self.assertEqual(reloaded.browser_executable, str(fake_exe))
+            self.assertEqual(reloaded.resolve_browser_executable(root), fake_exe)
+            self.assertEqual(find_browser_executable(fake_exe), fake_exe)
+
+            with self.assertRaises(FileNotFoundError):
+                find_browser_executable(root / "MissingBrowser.exe")
+
+            shell_only = [
+                {
+                    "type": "page",
+                    "url": "file:///C:/FlashBrowser/resources/app/browser.html",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/shell",
+                }
+            ]
+            self.assertIsNone(select_game_page_target(shell_only, url_hint="ninjasaga", require_hint_match=False))
+
+            electron_targets = [
+                *shell_only,
+                {
+                    "type": "webview",
+                    "url": "https://search.flash.pm/",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/tab1",
+                },
+            ]
+            chosen_wv = select_game_page_target(electron_targets, url_hint="ninjasaga", require_hint_match=False)
+            self.assertIsNotNone(chosen_wv)
+            assert chosen_wv is not None
+            self.assertEqual(chosen_wv["webSocketDebuggerUrl"], "ws://127.0.0.1:9222/devtools/page/tab1")
+
+            launched_cmds: list[list[str]] = []
+            prof_dir = root / "flash_prof"
+            sess = CdpBrowserSession(
+                port=9339,
+                profile_dir=prof_dir,
+                target_url="https://ninjasaga.cc/play",
+                auto_launch=True,
+                browser_exe=fake_exe,
+                low_resource_browser_mode=True,
+            )
+            with patch(
+                "bot.browser_cdp.pick_target_monitor",
+                return_value=MonitorBounds(1920, 0, 1280, 720, False),
+            ), patch("bot.browser_cdp.is_tcp_port_available", return_value=True), patch(
+                "bot.browser_cdp.subprocess.Popen",
+                side_effect=lambda cmd, **_kw: launched_cmds.append(list(cmd)),
+            ):
+                sess._launch_browser()
+
+            self.assertEqual(len(launched_cmds), 1)
+            cmd = launched_cmds[0]
+            self.assertEqual(cmd[0], str(fake_exe))
+            self.assertIn("--remote-debugging-port=9339", cmd)
+            self.assertNotIn("--no-first-run", cmd)
+            self.assertNotIn("https://ninjasaga.cc/play", cmd)
+            prefs = json.loads((prof_dir / "user-preferences.json").read_text(encoding="utf-8"))
+            self.assertEqual(prefs["homepage"], "https://ninjasaga.cc/play")
+            self.assertEqual(prefs["windowBounds"]["width"], 1280)
+            self.assertEqual(prefs["windowBounds"]["height"], 720)
+
+    def test_flashbrowser_ppapi_ocr_and_icon_only_battle_fallbacks(self) -> None:
+        from unittest.mock import patch
+        from bot.combat_slots import locate_battle_anchor_with_scale
+        from bot.mission_ocr import (
+            detect_character_play_button_ocr,
+            detect_mission_room_grade_button_ocr,
+            detect_select_character_banner_ocr,
+            detect_token_confirm_popup_ocr,
+        )
+        from bot.progress import find_all_recruit_buttons, read_hud_xp_and_level
+        from bot.village_popups import estimate_village_canvas_bounds
+
+        # 1) estimate_village_canvas_bounds trims desaturated 1920x983 cloud margins cleanly
+        f_cloud = np.full((983, 1920, 3), 235, dtype=np.uint8)
+        f_cloud[0:95, :] = (25, 130, 240)  # top orange webpage banner raising full-height margin std > 28
+        f_cloud[180:880, 10:420] = (205, 205, 205)  # desaturated clouds -> low saturation
+        f_cloud[180:880, 1500:1900] = (200, 200, 200)
+        f_cloud[104:942, 480:1440] = (35, 95, 180)
+        cv2.circle(f_cloud, (960, 500), 120, (220, 180, 40), -1)
+        bx, by, bw, bh = estimate_village_canvas_bounds(f_cloud)
+        self.assertEqual((bx, bw), (480, 960))
+        self.assertGreater(by, 80)
+
+        from bot.config import default_templates_dict
+
+        # 2) Paired icon-only battle anchor fallback works when bottom 'Attack'/'Charge' text differs
+        tmpls = load_templates(BotConfig(templates=default_templates_dict()), Path.cwd())
+        t_atk = tmpls["btn_attack"]
+        t_chg = tmpls["btn_charge"]
+        f_bat = np.full((780, 960, 3), 42, dtype=np.uint8)
+        ax, ay = 436, 358
+        f_bat[ay : ay + t_atk.height, ax : ax + t_atk.width] = t_atk.bgr
+        f_bat[ay + 55 : ay + 55 + t_chg.height, ax : ax + t_chg.width] = t_chg.bgr
+        # Corrupt bottom 28% text region of both Attack & Charge to simulate PPAPI bold font difference
+        f_bat[ay + int(t_atk.height * 0.72) : ay + t_atk.height, ax : ax + t_atk.width] = (255, 255, 255)
+        f_bat[ay + 55 + int(t_chg.height * 0.72) : ay + 55 + t_chg.height, ax : ax + t_chg.width] = (255, 255, 255)
+        # Draw framed battle slots at expected universal offsets
+        for dx, dy in ((-215, 39), (-162, 39), (-109, 39), (-56, 39), (117, 39), (170, 39)):
+            sx, sy = ax + dx, ay + dy
+            f_bat[sy : sy + 47, sx : sx + 47] = (30, 30, 30)
+            cv2.rectangle(f_bat, (sx + 6, sy + 6), (sx + 40, sy + 40), (60, 180, 240), -1)
+        anc = locate_battle_anchor_with_scale(f_bat, TemplateMatcher(), tmpls)
+        self.assertIsNotNone(anc)
+        assert anc is not None
+        self.assertTrue(anc[1].startswith("paired_icon_"), msg=f"unexpected anchor source: {anc}")
+        self.assertLessEqual(abs(anc[0][0] - ax), 10)
+        self.assertLessEqual(abs(anc[0][1] - ay), 10)
+
+        # 3) Mission OCR fallbacks (Select Character, Play, Grade A, Token confirm, Recruit, HUD XP)
+        f_sc = np.full((983, 1920, 3), 235, dtype=np.uint8)
+        stage = (475, 104, 960, 838)
+        f_sc[212:268, 566:876] = (40, 120, 35)  # green scroll border
+        f_sc[220:260, 576:866] = (175, 210, 225)  # cream parchment
+        f_sc[619:649, 1245:1349] = (25, 165, 35)  # green play pill
+        with patch("bot.mission_ocr.ocr_title_crops_batch", side_effect=[["Select Character"], ["Play"]]):
+            sc_box = detect_select_character_banner_ocr(f_sc, stage)
+            self.assertIsNotNone(sc_box)
+            assert sc_box is not None
+            pl_box = detect_character_play_button_ocr(f_sc, sc_box)
+            self.assertEqual(pl_box, (1245, 619, 104, 30))
+
+        f_mr = np.full((983, 1920, 3), 40, dtype=np.uint8)
+        f_mr[405:470, 990:1310] = (210, 100, 15)  # BGR strong blue scroll
+        f_mr[416:454, 1018:1282] = (242, 242, 242)  # white inner rect
+        with patch("bot.mission_ocr.ocr_dark_banner_crops_batch", return_value=["Grade A Mission"]):
+            ga_box = detect_mission_room_grade_button_ocr(f_mr, stage)
+            self.assertIsNotNone(ga_box)
+
+        f_tk = np.full((983, 1920, 3), 235, dtype=np.uint8)
+        f_tk[400:580, 720:1200] = (15, 55, 105)  # dark brown modal
+        f_tk[450:472, 780:1120] = (248, 248, 248)  # bright white text band
+        with patch("bot.mission_ocr.ocr_title_crops_batch", return_value=["Are you sure to use 30 Token to fill full heart?"]):
+            self.assertTrue(detect_token_confirm_popup_ocr(f_tk, stage))
+
+        # 4) Orange Recruit button OCR fallback & XP double-slash OCR fallback
+        f_rec = np.full((983, 1920, 3), 35, dtype=np.uint8)
+        for cx in (615, 705, 795):
+            f_rec[878:902, cx : cx + 62] = (10, 115, 245)  # upper orange Recruit
+            f_rec[906:930, cx : cx + 62] = (10, 115, 245)  # lower orange Visit
+        with patch("bot.progress.ocr_title_crops_batch", return_value=["Recruit", "Recruit", "Recruit"]):
+            recs = find_all_recruit_buttons(f_rec, 0, 0, tmpls["btn_recruit"])
+            self.assertEqual(len(recs), 3)
+
+        f_hud = np.full((400, 900, 3), 40, dtype=np.uint8)
+        cp_t = tmpls["hud_cp_icon"]
+        f_hud[90 : 90 + cp_t.height, 80 : 80 + cp_t.width] = cp_t.bgr
+        with patch("bot.progress.ocr_title_crops_batch", return_value=["219698 /.1243956"]):
+            st = read_hud_xp_and_level(f_hud, 0, 0, TemplateMatcher(), cp_t)
+            self.assertIsNotNone(st)
+            assert st is not None
+            self.assertEqual(st.level, 64)
+            self.assertEqual((st.current_xp, st.max_xp), (219698, 1243956))
+
+    def test_ppapi_victory_success_recruit_full_and_circular_scale_guard(self) -> None:
+        from dataclasses import replace
+        from unittest.mock import patch
+        from bot import mission_ocr
+        from bot.config import load_config
+        from bot.vision import load_templates
+
+        base_cfg = load_config(Path("config.json").resolve())
+        tmpls = load_templates(base_cfg, Path(".").resolve())
+
+        class LocalScreen:
+            def __init__(self, img: np.ndarray) -> None:
+                self.img = img
+                self.scroll_calls = 0
+                self.session = self
+
+            def grab(self, region=None):
+                return self.img, 0, 0
+
+            def scroll_game_into_view_if_needed(self) -> bool:
+                self.scroll_calls += 1
+                return True
+
+        # 1) Battle 'Victory!' scroll modal (any mission_mode, even while in_battle=True) clicks green checkmark
+        mission_ocr._UI_OCR_CACHE.clear()
+        f_vic = np.full((520, 960, 3), 25, dtype=np.uint8)
+        f_vic[60:145, 280:680] = (15, 20, 175)  # Red scroll header (BGR)
+        cv2.putText(f_vic, "Victory!", (370, 125), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (20, 215, 245), 5)
+        f_vic[150:460, 290:670] = (87, 99, 127)  # Taupe/tan Victory body
+        cv2.putText(f_vic, "XP", (360, 205), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (40, 210, 65), 4)
+        ok_t = tmpls["btn_mission_victory_ok"]
+        f_vic[410 : 410 + ok_t.height, 580 : 580 + ok_t.width] = ok_t.bgr
+
+        cfg_vic = replace(base_cfg, mission_mode="cat_msn170", auto_recruit_friends=False)
+        scr_vic = LocalScreen(f_vic)
+        clk_vic = FakeClock()
+        inp_vic = FakeInputBackend(clk_vic)
+        runner_vic = BossMissionRunner(cfg_vic, templates=tmpls, screen=scr_vic, inputs=inp_vic, clock=clk_vic, dry_run=False)
+        runner_vic.in_battle = True
+        with patch.object(mission_ocr._GLOBAL_OCR_WORKER, "recognize_batch", return_value=["Victory!"]):
+            out_vic = runner_vic.step()
+        self.assertEqual(out_vic.action, "click_mission_victory_ok")
+        self.assertEqual(out_vic.clicked_template, "btn_mission_victory_ok")
+        self.assertFalse(runner_vic.in_battle)
+
+        # 2) 'Mission Success!' prioritizes round red 'X' over Share-to-wall green icon
+        mission_ocr._UI_OCR_CACHE.clear()
+        f_suc = np.full((520, 960, 3), 245, dtype=np.uint8)
+        cv2.putText(f_suc, "Mission Success!", (260, 82), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (20, 185, 245), 4)
+        f_suc[300:490, 60:920] = (60, 90, 140)  # Lower Share with Teammates brown panel
+        cv2.putText(f_suc, "Share with Teammates!", (210, 355), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (250, 250, 250), 2)
+        # Put a real green checkmark decoy near 'Share to wall' button (must NOT be clicked first!)
+        f_suc[455 : 455 + ok_t.height, 610 : 610 + ok_t.width] = ok_t.bgr
+        # Draw crisp round red 'X' at top-right of Share panel (886, 338)
+        cv2.circle(f_suc, (886, 338), 22, (35, 195, 225), -1)
+        cv2.circle(f_suc, (886, 338), 18, (30, 35, 235), -1)
+        cv2.line(f_suc, (878, 330), (894, 346), (255, 255, 255), 4)
+        cv2.line(f_suc, (894, 330), (878, 346), (255, 255, 255), 4)
+
+        scr_suc = LocalScreen(f_suc)
+        clk_suc = FakeClock()
+        inp_suc = FakeInputBackend(clk_suc)
+        runner_suc = BossMissionRunner(
+            replace(base_cfg, mission_mode="cat_msn170", max_runs=5),
+            templates=tmpls,
+            screen=scr_suc,
+            inputs=inp_suc,
+            clock=clk_suc,
+            dry_run=False,
+        )
+        with patch.object(mission_ocr._GLOBAL_OCR_WORKER, "recognize_batch", return_value=["Mission Success!"]):
+            out_suc = runner_suc.step()
+        self.assertEqual(out_suc.action, "click_share_close_x")
+        self.assertEqual(out_suc.clicked_template, "btn_win_close")
+        self.assertIsNotNone(out_suc.click_point)
+        assert out_suc.click_point is not None
+        self.assertLessEqual(abs(out_suc.click_point[0] - 886), 15)
+        self.assertLessEqual(abs(out_suc.click_point[1] - 338), 15)
+
+        # 3) Cannot Recruit + dimmed HUD 'Team 2/2' marks recruit_done_this_round=True & clicks green checkmark
+        mission_ocr._UI_OCR_CACHE.clear()
+        f_rec = np.full((520, 960, 3), 50, dtype=np.uint8)
+        cp_t = tmpls["hud_cp_icon"]
+        f_rec[43 : 43 + cp_t.height, 82 : 82 + cp_t.width] = np.clip(cp_t.bgr.astype(np.float32) * 0.45, 0, 255).astype(np.uint8)
+        tb2 = tmpls["team_badge_2_2"]
+        f_rec[12 : 12 + tb2.height, 290 : 290 + tb2.width] = np.clip(tb2.bgr.astype(np.float32) * 0.45, 0, 255).astype(np.uint8)
+        f_rec[105:390, 200:770] = (28, 72, 128)  # Brown Cannot Recruit modal
+        cv2.putText(f_rec, "You cannot recruit new teammate while", (235, 165), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (248, 248, 248), 3)
+        cv2.putText(f_rec, "you are in team with friends or NPC.", (245, 205), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (248, 248, 248), 3)
+        rec_ok_t = tmpls["btn_recruit_error_ok"]
+        f_rec[320 : 320 + rec_ok_t.height, 470 : 470 + rec_ok_t.width] = rec_ok_t.bgr
+
+        scr_rec = LocalScreen(f_rec)
+        clk_rec = FakeClock()
+        inp_rec = FakeInputBackend(clk_rec)
+        runner_rec = BossMissionRunner(
+            replace(base_cfg, auto_recruit_friends=True, recruit_mode="smart"),
+            templates=tmpls,
+            screen=scr_rec,
+            inputs=inp_rec,
+            clock=clk_rec,
+            dry_run=False,
+        )
+        with patch("bot.mission_ocr.ocr_title_crops_batch", return_value=["You cannot recruit new teammate while you are in team with friends or NPC."]):
+            out_rec = runner_rec.step()
+        self.assertEqual(out_rec.action, "dismiss_cannot_recruit")
+        self.assertEqual(out_rec.clicked_template, "btn_recruit_error_ok")
+        self.assertTrue(runner_rec.recruit_done_this_round)
+        self.assertGreaterEqual(scr_rec.scroll_calls, 1)
+
+        # 4) Circular OK buttons refuse to lock a non-1.0 cross-PC scale, and reload triggers bottom scroll
+        self.assertIsNone(runner_rec._inspect_cross_pc_fallback("btn_mission_confirm_ok", f_rec, 0, 0))
+        self.assertIsNone(runner_rec._cross_pc_scale)
+        runner_rec.notify_external_reload()
+        runner_rec._last_startup_scroll_at = -10.0
+        scr_rec.scroll_calls = 0
+        with patch("bot.mission_ocr.ocr_title_crops_batch", return_value=["You cannot recruit new teammate while you are in team with friends or NPC."]):
+            runner_rec.step()
+        self.assertGreaterEqual(scr_rec.scroll_calls, 1)
 
 
 if __name__ == "__main__":

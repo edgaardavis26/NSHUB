@@ -1,0 +1,6358 @@
+{
+  "version": 1,
+  "scenes": {
+    "village#0ae036": {
+      "scene_type": "village",
+      "dhash_hex": "0ae03606694e0368ae35e15e",
+      "color_sig": [
+        153,
+        158,
+        159,
+        153,
+        161,
+        160,
+        138,
+        154,
+        167,
+        139,
+        155,
+        171
+      ],
+      "seen_count": 109,
+      "last_seen": 319603.92,
+      "missions": [
+        "cat_msn174",
+        "cat_msn171"
+      ]
+    },
+    "minigame_seal#84c514_1": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "84c51489c0f40f494c58c9dd",
+      "color_sig": [
+        159,
+        189,
+        203,
+        161,
+        186,
+        194,
+        189,
+        197,
+        200,
+        180,
+        188,
+        201
+      ],
+      "seen_count": 1,
+      "last_seen": 319373.92,
+      "missions": [
+        "cat_msn174"
+      ]
+    },
+    "minigame_card#51488c": {
+      "scene_type": "minigame_card",
+      "dhash_hex": "51488c52c12c0ac4ac80c40c",
+      "color_sig": [
+        161,
+        187,
+        193,
+        157,
+        179,
+        185,
+        130,
+        149,
+        166,
+        124,
+        147,
+        167
+      ],
+      "seen_count": 1,
+      "last_seen": 319328.11,
+      "missions": [
+        "cat_msn171"
+      ]
+    },
+    "minigame_card#84c514": {
+      "scene_type": "minigame_card",
+      "dhash_hex": "84c51488c00c00c80c40c80d",
+      "color_sig": [
+        134,
+        165,
+        188,
+        133,
+        158,
+        178,
+        115,
+        116,
+        116,
+        115,
+        117,
+        118
+      ],
+      "seen_count": 4,
+      "last_seen": 319326.97,
+      "missions": [
+        "daily_tp_routine",
+        "cat_msn171"
+      ]
+    },
+    "minigame_card#84c514_1": {
+      "scene_type": "minigame_card",
+      "dhash_hex": "84c51489c0f40d494c58c9dd",
+      "color_sig": [
+        159,
+        189,
+        203,
+        161,
+        185,
+        194,
+        189,
+        197,
+        200,
+        177,
+        185,
+        197
+      ],
+      "seen_count": 1,
+      "last_seen": 319325.65,
+      "missions": [
+        "cat_msn171"
+      ]
+    },
+    "minigame_card#a9164c": {
+      "scene_type": "minigame_card",
+      "dhash_hex": "a9164cc9164c64de9164ce91",
+      "color_sig": [
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        248,
+        248,
+        248,
+        248,
+        248,
+        248
+      ],
+      "seen_count": 1,
+      "last_seen": 319319.7,
+      "missions": [
+        "daily_tp_routine"
+      ]
+    },
+    "minigame_card#8cc144": {
+      "scene_type": "minigame_card",
+      "dhash_hex": "8cc14413493453495c1540dc",
+      "color_sig": [
+        153,
+        179,
+        196,
+        152,
+        179,
+        197,
+        151,
+        168,
+        180,
+        149,
+        169,
+        183
+      ],
+      "seen_count": 181,
+      "last_seen": 319318.78,
+      "missions": [
+        "daily_tp_routine"
+      ]
+    },
+    "minigame_card#88c074": {
+      "scene_type": "minigame_card",
+      "dhash_hex": "88c0741a49c452c85c15c0cc",
+      "color_sig": [
+        147,
+        167,
+        179,
+        149,
+        165,
+        177,
+        133,
+        142,
+        149,
+        133,
+        143,
+        151
+      ],
+      "seen_count": 6,
+      "last_seen": 319294.7,
+      "missions": [
+        "daily_tp_routine"
+      ]
+    },
+    "village#a961b5": {
+      "scene_type": "village",
+      "dhash_hex": "a961b5131373385183a3aa99",
+      "color_sig": [
+        53,
+        79,
+        93,
+        57,
+        80,
+        90,
+        68,
+        91,
+        114,
+        74,
+        94,
+        118
+      ],
+      "seen_count": 12,
+      "last_seen": 154777.69,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "village#a36300": {
+      "scene_type": "village",
+      "dhash_hex": "a36300b02302b02303b02b91",
+      "color_sig": [
+        104,
+        115,
+        126,
+        95,
+        105,
+        115,
+        111,
+        119,
+        129,
+        104,
+        112,
+        122
+      ],
+      "seen_count": 2,
+      "last_seen": 154764.48,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#b3628e": {
+      "scene_type": "village",
+      "dhash_hex": "b3628ea9aa12803077a3aa99",
+      "color_sig": [
+        35,
+        53,
+        75,
+        31,
+        51,
+        69,
+        63,
+        84,
+        113,
+        63,
+        83,
+        110
+      ],
+      "seen_count": 58,
+      "last_seen": 154761.24,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#b36c8e": {
+      "scene_type": "village",
+      "dhash_hex": "b36c8ec1ae9a703165a3aa99",
+      "color_sig": [
+        26,
+        57,
+        104,
+        30,
+        50,
+        69,
+        58,
+        81,
+        121,
+        63,
+        83,
+        111
+      ],
+      "seen_count": 1,
+      "last_seen": 154753.17,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#ba62cc": {
+      "scene_type": "village",
+      "dhash_hex": "ba62ccce82dad61277a3aa99",
+      "color_sig": [
+        42,
+        59,
+        83,
+        38,
+        55,
+        79,
+        65,
+        86,
+        114,
+        67,
+        85,
+        111
+      ],
+      "seen_count": 9,
+      "last_seen": 154740.15,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#ba2790": {
+      "scene_type": "village",
+      "dhash_hex": "ba27909c02a24ab087a3aa99",
+      "color_sig": [
+        97,
+        129,
+        176,
+        72,
+        95,
+        120,
+        64,
+        89,
+        130,
+        63,
+        85,
+        116
+      ],
+      "seen_count": 3,
+      "last_seen": 154658.57,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#a94640": {
+      "scene_type": "village",
+      "dhash_hex": "a946409822da80b077a3aa99",
+      "color_sig": [
+        102,
+        120,
+        138,
+        72,
+        89,
+        107,
+        63,
+        85,
+        113,
+        63,
+        84,
+        111
+      ],
+      "seen_count": 1,
+      "last_seen": 154653.65,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#8362d0": {
+      "scene_type": "village",
+      "dhash_hex": "8362d032332398b037a3aa99",
+      "color_sig": [
+        47,
+        63,
+        76,
+        42,
+        55,
+        65,
+        62,
+        80,
+        97,
+        61,
+        78,
+        94
+      ],
+      "seen_count": 1,
+      "last_seen": 154643.92,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#ab6000": {
+      "scene_type": "village",
+      "dhash_hex": "ab60000c00c00c0000000e99",
+      "color_sig": [
+        11,
+        21,
+        28,
+        12,
+        19,
+        25,
+        11,
+        19,
+        29,
+        10,
+        19,
+        28
+      ],
+      "seen_count": 1,
+      "last_seen": 154640.81,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#836eb8": {
+      "scene_type": "village",
+      "dhash_hex": "836eb8e8cef4ef0934a3aa99",
+      "color_sig": [
+        82,
+        107,
+        137,
+        93,
+        117,
+        141,
+        84,
+        110,
+        141,
+        91,
+        117,
+        143
+      ],
+      "seen_count": 20,
+      "last_seen": 154639.08,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "village#a96ba6": {
+      "scene_type": "village",
+      "dhash_hex": "a96ba6eb6936f341e6a3aa99",
+      "color_sig": [
+        54,
+        80,
+        110,
+        60,
+        87,
+        116,
+        68,
+        93,
+        120,
+        65,
+        87,
+        114
+      ],
+      "seen_count": 2,
+      "last_seen": 154571.38,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#a33111": {
+      "scene_type": "village",
+      "dhash_hex": "a33111d33b110c3001001001",
+      "color_sig": [
+        60,
+        93,
+        129,
+        34,
+        79,
+        125,
+        13,
+        51,
+        83,
+        14,
+        52,
+        85
+      ],
+      "seen_count": 9,
+      "last_seen": 154553.27,
+      "missions": [
+        "fierce_cats",
+        "eudemon_garden"
+      ]
+    },
+    "village#ab4767": {
+      "scene_type": "village",
+      "dhash_hex": "ab47673f5433a33131d33911",
+      "color_sig": [
+        108,
+        142,
+        123,
+        108,
+        138,
+        110,
+        61,
+        94,
+        131,
+        34,
+        79,
+        125
+      ],
+      "seen_count": 96,
+      "last_seen": 154551.63,
+      "missions": [
+        "fierce_cats",
+        "eudemon_garden"
+      ]
+    },
+    "unknown#0c64cd": {
+      "scene_type": "unknown",
+      "dhash_hex": "0c64cd505001001001001001",
+      "color_sig": [
+        57,
+        123,
+        172,
+        52,
+        110,
+        154,
+        32,
+        64,
+        86,
+        32,
+        65,
+        89
+      ],
+      "seen_count": 1,
+      "last_seen": 154546.76,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#c99387": {
+      "scene_type": "unknown",
+      "dhash_hex": "c99387386c99387386c99387",
+      "color_sig": [
+        248,
+        248,
+        248,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247
+      ],
+      "seen_count": 1,
+      "last_seen": 154545.68,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "battle#a4082c": {
+      "scene_type": "battle",
+      "dhash_hex": "a4082c4ec4005001b6a3aa99",
+      "color_sig": [
+        41,
+        70,
+        79,
+        38,
+        69,
+        77,
+        56,
+        79,
+        98,
+        60,
+        79,
+        97
+      ],
+      "seen_count": 130,
+      "last_seen": 154534.51,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#ae086c": {
+      "scene_type": "unknown",
+      "dhash_hex": "ae086ccec2c48c0236a3aa99",
+      "color_sig": [
+        49,
+        76,
+        90,
+        49,
+        74,
+        85,
+        61,
+        83,
+        103,
+        61,
+        80,
+        101
+      ],
+      "seen_count": 66,
+      "last_seen": 154522.47,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#a4082c": {
+      "scene_type": "unknown",
+      "dhash_hex": "a4082c4e44003043b6a3aa99",
+      "color_sig": [
+        44,
+        73,
+        82,
+        42,
+        70,
+        77,
+        54,
+        80,
+        96,
+        58,
+        79,
+        98
+      ],
+      "seen_count": 289,
+      "last_seen": 154520.28,
+      "missions": [
+        "fierce_cats",
+        "turkey_pumpkin"
+      ]
+    },
+    "unknown#8568c0": {
+      "scene_type": "unknown",
+      "dhash_hex": "8568c00c00c0040077a3aa99",
+      "color_sig": [
+        18,
+        28,
+        36,
+        15,
+        23,
+        28,
+        46,
+        63,
+        80,
+        47,
+        62,
+        77
+      ],
+      "seen_count": 13,
+      "last_seen": 154516.31,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#a6093c": {
+      "scene_type": "unknown",
+      "dhash_hex": "a6093c9e42040181b4a3aa99",
+      "color_sig": [
+        64,
+        92,
+        101,
+        64,
+        89,
+        94,
+        57,
+        79,
+        99,
+        60,
+        79,
+        97
+      ],
+      "seen_count": 78,
+      "last_seen": 154478.53,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#836000": {
+      "scene_type": "unknown",
+      "dhash_hex": "836000000000000037e5ae19",
+      "color_sig": [
+        8,
+        18,
+        26,
+        7,
+        15,
+        20,
+        42,
+        64,
+        75,
+        45,
+        61,
+        76
+      ],
+      "seen_count": 32,
+      "last_seen": 154463.32,
+      "missions": [
+        "custom_event_natal_bos_normal",
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "story_dialog#a4082c": {
+      "scene_type": "story_dialog",
+      "dhash_hex": "a4082c0e44003043b6a3aa99",
+      "color_sig": [
+        44,
+        73,
+        82,
+        42,
+        70,
+        77,
+        54,
+        80,
+        96,
+        58,
+        79,
+        98
+      ],
+      "seen_count": 34,
+      "last_seen": 154459.12,
+      "missions": [
+        "fierce_cats",
+        "turkey_pumpkin"
+      ]
+    },
+    "unknown#ab6a66": {
+      "scene_type": "unknown",
+      "dhash_hex": "ab6a660ec2f0a74dca1dad92",
+      "color_sig": [
+        55,
+        85,
+        115,
+        135,
+        140,
+        144,
+        64,
+        82,
+        99,
+        124,
+        121,
+        112
+      ],
+      "seen_count": 75,
+      "last_seen": 154454.1,
+      "missions": [
+        "fierce_cats",
+        "cat_msn171",
+        "eudemon_garden"
+      ]
+    },
+    "mission_list#ab6a62": {
+      "scene_type": "mission_list",
+      "dhash_hex": "ab6a620ea2faa7adc41dadd2",
+      "color_sig": [
+        55,
+        86,
+        115,
+        116,
+        123,
+        130,
+        64,
+        83,
+        99,
+        123,
+        119,
+        110
+      ],
+      "seen_count": 176,
+      "last_seen": 154453.91,
+      "missions": [
+        "fierce_cats",
+        "turkey_pumpkin"
+      ]
+    },
+    "mission_list#ab6a48": {
+      "scene_type": "mission_list",
+      "dhash_hex": "ab6a480952b4a0bd241dadd2",
+      "color_sig": [
+        53,
+        83,
+        115,
+        83,
+        87,
+        88,
+        60,
+        79,
+        97,
+        56,
+        73,
+        86
+      ],
+      "seen_count": 22,
+      "last_seen": 154450.83,
+      "missions": [
+        "fierce_cats",
+        "turkey_pumpkin"
+      ]
+    },
+    "story_dialog#ab44cc": {
+      "scene_type": "story_dialog",
+      "dhash_hex": "ab44cc079265455953a3aa99",
+      "color_sig": [
+        162,
+        178,
+        188,
+        169,
+        181,
+        187,
+        96,
+        115,
+        135,
+        112,
+        124,
+        131
+      ],
+      "seen_count": 18,
+      "last_seen": 154446.96,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#ab44c2": {
+      "scene_type": "unknown",
+      "dhash_hex": "ab44c27732631c3003a3a299",
+      "color_sig": [
+        147,
+        158,
+        167,
+        147,
+        151,
+        156,
+        92,
+        107,
+        122,
+        91,
+        102,
+        113
+      ],
+      "seen_count": 26,
+      "last_seen": 154442.61,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "unknown#ab4000": {
+      "scene_type": "unknown",
+      "dhash_hex": "ab4000161267000003a3aa99",
+      "color_sig": [
+        160,
+        169,
+        177,
+        163,
+        169,
+        176,
+        100,
+        114,
+        129,
+        102,
+        114,
+        128
+      ],
+      "seen_count": 26,
+      "last_seen": 154441.46,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "story_dialog#ae086c": {
+      "scene_type": "story_dialog",
+      "dhash_hex": "ae086c4ec6c4ec01b6a3aa99",
+      "color_sig": [
+        47,
+        74,
+        88,
+        47,
+        73,
+        84,
+        58,
+        81,
+        102,
+        61,
+        80,
+        101
+      ],
+      "seen_count": 2,
+      "last_seen": 154408.52,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#8362d0": {
+      "scene_type": "unknown",
+      "dhash_hex": "8362d032332398b037c3ae99",
+      "color_sig": [
+        103,
+        131,
+        150,
+        91,
+        114,
+        132,
+        89,
+        110,
+        124,
+        83,
+        102,
+        120
+      ],
+      "seen_count": 25,
+      "last_seen": 154408.16,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "unknown#a3e238": {
+      "scene_type": "unknown",
+      "dhash_hex": "a3e238db11e017826ba3aa99",
+      "color_sig": [
+        51,
+        61,
+        70,
+        126,
+        134,
+        139,
+        47,
+        64,
+        80,
+        121,
+        136,
+        151
+      ],
+      "seen_count": 2,
+      "last_seen": 154359.56,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#ba6380": {
+      "scene_type": "unknown",
+      "dhash_hex": "ba6380000000000c03c3ae99",
+      "color_sig": [
+        202,
+        211,
+        220,
+        212,
+        220,
+        225,
+        137,
+        157,
+        171,
+        137,
+        152,
+        167
+      ],
+      "seen_count": 133,
+      "last_seen": 154261.12,
+      "missions": [
+        "eudemon_garden",
+        "daily_tp_routine",
+        "cat_msn171",
+        "custom_event_natal_bos_normal",
+        "custom_event_turkery_minigame",
+        "fierce_cats",
+        "full_daily_chain"
+      ]
+    },
+    "battle#a4092c": {
+      "scene_type": "battle",
+      "dhash_hex": "a4092c8e420480c236a3aa99",
+      "color_sig": [
+        51,
+        80,
+        90,
+        51,
+        79,
+        84,
+        59,
+        81,
+        99,
+        60,
+        79,
+        97
+      ],
+      "seen_count": 27,
+      "last_seen": 154255.42,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#a9698d": {
+      "scene_type": "unknown",
+      "dhash_hex": "a9698d0c93eb1ac1ebe5ae19",
+      "color_sig": [
+        90,
+        106,
+        121,
+        98,
+        113,
+        125,
+        87,
+        113,
+        131,
+        102,
+        121,
+        142
+      ],
+      "seen_count": 482,
+      "last_seen": 154234.5,
+      "missions": [
+        "custom_event_turkery_minigame",
+        "custom_event_natal_bos_normal",
+        "custom_event_natal_minigame",
+        "eudemon_garden",
+        "full_daily_chain",
+        "fierce_cats"
+      ]
+    },
+    "unknown#ab44d8": {
+      "scene_type": "unknown",
+      "dhash_hex": "ab44d832b2d3980001a2aa09",
+      "color_sig": [
+        126,
+        145,
+        155,
+        140,
+        149,
+        157,
+        71,
+        75,
+        79,
+        73,
+        76,
+        80
+      ],
+      "seen_count": 3,
+      "last_seen": 154233.44,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#ab44d8": {
+      "scene_type": "village",
+      "dhash_hex": "ab44d8329367980001a2aa09",
+      "color_sig": [
+        137,
+        154,
+        163,
+        148,
+        157,
+        164,
+        71,
+        75,
+        79,
+        73,
+        76,
+        80
+      ],
+      "seen_count": 2,
+      "last_seen": 154231.32,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#a36034": {
+      "scene_type": "village",
+      "dhash_hex": "a36034020000000001c2ac99",
+      "color_sig": [
+        41,
+        64,
+        86,
+        19,
+        31,
+        44,
+        40,
+        57,
+        71,
+        34,
+        44,
+        56
+      ],
+      "seen_count": 9,
+      "last_seen": 154228.16,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "unknown#8368b0": {
+      "scene_type": "unknown",
+      "dhash_hex": "8368b03e03c01a0027a3aa99",
+      "color_sig": [
+        43,
+        53,
+        61,
+        41,
+        49,
+        54,
+        51,
+        68,
+        85,
+        56,
+        71,
+        86
+      ],
+      "seen_count": 8,
+      "last_seen": 154148.22,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "popup#a9698d": {
+      "scene_type": "popup",
+      "dhash_hex": "a9698d0c93eb1ac1e9a3aa99",
+      "color_sig": [
+        91,
+        106,
+        120,
+        98,
+        115,
+        128,
+        89,
+        110,
+        133,
+        104,
+        122,
+        142
+      ],
+      "seen_count": 20,
+      "last_seen": 154117.81,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "map_walk#af4be6": {
+      "scene_type": "map_walk",
+      "dhash_hex": "af4be68ee8ecbec9caa3aa99",
+      "color_sig": [
+        37,
+        58,
+        90,
+        51,
+        74,
+        104,
+        71,
+        92,
+        126,
+        75,
+        106,
+        131
+      ],
+      "seen_count": 6,
+      "last_seen": 154115.61,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "village#ab465d": {
+      "scene_type": "village",
+      "dhash_hex": "ab465d34314d2f94c7f8b587",
+      "color_sig": [
+        141,
+        150,
+        121,
+        154,
+        160,
+        117,
+        163,
+        174,
+        171,
+        131,
+        148,
+        167
+      ],
+      "seen_count": 3,
+      "last_seen": 154099.95,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#c99387": {
+      "scene_type": "village",
+      "dhash_hex": "c99387386c99387386c99387",
+      "color_sig": [
+        248,
+        248,
+        248,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247
+      ],
+      "seen_count": 16,
+      "last_seen": 154003.67,
+      "missions": [
+        "fierce_cats",
+        "eudemon_garden"
+      ]
+    },
+    "popup#a9699d": {
+      "scene_type": "popup",
+      "dhash_hex": "a9699d7296816381e9a6aa99",
+      "color_sig": [
+        57,
+        84,
+        105,
+        64,
+        84,
+        103,
+        46,
+        60,
+        71,
+        52,
+        65,
+        74
+      ],
+      "seen_count": 13,
+      "last_seen": 153572.33,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "popup#ba1fb9": {
+      "scene_type": "popup",
+      "dhash_hex": "ba1fb95223c5383117a3aa99",
+      "color_sig": [
+        57,
+        104,
+        124,
+        64,
+        108,
+        126,
+        66,
+        99,
+        125,
+        68,
+        99,
+        122
+      ],
+      "seen_count": 10,
+      "last_seen": 153550.64,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "popup#ab6b78": {
+      "scene_type": "popup",
+      "dhash_hex": "ab6b78b42a52aca1b2a3aa99",
+      "color_sig": [
+        78,
+        100,
+        110,
+        71,
+        95,
+        118,
+        68,
+        95,
+        114,
+        68,
+        92,
+        116
+      ],
+      "seen_count": 4,
+      "last_seen": 153549.04,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "popup#8362c3": {
+      "scene_type": "popup",
+      "dhash_hex": "8362c3321327187037a3aa99",
+      "color_sig": [
+        105,
+        132,
+        151,
+        131,
+        146,
+        158,
+        90,
+        109,
+        126,
+        94,
+        109,
+        125
+      ],
+      "seen_count": 1,
+      "last_seen": 153528.41,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "popup#bb67a6": {
+      "scene_type": "popup",
+      "dhash_hex": "bb67a692ab9a28b283a3aa99",
+      "color_sig": [
+        60,
+        109,
+        126,
+        63,
+        114,
+        129,
+        81,
+        112,
+        115,
+        83,
+        112,
+        111
+      ],
+      "seen_count": 1,
+      "last_seen": 153526.86,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "popup#b869ad": {
+      "scene_type": "popup",
+      "dhash_hex": "b869adaebb172c3283a3aa99",
+      "color_sig": [
+        64,
+        115,
+        122,
+        66,
+        111,
+        116,
+        81,
+        112,
+        114,
+        83,
+        112,
+        112
+      ],
+      "seen_count": 1,
+      "last_seen": 153525.28,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "popup#ba6126": {
+      "scene_type": "popup",
+      "dhash_hex": "ba6126b453b8113383a3aa99",
+      "color_sig": [
+        62,
+        107,
+        117,
+        70,
+        123,
+        124,
+        81,
+        112,
+        114,
+        83,
+        112,
+        112
+      ],
+      "seen_count": 1,
+      "last_seen": 153523.5,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "popup#ba6dca": {
+      "scene_type": "popup",
+      "dhash_hex": "ba6dcad163c134b383a3aa99",
+      "color_sig": [
+        64,
+        108,
+        119,
+        68,
+        117,
+        120,
+        81,
+        113,
+        114,
+        83,
+        112,
+        112
+      ],
+      "seen_count": 1,
+      "last_seen": 153522.2,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "popup#ba5331": {
+      "scene_type": "popup",
+      "dhash_hex": "ba5331759b0231b283a3aa99",
+      "color_sig": [
+        63,
+        112,
+        121,
+        69,
+        113,
+        119,
+        81,
+        113,
+        114,
+        83,
+        112,
+        112
+      ],
+      "seen_count": 1,
+      "last_seen": 153520.87,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "story_dialog#ae6a99": {
+      "scene_type": "story_dialog",
+      "dhash_hex": "ae6a99eaa17022b283a3aa99",
+      "color_sig": [
+        62,
+        105,
+        116,
+        66,
+        121,
+        123,
+        81,
+        113,
+        115,
+        83,
+        112,
+        111
+      ],
+      "seen_count": 1,
+      "last_seen": 153519.87,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "story_dialog#ba6136": {
+      "scene_type": "story_dialog",
+      "dhash_hex": "ba6136b457b8213203a3aa99",
+      "color_sig": [
+        62,
+        107,
+        116,
+        69,
+        123,
+        124,
+        81,
+        114,
+        115,
+        83,
+        112,
+        112
+      ],
+      "seen_count": 1,
+      "last_seen": 153518.44,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "confirm_modal#ab44c1": {
+      "scene_type": "confirm_modal",
+      "dhash_hex": "ab44c11f02601c0003a3aa99",
+      "color_sig": [
+        147,
+        157,
+        166,
+        132,
+        140,
+        156,
+        92,
+        106,
+        121,
+        91,
+        103,
+        118
+      ],
+      "seen_count": 1,
+      "last_seen": 153486.83,
+      "missions": [
+        "turkey_pumpkin"
+      ]
+    },
+    "confirm_modal#ab4000": {
+      "scene_type": "confirm_modal",
+      "dhash_hex": "ab4000000000000003a3aa99",
+      "color_sig": [
+        222,
+        227,
+        234,
+        222,
+        225,
+        231,
+        155,
+        169,
+        184,
+        157,
+        170,
+        184
+      ],
+      "seen_count": 1,
+      "last_seen": 153485.03,
+      "missions": [
+        "turkey_pumpkin"
+      ]
+    },
+    "unknown#ab43a0": {
+      "scene_type": "unknown",
+      "dhash_hex": "ab43a03a03c03c0000000000",
+      "color_sig": [
+        16,
+        24,
+        30,
+        17,
+        23,
+        27,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seen_count": 28,
+      "last_seen": 153381.71,
+      "missions": [
+        "custom_event_turkery_minigame",
+        "custom_event_natal_bos_normal",
+        "custom_event_natal_minigame",
+        "fierce_cats",
+        "eudemon_garden",
+        "full_daily_chain"
+      ]
+    },
+    "village#ab48a8": {
+      "scene_type": "village",
+      "dhash_hex": "ab48a88299b5d42be02670f5",
+      "color_sig": [
+        128,
+        122,
+        87,
+        106,
+        110,
+        89,
+        91,
+        101,
+        115,
+        103,
+        115,
+        123
+      ],
+      "seen_count": 2,
+      "last_seen": 153348.1,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "map_walk#ab44cc": {
+      "scene_type": "map_walk",
+      "dhash_hex": "ab44cc079265455957a3aa99",
+      "color_sig": [
+        162,
+        178,
+        188,
+        169,
+        181,
+        187,
+        95,
+        115,
+        135,
+        112,
+        124,
+        131
+      ],
+      "seen_count": 2,
+      "last_seen": 153007.17,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#834018": {
+      "scene_type": "unknown",
+      "dhash_hex": "834018c7006003003ba3aa99",
+      "color_sig": [
+        14,
+        24,
+        32,
+        13,
+        21,
+        26,
+        44,
+        61,
+        78,
+        52,
+        67,
+        81
+      ],
+      "seen_count": 4,
+      "last_seen": 152865.48,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "story_dialog#ab43a0": {
+      "scene_type": "story_dialog",
+      "dhash_hex": "ab43a03803803c0000000000",
+      "color_sig": [
+        12,
+        20,
+        26,
+        12,
+        18,
+        23,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seen_count": 12,
+      "last_seen": 152798.23,
+      "missions": [
+        "cat_msn173",
+        "daily_tp_routine",
+        "custom_event_natal_bos_medium",
+        "fierce_cats",
+        "cat_msn172"
+      ]
+    },
+    "village#ba2a62": {
+      "scene_type": "village",
+      "dhash_hex": "ba2a629a89aca28a68a3aa99",
+      "color_sig": [
+        79,
+        111,
+        149,
+        86,
+        112,
+        150,
+        78,
+        107,
+        137,
+        87,
+        112,
+        145
+      ],
+      "seen_count": 13,
+      "last_seen": 152783.05,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#aa4b7e": {
+      "scene_type": "village",
+      "dhash_hex": "aa4b7e98efbcc2a83aa3aa99",
+      "color_sig": [
+        99,
+        132,
+        164,
+        110,
+        144,
+        170,
+        102,
+        131,
+        158,
+        98,
+        127,
+        152
+      ],
+      "seen_count": 8,
+      "last_seen": 152781.47,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#a349ae": {
+      "scene_type": "village",
+      "dhash_hex": "a349ae9ca912a4aca8a3aa99",
+      "color_sig": [
+        97,
+        124,
+        154,
+        95,
+        119,
+        154,
+        92,
+        116,
+        142,
+        92,
+        113,
+        139
+      ],
+      "seen_count": 3,
+      "last_seen": 152759.16,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#ab49ce": {
+      "scene_type": "village",
+      "dhash_hex": "ab49ceb78b50b588a8a3aa99",
+      "color_sig": [
+        58,
+        75,
+        92,
+        63,
+        77,
+        97,
+        56,
+        74,
+        92,
+        58,
+        75,
+        92
+      ],
+      "seen_count": 1,
+      "last_seen": 152757.62,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#ba6320": {
+      "scene_type": "unknown",
+      "dhash_hex": "ba63200203e0e20803a3aa99",
+      "color_sig": [
+        201,
+        207,
+        211,
+        212,
+        219,
+        223,
+        138,
+        152,
+        164,
+        137,
+        152,
+        167
+      ],
+      "seen_count": 1,
+      "last_seen": 152274.3,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#b96db4": {
+      "scene_type": "village",
+      "dhash_hex": "b96db4930b309281a4a3aa99",
+      "color_sig": [
+        43,
+        67,
+        91,
+        58,
+        87,
+        116,
+        63,
+        87,
+        113,
+        68,
+        93,
+        123
+      ],
+      "seen_count": 5,
+      "last_seen": 152054.15,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "battle#ae0870": {
+      "scene_type": "battle",
+      "dhash_hex": "ae08708e0ac4ac01b6a3aa99",
+      "color_sig": [
+        47,
+        72,
+        87,
+        84,
+        104,
+        118,
+        59,
+        82,
+        102,
+        61,
+        80,
+        101
+      ],
+      "seen_count": 1,
+      "last_seen": 152007.69,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#ab6966": {
+      "scene_type": "unknown",
+      "dhash_hex": "ab696606c2f09745c2dc2c42",
+      "color_sig": [
+        55,
+        85,
+        116,
+        135,
+        140,
+        144,
+        75,
+        94,
+        113,
+        128,
+        126,
+        120
+      ],
+      "seen_count": 2,
+      "last_seen": 151898.08,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "mission_list#ab6962": {
+      "scene_type": "mission_list",
+      "dhash_hex": "ab696207a2ca96a5c2dc2c42",
+      "color_sig": [
+        55,
+        85,
+        117,
+        114,
+        123,
+        130,
+        75,
+        95,
+        113,
+        124,
+        124,
+        120
+      ],
+      "seen_count": 15,
+      "last_seen": 151897.83,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "mission_list#ab6968": {
+      "scene_type": "mission_list",
+      "dhash_hex": "ab69680642f0978501dcac42",
+      "color_sig": [
+        55,
+        85,
+        117,
+        130,
+        135,
+        138,
+        74,
+        93,
+        112,
+        105,
+        104,
+        101
+      ],
+      "seen_count": 3,
+      "last_seen": 151894.13,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#b16db4": {
+      "scene_type": "unknown",
+      "dhash_hex": "b16db4930b789781f8a6aa99",
+      "color_sig": [
+        43,
+        67,
+        90,
+        62,
+        90,
+        118,
+        64,
+        89,
+        115,
+        128,
+        143,
+        162
+      ],
+      "seen_count": 1,
+      "last_seen": 151874.61,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#b96db4": {
+      "scene_type": "unknown",
+      "dhash_hex": "b96db4cb0eb0ca81a4a3aa99",
+      "color_sig": [
+        41,
+        65,
+        86,
+        58,
+        87,
+        116,
+        62,
+        86,
+        111,
+        67,
+        90,
+        119
+      ],
+      "seen_count": 12,
+      "last_seen": 151872.99,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#ab44cc": {
+      "scene_type": "unknown",
+      "dhash_hex": "ab44cc079265455957a3aa99",
+      "color_sig": [
+        162,
+        178,
+        188,
+        169,
+        181,
+        187,
+        95,
+        115,
+        135,
+        112,
+        124,
+        131
+      ],
+      "seen_count": 2,
+      "last_seen": 151851.86,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "battle#a52b20": {
+      "scene_type": "battle",
+      "dhash_hex": "a52b20b10310b501b7a3aa99",
+      "color_sig": [
+        42,
+        64,
+        84,
+        39,
+        59,
+        76,
+        58,
+        80,
+        101,
+        60,
+        80,
+        98
+      ],
+      "seen_count": 1,
+      "last_seen": 151843.79,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "unknown#b82f42": {
+      "scene_type": "unknown",
+      "dhash_hex": "b82f42b80282ca8186a3aa99",
+      "color_sig": [
+        78,
+        121,
+        170,
+        54,
+        84,
+        110,
+        60,
+        85,
+        120,
+        61,
+        80,
+        103
+      ],
+      "seen_count": 5,
+      "last_seen": 151779.21,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "minigame_seal#b82f40": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "b82f40b80282ca2087a3aa99",
+      "color_sig": [
+        74,
+        113,
+        168,
+        50,
+        73,
+        110,
+        64,
+        89,
+        130,
+        63,
+        85,
+        116
+      ],
+      "seen_count": 5,
+      "last_seen": 151778.13,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "unknown#ba2780": {
+      "scene_type": "unknown",
+      "dhash_hex": "ba2780bc02ac4aa0d7a3aa99",
+      "color_sig": [
+        102,
+        134,
+        178,
+        78,
+        100,
+        121,
+        64,
+        89,
+        130,
+        64,
+        86,
+        116
+      ],
+      "seen_count": 16,
+      "last_seen": 151777.45,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "unknown#a90240": {
+      "scene_type": "unknown",
+      "dhash_hex": "a902409882cccaa0f7a3aa99",
+      "color_sig": [
+        107,
+        126,
+        152,
+        79,
+        97,
+        115,
+        63,
+        86,
+        118,
+        64,
+        85,
+        113
+      ],
+      "seen_count": 3,
+      "last_seen": 151718.17,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "village#34b36d": {
+      "scene_type": "village",
+      "dhash_hex": "34b36d4e5f8b54574f5ce9c5",
+      "color_sig": [
+        173,
+        175,
+        150,
+        165,
+        178,
+        152,
+        84,
+        115,
+        143,
+        77,
+        86,
+        117
+      ],
+      "seen_count": 1,
+      "last_seen": 151627.71,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#220001": {
+      "scene_type": "village",
+      "dhash_hex": "2200019a06814c15c10c1001",
+      "color_sig": [
+        22,
+        60,
+        86,
+        22,
+        56,
+        81,
+        23,
+        56,
+        78,
+        22,
+        55,
+        76
+      ],
+      "seen_count": 1,
+      "last_seen": 151598.72,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "village#418c95": {
+      "scene_type": "village",
+      "dhash_hex": "418c953864d99971864d9187",
+      "color_sig": [
+        249,
+        249,
+        249,
+        249,
+        249,
+        249,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247
+      ],
+      "seen_count": 1,
+      "last_seen": 143725.22,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#ba2a62": {
+      "scene_type": "unknown",
+      "dhash_hex": "ba2a629ac9aaa2ca68a3aa99",
+      "color_sig": [
+        78,
+        110,
+        148,
+        83,
+        109,
+        147,
+        78,
+        107,
+        137,
+        86,
+        111,
+        144
+      ],
+      "seen_count": 25,
+      "last_seen": 141489.02,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#aa4bbe": {
+      "scene_type": "unknown",
+      "dhash_hex": "aa4bbe982eb8c2a838a3aa99",
+      "color_sig": [
+        99,
+        134,
+        168,
+        110,
+        146,
+        173,
+        100,
+        131,
+        156,
+        98,
+        131,
+        152
+      ],
+      "seen_count": 21,
+      "last_seen": 141487.41,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#ab49ce": {
+      "scene_type": "unknown",
+      "dhash_hex": "ab49ceb78b50b58828a3aa99",
+      "color_sig": [
+        59,
+        76,
+        92,
+        63,
+        78,
+        97,
+        56,
+        74,
+        91,
+        58,
+        74,
+        92
+      ],
+      "seen_count": 1,
+      "last_seen": 141444.16,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#a349ae": {
+      "scene_type": "unknown",
+      "dhash_hex": "a349ae9ca912a4aca8a3aa99",
+      "color_sig": [
+        97,
+        124,
+        154,
+        95,
+        119,
+        154,
+        92,
+        116,
+        141,
+        92,
+        113,
+        139
+      ],
+      "seen_count": 63,
+      "last_seen": 141442.55,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#ab6000": {
+      "scene_type": "unknown",
+      "dhash_hex": "ab60001c01c00c0000000e99",
+      "color_sig": [
+        13,
+        23,
+        30,
+        13,
+        20,
+        26,
+        11,
+        20,
+        29,
+        11,
+        20,
+        29
+      ],
+      "seen_count": 5,
+      "last_seen": 141383.29,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#aa4f30": {
+      "scene_type": "unknown",
+      "dhash_hex": "aa4f30e188ce96e842a3aa99",
+      "color_sig": [
+        116,
+        167,
+        190,
+        121,
+        171,
+        191,
+        71,
+        101,
+        129,
+        74,
+        102,
+        129
+      ],
+      "seen_count": 32,
+      "last_seen": 141372.19,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#aa4f18": {
+      "scene_type": "unknown",
+      "dhash_hex": "aa4f18e18c38c38842a3aa99",
+      "color_sig": [
+        122,
+        176,
+        201,
+        129,
+        181,
+        202,
+        78,
+        109,
+        136,
+        79,
+        110,
+        137
+      ],
+      "seen_count": 90,
+      "last_seen": 141321.55,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#aa4f70_1": {
+      "scene_type": "unknown",
+      "dhash_hex": "aa4f70e58cecccca2da3aa99",
+      "color_sig": [
+        118,
+        169,
+        192,
+        127,
+        178,
+        196,
+        77,
+        104,
+        127,
+        80,
+        105,
+        128
+      ],
+      "seen_count": 28,
+      "last_seen": 141318.4,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#aa4f70": {
+      "scene_type": "unknown",
+      "dhash_hex": "aa4f70e78c38e3093da3aa99",
+      "color_sig": [
+        123,
+        177,
+        201,
+        134,
+        186,
+        204,
+        80,
+        109,
+        132,
+        83,
+        111,
+        133
+      ],
+      "seen_count": 43,
+      "last_seen": 141208.97,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#a36eb8": {
+      "scene_type": "unknown",
+      "dhash_hex": "a36eb8e8cef4ef0934a3aa99",
+      "color_sig": [
+        87,
+        108,
+        132,
+        93,
+        116,
+        141,
+        84,
+        110,
+        141,
+        91,
+        117,
+        143
+      ],
+      "seen_count": 1,
+      "last_seen": 140931.29,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "battle#b1669e": {
+      "scene_type": "battle",
+      "dhash_hex": "b1669ead3002806077a3aa99",
+      "color_sig": [
+        48,
+        66,
+        86,
+        45,
+        61,
+        83,
+        63,
+        85,
+        113,
+        63,
+        83,
+        111
+      ],
+      "seen_count": 24,
+      "last_seen": 140907.76,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#ba6acc_1": {
+      "scene_type": "unknown",
+      "dhash_hex": "ba6accae2ac2ce30d5a3aa99",
+      "color_sig": [
+        41,
+        58,
+        81,
+        40,
+        54,
+        80,
+        66,
+        85,
+        113,
+        66,
+        85,
+        111
+      ],
+      "seen_count": 3,
+      "last_seen": 140900.47,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#b36a8e_1": {
+      "scene_type": "unknown",
+      "dhash_hex": "b36a8ead2a028020f7a3aa99",
+      "color_sig": [
+        34,
+        53,
+        75,
+        31,
+        48,
+        69,
+        62,
+        84,
+        113,
+        63,
+        84,
+        111
+      ],
+      "seen_count": 36,
+      "last_seen": 140897.24,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#ba6acc": {
+      "scene_type": "unknown",
+      "dhash_hex": "ba6accae86ccd6107ba3aa99",
+      "color_sig": [
+        40,
+        56,
+        79,
+        45,
+        62,
+        82,
+        63,
+        84,
+        114,
+        67,
+        85,
+        112
+      ],
+      "seen_count": 10,
+      "last_seen": 140793.77,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#b9629e": {
+      "scene_type": "unknown",
+      "dhash_hex": "b9629eacaa58c850f7a3aa99",
+      "color_sig": [
+        49,
+        68,
+        88,
+        45,
+        62,
+        80,
+        63,
+        86,
+        114,
+        63,
+        84,
+        111
+      ],
+      "seen_count": 2,
+      "last_seen": 140791.85,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#a96640": {
+      "scene_type": "unknown",
+      "dhash_hex": "a96640b832828020f7a3aa99",
+      "color_sig": [
+        82,
+        100,
+        119,
+        62,
+        78,
+        99,
+        63,
+        85,
+        113,
+        63,
+        83,
+        111
+      ],
+      "seen_count": 4,
+      "last_seen": 140782.87,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#a36e98_1": {
+      "scene_type": "unknown",
+      "dhash_hex": "a36e98d8c9d2aca9ac2ececd",
+      "color_sig": [
+        69,
+        89,
+        110,
+        72,
+        92,
+        112,
+        52,
+        69,
+        91,
+        50,
+        67,
+        85
+      ],
+      "seen_count": 1,
+      "last_seen": 140770.24,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "village#a9698d": {
+      "scene_type": "village",
+      "dhash_hex": "a9698d2416412f41e9a6aa11",
+      "color_sig": [
+        36,
+        61,
+        83,
+        39,
+        62,
+        82,
+        42,
+        55,
+        69,
+        49,
+        61,
+        74
+      ],
+      "seen_count": 3,
+      "last_seen": 140762.12,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#a36350": {
+      "scene_type": "unknown",
+      "dhash_hex": "a36350b42b72b32323b32a99",
+      "color_sig": [
+        20,
+        53,
+        79,
+        16,
+        50,
+        76,
+        28,
+        61,
+        81,
+        22,
+        58,
+        80
+      ],
+      "seen_count": 2,
+      "last_seen": 140732.28,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#b36c8e": {
+      "scene_type": "unknown",
+      "dhash_hex": "b36c8ec5a69a703125a3aa99",
+      "color_sig": [
+        26,
+        56,
+        101,
+        30,
+        50,
+        69,
+        58,
+        81,
+        120,
+        64,
+        84,
+        111
+      ],
+      "seen_count": 1,
+      "last_seen": 140710.06,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#a36e98": {
+      "scene_type": "unknown",
+      "dhash_hex": "a36e988889d48ca8e8bc8e89",
+      "color_sig": [
+        73,
+        93,
+        114,
+        61,
+        79,
+        97,
+        49,
+        66,
+        87,
+        43,
+        57,
+        74
+      ],
+      "seen_count": 1,
+      "last_seen": 140602.42,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "popup#ab43a0": {
+      "scene_type": "popup",
+      "dhash_hex": "ab43a03803801c0000000000",
+      "color_sig": [
+        14,
+        22,
+        28,
+        14,
+        20,
+        25,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "seen_count": 6,
+      "last_seen": 140584.95,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "minigame_seal#a36575": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "a36575633933933383001001",
+      "color_sig": [
+        92,
+        127,
+        126,
+        84,
+        119,
+        116,
+        29,
+        65,
+        98,
+        19,
+        59,
+        97
+      ],
+      "seen_count": 11,
+      "last_seen": 140560.04,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "minigame_seal#ab4000": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "ab4000000000000000000000",
+      "color_sig": [
+        4,
+        12,
+        18,
+        4,
+        10,
+        15,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seen_count": 2,
+      "last_seen": 140543.09,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "minigame_seal#4d9187": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "4d91871864d91873864d9987",
+      "color_sig": [
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247,
+        247
+      ],
+      "seen_count": 1,
+      "last_seen": 140539.79,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "minigame_seal#a9698d": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "a9698d0c93eb1ac1e9a3aa99",
+      "color_sig": [
+        91,
+        106,
+        120,
+        98,
+        113,
+        125,
+        89,
+        109,
+        133,
+        104,
+        122,
+        142
+      ],
+      "seen_count": 12,
+      "last_seen": 140538.22,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "minigame_seal#a961b5": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "a961b5111353185183a3aa99",
+      "color_sig": [
+        53,
+        79,
+        93,
+        57,
+        80,
+        89,
+        68,
+        91,
+        114,
+        75,
+        94,
+        118
+      ],
+      "seen_count": 1,
+      "last_seen": 140533.39,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "minigame_seal#ba62cc": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "ba62ccce82ccd6103ba3aa99",
+      "color_sig": [
+        43,
+        59,
+        82,
+        45,
+        62,
+        82,
+        65,
+        86,
+        114,
+        67,
+        86,
+        112
+      ],
+      "seen_count": 5,
+      "last_seen": 140430.58,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "minigame_seal#b3628e": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "b3628ea88a1c8230a7a3aa99",
+      "color_sig": [
+        35,
+        53,
+        75,
+        36,
+        55,
+        71,
+        63,
+        85,
+        113,
+        64,
+        85,
+        111
+      ],
+      "seen_count": 10,
+      "last_seen": 140401.36,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#836b8a": {
+      "scene_type": "unknown",
+      "dhash_hex": "836b8a7aa6d9eec9361b2e93",
+      "color_sig": [
+        61,
+        81,
+        104,
+        77,
+        99,
+        119,
+        60,
+        80,
+        106,
+        69,
+        89,
+        110
+      ],
+      "seen_count": 2,
+      "last_seen": 140381.5,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#834c88": {
+      "scene_type": "unknown",
+      "dhash_hex": "834c88baeadaced1a41e6e94",
+      "color_sig": [
+        61,
+        82,
+        105,
+        78,
+        99,
+        119,
+        53,
+        71,
+        95,
+        59,
+        78,
+        97
+      ],
+      "seen_count": 2,
+      "last_seen": 140107.87,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#b26e88": {
+      "scene_type": "unknown",
+      "dhash_hex": "b26e88e88ec8cd0ad0110e99",
+      "color_sig": [
+        59,
+        75,
+        94,
+        41,
+        54,
+        69,
+        31,
+        44,
+        62,
+        25,
+        37,
+        50
+      ],
+      "seen_count": 1,
+      "last_seen": 139945.14,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "popup#af4fe6": {
+      "scene_type": "popup",
+      "dhash_hex": "af4fe68aa8dc9ec9c8a3aa99",
+      "color_sig": [
+        38,
+        60,
+        86,
+        49,
+        72,
+        98,
+        71,
+        92,
+        126,
+        77,
+        107,
+        136
+      ],
+      "seen_count": 2,
+      "last_seen": 139847.36,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "village#0c64cd": {
+      "scene_type": "village",
+      "dhash_hex": "0c64cd505001001001001001",
+      "color_sig": [
+        57,
+        123,
+        172,
+        52,
+        110,
+        154,
+        32,
+        64,
+        86,
+        32,
+        65,
+        89
+      ],
+      "seen_count": 1,
+      "last_seen": 139799.14,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "minigame_seal#a34350": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "a34350bc0370310331b32a99",
+      "color_sig": [
+        20,
+        53,
+        79,
+        19,
+        54,
+        77,
+        24,
+        59,
+        81,
+        22,
+        58,
+        81
+      ],
+      "seen_count": 1,
+      "last_seen": 139773.64,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "minigame_seal#83c638": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "83c638db11e017822fa7aa99",
+      "color_sig": [
+        60,
+        68,
+        74,
+        133,
+        139,
+        144,
+        23,
+        31,
+        38,
+        112,
+        119,
+        126
+      ],
+      "seen_count": 1,
+      "last_seen": 139771.31,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "battle#b3668e": {
+      "scene_type": "battle",
+      "dhash_hex": "b3668eac88dc8370b7a3aa99",
+      "color_sig": [
+        43,
+        61,
+        82,
+        46,
+        65,
+        80,
+        62,
+        84,
+        113,
+        64,
+        85,
+        111
+      ],
+      "seen_count": 3,
+      "last_seen": 139727.52,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "battle#b3628e": {
+      "scene_type": "battle",
+      "dhash_hex": "b3628eec84dcc0807ba3aa99",
+      "color_sig": [
+        41,
+        60,
+        79,
+        45,
+        65,
+        80,
+        61,
+        84,
+        113,
+        64,
+        84,
+        111
+      ],
+      "seen_count": 11,
+      "last_seen": 139680.99,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "minigame_seal#ba27d0": {
+      "scene_type": "minigame_seal",
+      "dhash_hex": "ba27d09a8aacca90d7a3aa99",
+      "color_sig": [
+        88,
+        123,
+        173,
+        72,
+        95,
+        118,
+        64,
+        89,
+        130,
+        64,
+        86,
+        116
+      ],
+      "seen_count": 6,
+      "last_seen": 139676.86,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#a9668e": {
+      "scene_type": "unknown",
+      "dhash_hex": "a9668eb0829c8190f7a3aa99",
+      "color_sig": [
+        64,
+        82,
+        101,
+        61,
+        79,
+        94,
+        63,
+        85,
+        113,
+        64,
+        85,
+        111
+      ],
+      "seen_count": 1,
+      "last_seen": 139669.42,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#b36a8e": {
+      "scene_type": "unknown",
+      "dhash_hex": "b36a8ee8861c406077a3aa99",
+      "color_sig": [
+        33,
+        52,
+        72,
+        36,
+        55,
+        71,
+        61,
+        84,
+        113,
+        63,
+        83,
+        110
+      ],
+      "seen_count": 23,
+      "last_seen": 139668.28,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "battle#ba62cc": {
+      "scene_type": "battle",
+      "dhash_hex": "ba62ccae82ccde10b3a3aa99",
+      "color_sig": [
+        40,
+        56,
+        80,
+        45,
+        61,
+        81,
+        66,
+        86,
+        113,
+        67,
+        86,
+        112
+      ],
+      "seen_count": 2,
+      "last_seen": 139625.78,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "battle#b3628c": {
+      "scene_type": "battle",
+      "dhash_hex": "b3628c68861c4430d7a3aa99",
+      "color_sig": [
+        31,
+        49,
+        73,
+        35,
+        55,
+        72,
+        61,
+        84,
+        114,
+        63,
+        84,
+        110
+      ],
+      "seen_count": 12,
+      "last_seen": 139606.15,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "map_walk#a9298d": {
+      "scene_type": "map_walk",
+      "dhash_hex": "a9298d0c93eb1ac1e9a3aa99",
+      "color_sig": [
+        91,
+        105,
+        120,
+        98,
+        113,
+        125,
+        89,
+        109,
+        133,
+        104,
+        122,
+        142
+      ],
+      "seen_count": 1,
+      "last_seen": 139532.2,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "unknown#a36775": {
+      "scene_type": "unknown",
+      "dhash_hex": "a36775633933933343001001",
+      "color_sig": [
+        91,
+        127,
+        126,
+        84,
+        119,
+        116,
+        28,
+        64,
+        97,
+        18,
+        60,
+        96
+      ],
+      "seen_count": 8,
+      "last_seen": 139519.89,
+      "missions": [
+        "custom_event_natal_minigame",
+        "fierce_cats",
+        "eudemon_garden"
+      ]
+    },
+    "unknown#a33111": {
+      "scene_type": "unknown",
+      "dhash_hex": "a33111d33b110c3001001001",
+      "color_sig": [
+        60,
+        93,
+        129,
+        34,
+        79,
+        125,
+        13,
+        51,
+        83,
+        14,
+        52,
+        85
+      ],
+      "seen_count": 1,
+      "last_seen": 139519.16,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "village#c3ce98": {
+      "scene_type": "village",
+      "dhash_hex": "c3ce98ec6ef09b0a6ba1bfc0",
+      "color_sig": [
+        95,
+        115,
+        145,
+        113,
+        135,
+        160,
+        69,
+        95,
+        124,
+        70,
+        95,
+        119
+      ],
+      "seen_count": 69,
+      "last_seen": 139508.53,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "village#9b5131": {
+      "scene_type": "village",
+      "dhash_hex": "9b51313313c7185a3ba1bfc0",
+      "color_sig": [
+        61,
+        80,
+        90,
+        68,
+        88,
+        96,
+        61,
+        85,
+        109,
+        62,
+        84,
+        108
+      ],
+      "seen_count": 2,
+      "last_seen": 139499.39,
+      "missions": [
+        "eudemon_garden"
+      ]
+    },
+    "mission_list#995089": {
+      "scene_type": "mission_list",
+      "dhash_hex": "9950891d92ae1e4a3ba1bfc0",
+      "color_sig": [
+        106,
+        114,
+        126,
+        120,
+        131,
+        140,
+        72,
+        95,
+        120,
+        80,
+        100,
+        123
+      ],
+      "seen_count": 436,
+      "last_seen": 139498.42,
+      "missions": [
+        "cat_msn172",
+        "eudemon_garden"
+      ]
+    },
+    "mission_list#ab43a0": {
+      "scene_type": "mission_list",
+      "dhash_hex": "ab43a03803801c0000000000",
+      "color_sig": [
+        13,
+        21,
+        27,
+        13,
+        19,
+        24,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "seen_count": 7,
+      "last_seen": 139497.17,
+      "missions": [
+        "cat_msn172",
+        "eudemon_garden"
+      ]
+    },
+    "mission_list#86e07a": {
+      "scene_type": "mission_list",
+      "dhash_hex": "86e07a6f8a688f094acdadc0",
+      "color_sig": [
+        60,
+        88,
+        119,
+        128,
+        137,
+        160,
+        56,
+        74,
+        93,
+        66,
+        82,
+        129
+      ],
+      "seen_count": 7,
+      "last_seen": 139447.44,
+      "missions": [
+        "cat_msn172",
+        "cat_msn174",
+        "cat_msn173"
+      ]
+    },
+    "battle#8b6a48": {
+      "scene_type": "battle",
+      "dhash_hex": "8b6a480d52d0ad4dda55a4da",
+      "color_sig": [
+        56,
+        91,
+        123,
+        90,
+        113,
+        127,
+        65,
+        86,
+        105,
+        86,
+        110,
+        121
+      ],
+      "seen_count": 1,
+      "last_seen": 21330.33,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "mission_room#8b6001": {
+      "scene_type": "mission_room",
+      "dhash_hex": "8b6001745d6104542022a492",
+      "color_sig": [
+        54,
+        83,
+        111,
+        47,
+        69,
+        84,
+        35,
+        59,
+        79,
+        32,
+        53,
+        69
+      ],
+      "seen_count": 1,
+      "last_seen": 21328.59,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#a9298d": {
+      "scene_type": "village",
+      "dhash_hex": "a9298d0c936a1ac1e9e1ae99",
+      "color_sig": [
+        90,
+        106,
+        120,
+        101,
+        116,
+        128,
+        88,
+        107,
+        133,
+        103,
+        121,
+        142
+      ],
+      "seen_count": 5,
+      "last_seen": 21327.08,
+      "missions": [
+        "cat_msn174",
+        "fierce_cats"
+      ]
+    },
+    "village#1303e0": {
+      "scene_type": "village",
+      "dhash_hex": "1303e03c03c00000000000c0",
+      "color_sig": [
+        34,
+        77,
+        106,
+        34,
+        79,
+        108,
+        21,
+        53,
+        78,
+        21,
+        53,
+        78
+      ],
+      "seen_count": 2,
+      "last_seen": 21324.59,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#a36575": {
+      "scene_type": "village",
+      "dhash_hex": "a36575633933933383001001",
+      "color_sig": [
+        92,
+        127,
+        126,
+        84,
+        119,
+        116,
+        29,
+        65,
+        98,
+        19,
+        59,
+        97
+      ],
+      "seen_count": 57,
+      "last_seen": 21321.99,
+      "missions": [
+        "fierce_cats",
+        "turkey_pumpkin"
+      ]
+    },
+    "village#ab8829": {
+      "scene_type": "village",
+      "dhash_hex": "ab88299bcde22653f1001001",
+      "color_sig": [
+        115,
+        115,
+        96,
+        105,
+        109,
+        97,
+        43,
+        68,
+        96,
+        49,
+        76,
+        102
+      ],
+      "seen_count": 2,
+      "last_seen": 21306.06,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "village#912000": {
+      "scene_type": "village",
+      "dhash_hex": "912000000000000000000000",
+      "color_sig": [
+        19,
+        68,
+        103,
+        21,
+        67,
+        101,
+        21,
+        55,
+        79,
+        21,
+        55,
+        79
+      ],
+      "seen_count": 6,
+      "last_seen": 101.4,
+      "missions": [
+        "fierce_cats",
+        "cat_msn173"
+      ]
+    },
+    "mission_room#ab6a48": {
+      "scene_type": "mission_room",
+      "dhash_hex": "ab6a480d52d0ad4dca1dad92",
+      "color_sig": [
+        56,
+        89,
+        122,
+        90,
+        113,
+        127,
+        65,
+        86,
+        103,
+        87,
+        110,
+        121
+      ],
+      "seen_count": 41,
+      "last_seen": 21368.07,
+      "missions": [
+        "cat_msn174",
+        "fierce_cats",
+        "turkey_pumpkin"
+      ]
+    },
+    "mission_room#84e2c4": {
+      "scene_type": "mission_room",
+      "dhash_hex": "84e2c46d52d4ad05d245acc8",
+      "color_sig": [
+        61,
+        93,
+        123,
+        99,
+        124,
+        129,
+        59,
+        79,
+        97,
+        76,
+        95,
+        114
+      ],
+      "seen_count": 4,
+      "last_seen": 21249.32,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "mission_room#8c0805": {
+      "scene_type": "mission_room",
+      "dhash_hex": "8c08053416518420214a44c1",
+      "color_sig": [
+        64,
+        80,
+        94,
+        47,
+        65,
+        78,
+        29,
+        50,
+        68,
+        30,
+        52,
+        69
+      ],
+      "seen_count": 1,
+      "last_seen": 21242.79,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#99d1ad": {
+      "scene_type": "village",
+      "dhash_hex": "99d1ad4d91aa2ecb47a32ec9",
+      "color_sig": [
+        101,
+        110,
+        121,
+        112,
+        122,
+        131,
+        77,
+        99,
+        123,
+        89,
+        108,
+        129
+      ],
+      "seen_count": 4,
+      "last_seen": 21241.8,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#8003a0": {
+      "scene_type": "village",
+      "dhash_hex": "8003a03a03a03a00c00000c0",
+      "color_sig": [
+        25,
+        26,
+        26,
+        30,
+        31,
+        31,
+        7,
+        9,
+        12,
+        8,
+        11,
+        13
+      ],
+      "seen_count": 1,
+      "last_seen": 21237.26,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#777433": {
+      "scene_type": "village",
+      "dhash_hex": "7774332339333930000011c1",
+      "color_sig": [
+        92,
+        125,
+        132,
+        79,
+        116,
+        121,
+        21,
+        55,
+        86,
+        16,
+        54,
+        89
+      ],
+      "seen_count": 19,
+      "last_seen": 21235.47,
+      "missions": [
+        "eudemon_garden",
+        "fierce_cats"
+      ]
+    },
+    "village#8a8cb5": {
+      "scene_type": "village",
+      "dhash_hex": "8a8cb5dc2b631f13610000c1",
+      "color_sig": [
+        122,
+        117,
+        94,
+        105,
+        115,
+        99,
+        34,
+        62,
+        90,
+        41,
+        69,
+        95
+      ],
+      "seen_count": 1,
+      "last_seen": 21217.46,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#3201a0": {
+      "scene_type": "village",
+      "dhash_hex": "3201a04814c90c1000000000",
+      "color_sig": [
+        23,
+        59,
+        83,
+        22,
+        56,
+        79,
+        21,
+        55,
+        79,
+        21,
+        55,
+        79
+      ],
+      "seen_count": 20,
+      "last_seen": 21209.92,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "village#2bc34f": {
+      "scene_type": "village",
+      "dhash_hex": "2bc34f3694e758b74d7c7587",
+      "color_sig": [
+        152,
+        158,
+        134,
+        162,
+        170,
+        140,
+        111,
+        141,
+        165,
+        87,
+        96,
+        130
+      ],
+      "seen_count": 1,
+      "last_seen": 6598.59,
+      "missions": [
+        "fierce_cats"
+      ]
+    },
+    "mission_room#ab43a0": {
+      "scene_type": "mission_room",
+      "dhash_hex": "ab43a03803801c0000000000",
+      "color_sig": [
+        13,
+        20,
+        26,
+        13,
+        18,
+        24,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "seen_count": 1,
+      "last_seen": 6465.63,
+      "missions": [
+        "cat_msn174"
+      ]
+    },
+    "story_dialog#ab445c": {
+      "scene_type": "story_dialog",
+      "dhash_hex": "ab445c07107707f23fe1ae99",
+      "color_sig": [
+        147,
+        166,
+        179,
+        156,
+        170,
+        181,
+        64,
+        89,
+        117,
+        69,
+        93,
+        117
+      ],
+      "seen_count": 1,
+      "last_seen": 6463.95,
+      "missions": [
+        "cat_msn174"
+      ]
+    },
+    "story_dialog#aa44ce": {
+      "scene_type": "story_dialog",
+      "dhash_hex": "aa44ce165267800003a3aa99",
+      "color_sig": [
+        172,
+        186,
+        196,
+        178,
+        188,
+        195,
+        122,
+        137,
+        152,
+        124,
+        138,
+        152
+      ],
+      "seen_count": 4,
+      "last_seen": 6463.04,
+      "missions": [
+        "fierce_cats",
+        "cat_msn174"
+      ]
+    },
+    "story_dialog#ab4041": {
+      "scene_type": "story_dialog",
+      "dhash_hex": "ab40411c01c00d1003e1ae99",
+      "color_sig": [
+        26,
+        34,
+        40,
+        28,
+        33,
+        39,
+        41,
+        56,
+        74,
+        43,
+        57,
+        71
+      ],
+      "seen_count": 2,
+      "last_seen": 6461.25,
+      "missions": [
+        "cat_msn174"
+      ]
+    }
+  },
+  "transitions": {
+    "minigame_card#8cc144|card_click_card": {
+      "from_scene": "minigame_card#8cc144",
+      "action_name": "card_click_card",
+      "rel_x": 0.5603,
+      "rel_y": 0.3945,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "minigame_card#8cc144": 1,
+        "minigame_card#a9164c": 1
+      },
+      "ema_latency_sec": 0.373,
+      "mission_modes": [
+        "daily_tp_routine"
+      ],
+      "last_at": 319319.7
+    },
+    "minigame_card#8cc144|banner_click_continue": {
+      "from_scene": "minigame_card#8cc144",
+      "action_name": "banner_click_continue",
+      "rel_x": 0.5089,
+      "rel_y": 0.5695,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "story_dialog#88c04c": 1
+      },
+      "ema_latency_sec": 0.021,
+      "mission_modes": [
+        "daily_tp_routine"
+      ],
+      "last_at": 319287.31
+    },
+    "minigame_card#88c074|btn_mission_room": {
+      "from_scene": "minigame_card#88c074",
+      "action_name": "btn_mission_room",
+      "rel_x": 0.3398,
+      "rel_y": 0.3533,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "mission_room#88c00c": 1
+      },
+      "ema_latency_sec": 0.051,
+      "mission_modes": [
+        "daily_tp_routine"
+      ],
+      "last_at": 319295.78
+    },
+    "minigame_card#84c514|character_slot_1": {
+      "from_scene": "minigame_card#84c514",
+      "action_name": "character_slot_1",
+      "rel_x": 0.4443,
+      "rel_y": 0.5695,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "minigame_card#51488c": 1
+      },
+      "ema_latency_sec": 0.264,
+      "mission_modes": [
+        "cat_msn171"
+      ],
+      "last_at": 319328.11
+    },
+    "minigame_card#51488c|btn_play_character": {
+      "from_scene": "minigame_card#51488c",
+      "action_name": "btn_play_character",
+      "rel_x": 0.6602,
+      "rel_y": 0.7452,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#51488c": 1
+      },
+      "ema_latency_sec": 0.355,
+      "mission_modes": [
+        "cat_msn171"
+      ],
+      "last_at": 319329.33
+    },
+    "unknown#ba6380|generic_forest_walk": {
+      "from_scene": "unknown#ba6380",
+      "action_name": "generic_forest_walk",
+      "rel_x": 0.45,
+      "rel_y": 0.3921,
+      "attempts": 4,
+      "successes": 4,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "map_walk#a9699d": 1,
+        "map_walk#ab0ef8": 1,
+        "map_walk#ba6380": 1,
+        "map_walk#ab4000": 1
+      },
+      "ema_latency_sec": 0.048,
+      "mission_modes": [
+        "daily_tp_routine",
+        "cat_msn171"
+      ],
+      "last_at": 136080.56
+    },
+    "unknown#a9698d|learned_patch_1": {
+      "from_scene": "unknown#a9698d",
+      "action_name": "learned_patch_1",
+      "rel_x": 0.0487,
+      "rel_y": 0.5548,
+      "attempts": 4,
+      "successes": 4,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#ab4749": 3,
+        "village#1c03a0": 1
+      },
+      "ema_latency_sec": 0.051,
+      "mission_modes": [
+        "custom_event_turkery_minigame",
+        "custom_event_natal_minigame"
+      ],
+      "last_at": 47373.76
+    },
+    "unknown#a9698d|btn_recruit": {
+      "from_scene": "unknown#a9698d",
+      "action_name": "btn_recruit",
+      "rel_x": 0.4664,
+      "rel_y": 0.9355,
+      "attempts": 8,
+      "successes": 8,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a9298d": 6,
+        "village#a9698d": 2
+      },
+      "ema_latency_sec": 0.056,
+      "mission_modes": [
+        "custom_event_natal_bos_normal",
+        "eudemon_garden",
+        "fierce_cats"
+      ],
+      "last_at": 151880.36
+    },
+    "unknown#a36775|btn_play_character": {
+      "from_scene": "unknown#a36775",
+      "action_name": "btn_play_character",
+      "rel_x": 0.8343,
+      "rel_y": 0.679,
+      "attempts": 6,
+      "successes": 6,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a36775": 6
+      },
+      "ema_latency_sec": 0.354,
+      "mission_modes": [
+        "custom_event_natal_minigame",
+        "fierce_cats",
+        "eudemon_garden"
+      ],
+      "last_at": 139520.71
+    },
+    "unknown#a9698d|learned_scene_1": {
+      "from_scene": "unknown#a9698d",
+      "action_name": "learned_scene_1",
+      "rel_x": 0.0552,
+      "rel_y": 0.4779,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#1c03a0": 1
+      },
+      "ema_latency_sec": 0.041,
+      "mission_modes": [
+        "custom_event_natal_minigame"
+      ],
+      "last_at": 44945.24
+    },
+    "unknown#ba6380|learned_patch_3": {
+      "from_scene": "unknown#ba6380",
+      "action_name": "learned_patch_3",
+      "rel_x": 0.7341,
+      "rel_y": 0.7635,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#ab43a0": 1,
+        "unknown#ab4000": 1
+      },
+      "ema_latency_sec": 0.05,
+      "mission_modes": [
+        "custom_event_turkery_minigame"
+      ],
+      "last_at": 48064.72
+    },
+    "unknown#a9698d|btn_mission_room": {
+      "from_scene": "unknown#a9698d",
+      "action_name": "btn_mission_room",
+      "rel_x": 0.1704,
+      "rel_y": 0.3394,
+      "attempts": 3,
+      "successes": 3,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "mission_room#ab4801": 1,
+        "mission_room#ab43a0": 2
+      },
+      "ema_latency_sec": 0.049,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154235.54
+    },
+    "unknown#ab6a66|btn_mission_confirm_ok": {
+      "from_scene": "unknown#ab6a66",
+      "action_name": "btn_mission_confirm_ok",
+      "rel_x": 0.9048,
+      "rel_y": 0.587,
+      "attempts": 70,
+      "successes": 70,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "map_walk#ab43a0": 18,
+        "map_walk#ab4000": 52
+      },
+      "ema_latency_sec": 0.028,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154454.5
+    },
+    "unknown#8362d0|banner_click_continue": {
+      "from_scene": "unknown#8362d0",
+      "action_name": "banner_click_continue",
+      "rel_x": 0.6651,
+      "rel_y": 0.6068,
+      "attempts": 14,
+      "successes": 14,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "story_dialog#a4082c": 12,
+        "story_dialog#8362c0": 1,
+        "story_dialog#ae086c": 1
+      },
+      "ema_latency_sec": 0.012,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154408.52
+    },
+    "village#ab4767|character_slot_1": {
+      "from_scene": "village#ab4767",
+      "action_name": "character_slot_1",
+      "rel_x": 0.4412,
+      "rel_y": 0.454,
+      "attempts": 16,
+      "successes": 16,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a36775": 12,
+        "village#a33111": 4
+      },
+      "ema_latency_sec": 0.26,
+      "mission_modes": [
+        "fierce_cats",
+        "eudemon_garden"
+      ],
+      "last_at": 154552.87
+    },
+    "village#a33111|kekkai_signpost": {
+      "from_scene": "village#a33111",
+      "action_name": "kekkai_signpost",
+      "rel_x": 0.0176,
+      "rel_y": 0.6732,
+      "attempts": 3,
+      "successes": 3,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#a36775": 2,
+        "unknown#a33111": 1
+      },
+      "ema_latency_sec": 0.229,
+      "mission_modes": [
+        "fierce_cats",
+        "eudemon_garden"
+      ],
+      "last_at": 139519.16
+    },
+    "unknown#ab6a66|custom_row_2": {
+      "from_scene": "unknown#ab6a66",
+      "action_name": "custom_row_2",
+      "rel_x": 0.5938,
+      "rel_y": 0.3795,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "mission_list#ab6a66": 1
+      },
+      "ema_latency_sec": 0.028,
+      "mission_modes": [
+        "cat_msn171"
+      ],
+      "last_at": 136055.24
+    },
+    "unknown#ab6a66|btn_mission_next_page": {
+      "from_scene": "unknown#ab6a66",
+      "action_name": "btn_mission_next_page",
+      "rel_x": 0.9083,
+      "rel_y": 0.5859,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "mission_list#ab6a66": 1
+      },
+      "ema_latency_sec": 0.058,
+      "mission_modes": [
+        "cat_msn171"
+      ],
+      "last_at": 136056.44
+    },
+    "mission_list#995089|btn_hunting_house": {
+      "from_scene": "mission_list#995089",
+      "action_name": "btn_hunting_house",
+      "rel_x": 0.3499,
+      "rel_y": 0.38,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#9b5131": 2
+      },
+      "ema_latency_sec": 0.052,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139499.39
+    },
+    "village#9b5131|btn_eudemon_garden": {
+      "from_scene": "village#9b5131",
+      "action_name": "btn_eudemon_garden",
+      "rel_x": 0.4968,
+      "rel_y": 0.2623,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#1c03a0": 2
+      },
+      "ema_latency_sec": 0.047,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139500.32
+    },
+    "village#777433|character_slot_1": {
+      "from_scene": "village#777433",
+      "action_name": "character_slot_1",
+      "rel_x": 0.4755,
+      "rel_y": 0.206,
+      "attempts": 4,
+      "successes": 2,
+      "dead_clicks": 2,
+      "to_scenes": {
+        "village#a36775": 2
+      },
+      "ema_latency_sec": 0.261,
+      "mission_modes": [
+        "eudemon_garden",
+        "fierce_cats"
+      ],
+      "last_at": 21227.93
+    },
+    "village#a961b5|btn_eudemon_garden": {
+      "from_scene": "village#a961b5",
+      "action_name": "btn_eudemon_garden",
+      "rel_x": 0.4656,
+      "rel_y": 0.3509,
+      "attempts": 8,
+      "successes": 8,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a36034": 2,
+        "village#1c03a0": 6
+      },
+      "ema_latency_sec": 0.051,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140765.96
+    },
+    "village#836eb8|eudemon_kamaitachi": {
+      "from_scene": "village#836eb8",
+      "action_name": "eudemon_kamaitachi",
+      "rel_x": 0.2263,
+      "rel_y": 0.1948,
+      "attempts": 3,
+      "successes": 3,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#1c03a0": 3
+      },
+      "ema_latency_sec": 0.05,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139656.87
+    },
+    "village#836eb8|btn_eudemon_battle": {
+      "from_scene": "village#836eb8",
+      "action_name": "btn_eudemon_battle",
+      "rel_x": 0.8053,
+      "rel_y": 0.6703,
+      "attempts": 8,
+      "successes": 8,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#a3678a": 1,
+        "unknown#836b8a": 2,
+        "unknown#834c88": 2,
+        "unknown#b26e88": 1,
+        "unknown#a36e98": 1,
+        "unknown#a36e98_1": 1
+      },
+      "ema_latency_sec": 0.048,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140770.24
+    },
+    "unknown#ba6acc|slot_B4": {
+      "from_scene": "unknown#ba6acc",
+      "action_name": "slot_B4",
+      "rel_x": 0.425,
+      "rel_y": 0.5828,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628e": 1
+      },
+      "ema_latency_sec": 0.036,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 138736.86
+    },
+    "battle#b3628e|slot_B3": {
+      "from_scene": "battle#b3628e",
+      "action_name": "slot_B3",
+      "rel_x": 0.3677,
+      "rel_y": 0.5662,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628e": 1
+      },
+      "ema_latency_sec": 0.031,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 138748.36
+    },
+    "battle#b3628e|slot_B6": {
+      "from_scene": "battle#b3628e",
+      "action_name": "slot_B6",
+      "rel_x": 0.6588,
+      "rel_y": 0.5733,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628e": 1,
+        "battle#b3628c": 1
+      },
+      "ema_latency_sec": 0.034,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 138929.09
+    },
+    "battle#b3628e|slot_B5": {
+      "from_scene": "battle#b3628e",
+      "action_name": "slot_B5",
+      "rel_x": 0.599,
+      "rel_y": 0.5626,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628c": 1
+      },
+      "ema_latency_sec": 0.025,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 138811.15
+    },
+    "battle#b3628c|btn_class_offense": {
+      "from_scene": "battle#b3628c",
+      "action_name": "btn_class_offense",
+      "rel_x": 0.5208,
+      "rel_y": 0.4517,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628c": 1
+      },
+      "ema_latency_sec": 0.045,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 138826.76
+    },
+    "battle#b3628c|slot_B3": {
+      "from_scene": "battle#b3628c",
+      "action_name": "slot_B3",
+      "rel_x": 0.3643,
+      "rel_y": 0.5796,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628c": 1,
+        "battle#ba62cc": 1
+      },
+      "ema_latency_sec": 0.038,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139625.78
+    },
+    "battle#b3628c|slot_charge": {
+      "from_scene": "battle#b3628c",
+      "action_name": "slot_charge",
+      "rel_x": 0.4667,
+      "rel_y": 0.5888,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628c": 1
+      },
+      "ema_latency_sec": 0.036,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 138889.27
+    },
+    "battle#b3628c|slot_B4": {
+      "from_scene": "battle#b3628c",
+      "action_name": "slot_B4",
+      "rel_x": 0.4104,
+      "rel_y": 0.5781,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628e": 1
+      },
+      "ema_latency_sec": 0.035,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 138897.19
+    },
+    "battle#b3628e|slot_charge": {
+      "from_scene": "battle#b3628e",
+      "action_name": "slot_charge",
+      "rel_x": 0.4792,
+      "rel_y": 0.5971,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628e": 1
+      },
+      "ema_latency_sec": 0.025,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 138905.89
+    },
+    "battle#b3628e|slot_T3": {
+      "from_scene": "battle#b3628e",
+      "action_name": "slot_T3",
+      "rel_x": 0.4302,
+      "rel_y": 0.267,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628e": 1
+      },
+      "ema_latency_sec": 0.039,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 138913.6
+    },
+    "battle#b3628c|slot_T5": {
+      "from_scene": "battle#b3628c",
+      "action_name": "slot_T5",
+      "rel_x": 0.4365,
+      "rel_y": 0.3254,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628c": 1
+      },
+      "ema_latency_sec": 0.032,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 138944.84
+    },
+    "battle#b3628c|btn_win_close": {
+      "from_scene": "battle#b3628c",
+      "action_name": "btn_win_close",
+      "rel_x": 0.7135,
+      "rel_y": 0.1538,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#a9698d": 1
+      },
+      "ema_latency_sec": 0.068,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 138960.17
+    },
+    "mission_list#86e07a|btn_mission_confirm_ok": {
+      "from_scene": "mission_list#86e07a",
+      "action_name": "btn_mission_confirm_ok",
+      "rel_x": 0.9138,
+      "rel_y": 0.4932,
+      "attempts": 3,
+      "successes": 3,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "map_walk#ab43a0": 3
+      },
+      "ema_latency_sec": 0.031,
+      "mission_modes": [
+        "cat_msn174",
+        "cat_msn173",
+        "cat_msn172"
+      ],
+      "last_at": 139246.77
+    },
+    "mission_list#86e07a|custom_row_1": {
+      "from_scene": "mission_list#86e07a",
+      "action_name": "custom_row_1",
+      "rel_x": 0.7073,
+      "rel_y": 0.1931,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "mission_list#86e07a": 1
+      },
+      "ema_latency_sec": 0.029,
+      "mission_modes": [
+        "cat_msn172"
+      ],
+      "last_at": 139447.32
+    },
+    "mission_list#995089|btn_recruit": {
+      "from_scene": "mission_list#995089",
+      "action_name": "btn_recruit",
+      "rel_x": 0.6407,
+      "rel_y": 0.8463,
+      "attempts": 2,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "mission_list#995089": 1
+      },
+      "ema_latency_sec": 0.045,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139495.41
+    },
+    "map_walk#a9298d|btn_hunting_house": {
+      "from_scene": "map_walk#a9298d",
+      "action_name": "btn_hunting_house",
+      "rel_x": 0.3406,
+      "rel_y": 0.4666,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a961b5": 1
+      },
+      "ema_latency_sec": 0.046,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139532.83
+    },
+    "unknown#ba2780|seal_click_rune": {
+      "from_scene": "unknown#ba2780",
+      "action_name": "seal_click_rune",
+      "rel_x": 0.2457,
+      "rel_y": 0.5042,
+      "attempts": 5,
+      "successes": 5,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "minigame_seal#ba27d0": 2,
+        "minigame_seal#b82f40": 3
+      },
+      "ema_latency_sec": 0.131,
+      "mission_modes": [
+        "eudemon_garden",
+        "fierce_cats"
+      ],
+      "last_at": 151778.13
+    },
+    "minigame_seal#ba27d0|kekkai_floor_seal": {
+      "from_scene": "minigame_seal#ba27d0",
+      "action_name": "kekkai_floor_seal",
+      "rel_x": 0.6302,
+      "rel_y": 0.2613,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#ba2780": 1
+      },
+      "ema_latency_sec": 0.189,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139553.48
+    },
+    "unknown#ba6acc|slot_B3": {
+      "from_scene": "unknown#ba6acc",
+      "action_name": "slot_B3",
+      "rel_x": 0.359,
+      "rel_y": 0.5699,
+      "attempts": 5,
+      "successes": 5,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628e": 1,
+        "battle#ba62cc": 1,
+        "battle#b1669e": 3
+      },
+      "ema_latency_sec": 0.031,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140796.97
+    },
+    "battle#ba62cc|slot_T5": {
+      "from_scene": "battle#ba62cc",
+      "action_name": "slot_T5",
+      "rel_x": 0.4281,
+      "rel_y": 0.3329,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628c": 1
+      },
+      "ema_latency_sec": 0.039,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139587.71
+    },
+    "battle#b3628c|slot_B2": {
+      "from_scene": "battle#b3628c",
+      "action_name": "slot_B2",
+      "rel_x": 0.3042,
+      "rel_y": 0.5704,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628c": 1
+      },
+      "ema_latency_sec": 0.031,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139606.15
+    },
+    "battle#ba62cc|slot_B4": {
+      "from_scene": "battle#ba62cc",
+      "action_name": "slot_B4",
+      "rel_x": 0.4104,
+      "rel_y": 0.5835,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3668e": 1
+      },
+      "ema_latency_sec": 0.031,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139626.94
+    },
+    "battle#b3668e|btn_win_close": {
+      "from_scene": "battle#b3668e",
+      "action_name": "btn_win_close",
+      "rel_x": 0.7219,
+      "rel_y": 0.1408,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#a9698d": 1
+      },
+      "ema_latency_sec": 0.019,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139642.9
+    },
+    "minigame_seal#ba27d0|seal_click_rune": {
+      "from_scene": "minigame_seal#ba27d0",
+      "action_name": "seal_click_rune",
+      "rel_x": 0.3167,
+      "rel_y": 0.5131,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "minigame_seal#ba27d0": 1
+      },
+      "ema_latency_sec": 0.13,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139673.38
+    },
+    "minigame_seal#ba62cc|slot_B3": {
+      "from_scene": "minigame_seal#ba62cc",
+      "action_name": "slot_B3",
+      "rel_x": 0.3605,
+      "rel_y": 0.5747,
+      "attempts": 3,
+      "successes": 3,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3628e": 1,
+        "battle#b1669e": 2
+      },
+      "ema_latency_sec": 0.037,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140405.33
+    },
+    "minigame_seal#ba62cc|slot_B2": {
+      "from_scene": "minigame_seal#ba62cc",
+      "action_name": "slot_B2",
+      "rel_x": 0.3177,
+      "rel_y": 0.5764,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3668e": 1
+      },
+      "ema_latency_sec": 0.035,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139708.39
+    },
+    "battle#b3668e|slot_T5": {
+      "from_scene": "battle#b3668e",
+      "action_name": "slot_T5",
+      "rel_x": 0.4333,
+      "rel_y": 0.3353,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b3668e": 1
+      },
+      "ema_latency_sec": 0.03,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139727.52
+    },
+    "minigame_seal#a34350|btn_win_close": {
+      "from_scene": "minigame_seal#a34350",
+      "action_name": "btn_win_close",
+      "rel_x": 0.7167,
+      "rel_y": 0.1504,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a9298d": 1
+      },
+      "ema_latency_sec": 0.09,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139775.68
+    },
+    "map_walk#af4be6|village_popup_claim": {
+      "from_scene": "map_walk#af4be6",
+      "action_name": "village_popup_claim",
+      "rel_x": 0.7812,
+      "rel_y": 0.6647,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "popup#af4fe6": 1
+      },
+      "ema_latency_sec": 0.252,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139822.87
+    },
+    "popup#af4fe6|village_popup_close_x": {
+      "from_scene": "popup#af4fe6",
+      "action_name": "village_popup_close_x",
+      "rel_x": 0.8938,
+      "rel_y": 0.1146,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "popup#a9698d": 1
+      },
+      "ema_latency_sec": 0.265,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 139824.55
+    },
+    "map_walk#af4be6|village_popup_close_x": {
+      "from_scene": "map_walk#af4be6",
+      "action_name": "village_popup_close_x",
+      "rel_x": 0.8902,
+      "rel_y": 0.1162,
+      "attempts": 4,
+      "successes": 4,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "popup#a9698d": 4
+      },
+      "ema_latency_sec": 0.261,
+      "mission_modes": [
+        "eudemon_garden",
+        "fierce_cats"
+      ],
+      "last_at": 154117.81
+    },
+    "popup#a9698d|btn_recruit": {
+      "from_scene": "popup#a9698d",
+      "action_name": "btn_recruit",
+      "rel_x": 0.6065,
+      "rel_y": 0.9324,
+      "attempts": 6,
+      "successes": 6,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "popup#ab43a0": 3,
+        "popup#a9698d": 3
+      },
+      "ema_latency_sec": 1.569,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140582.19
+    },
+    "popup#a9698d|btn_hunting_house": {
+      "from_scene": "popup#a9698d",
+      "action_name": "btn_hunting_house",
+      "rel_x": 0.3249,
+      "rel_y": 0.4761,
+      "attempts": 3,
+      "successes": 3,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a961b5": 3
+      },
+      "ema_latency_sec": 0.049,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140589.98
+    },
+    "village#836eb8|eudemon_hell_horse": {
+      "from_scene": "village#836eb8",
+      "action_name": "eudemon_hell_horse",
+      "rel_x": 0.2115,
+      "rel_y": 0.2869,
+      "attempts": 3,
+      "successes": 3,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#1c03a0": 3
+      },
+      "ema_latency_sec": 0.047,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140379.2
+    },
+    "battle#b1669e|slot_T5": {
+      "from_scene": "battle#b1669e",
+      "action_name": "slot_T5",
+      "rel_x": 0.4301,
+      "rel_y": 0.3344,
+      "attempts": 3,
+      "successes": 3,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b1669e": 2,
+        "unknown#b36c8e": 1
+      },
+      "ema_latency_sec": 7.431,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140710.06
+    },
+    "battle#b1669e|slot_B4": {
+      "from_scene": "battle#b1669e",
+      "action_name": "slot_B4",
+      "rel_x": 0.4172,
+      "rel_y": 0.5689,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b1669e": 2
+      },
+      "ema_latency_sec": 0.033,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140476.51
+    },
+    "battle#b1669e|slot_B2": {
+      "from_scene": "battle#b1669e",
+      "action_name": "slot_B2",
+      "rel_x": 0.3064,
+      "rel_y": 0.5708,
+      "attempts": 3,
+      "successes": 3,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b1669e": 3
+      },
+      "ema_latency_sec": 0.038,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140869.73
+    },
+    "battle#b1669e|slot_B5": {
+      "from_scene": "battle#b1669e",
+      "action_name": "slot_B5",
+      "rel_x": 0.5989,
+      "rel_y": 0.565,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b1669e": 2
+      },
+      "ema_latency_sec": 0.037,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140497.83
+    },
+    "battle#b1669e|btn_win_close": {
+      "from_scene": "battle#b1669e",
+      "action_name": "btn_win_close",
+      "rel_x": 0.7185,
+      "rel_y": 0.1394,
+      "attempts": 3,
+      "successes": 3,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "minigame_seal#a9698d": 2,
+        "unknown#a9698d": 1
+      },
+      "ema_latency_sec": 0.06,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140926.44
+    },
+    "minigame_seal#a9698d|btn_recruit": {
+      "from_scene": "minigame_seal#a9698d",
+      "action_name": "btn_recruit",
+      "rel_x": 0.639,
+      "rel_y": 0.9436,
+      "attempts": 2,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "minigame_seal#a9698d": 1
+      },
+      "ema_latency_sec": 0.047,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140090.33
+    },
+    "minigame_seal#a9698d|btn_hunting_house": {
+      "from_scene": "minigame_seal#a9698d",
+      "action_name": "btn_hunting_house",
+      "rel_x": 0.3417,
+      "rel_y": 0.4803,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a961b5": 1
+      },
+      "ema_latency_sec": 0.043,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140095.96
+    },
+    "unknown#ba6acc|slot_B5": {
+      "from_scene": "unknown#ba6acc",
+      "action_name": "slot_B5",
+      "rel_x": 0.5979,
+      "rel_y": 0.584,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b1669e": 1
+      },
+      "ema_latency_sec": 0.035,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140165.98
+    },
+    "unknown#ba6acc|slot_T5": {
+      "from_scene": "unknown#ba6acc",
+      "action_name": "slot_T5",
+      "rel_x": 0.4208,
+      "rel_y": 0.329,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b1669e": 1
+      },
+      "ema_latency_sec": 0.033,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140200.51
+    },
+    "unknown#ba6acc|slot_B2": {
+      "from_scene": "unknown#ba6acc",
+      "action_name": "slot_B2",
+      "rel_x": 0.3016,
+      "rel_y": 0.5753,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b1669e": 2
+      },
+      "ema_latency_sec": 0.035,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140666.14
+    },
+    "unknown#ba6acc_1|slot_B4": {
+      "from_scene": "unknown#ba6acc_1",
+      "action_name": "slot_B4",
+      "rel_x": 0.4229,
+      "rel_y": 0.5685,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b1669e": 1
+      },
+      "ema_latency_sec": 0.025,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140285.58
+    },
+    "unknown#a36350|btn_win_close": {
+      "from_scene": "unknown#a36350",
+      "action_name": "btn_win_close",
+      "rel_x": 0.7147,
+      "rel_y": 0.1502,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a9298d": 2
+      },
+      "ema_latency_sec": 0.057,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140734.49
+    },
+    "minigame_seal#ba62cc|slot_B5": {
+      "from_scene": "minigame_seal#ba62cc",
+      "action_name": "slot_B5",
+      "rel_x": 0.5875,
+      "rel_y": 0.5697,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b1669e": 1
+      },
+      "ema_latency_sec": 0.033,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140435.34
+    },
+    "minigame_seal#a36575|btn_play_character": {
+      "from_scene": "minigame_seal#a36575",
+      "action_name": "btn_play_character",
+      "rel_x": 0.8375,
+      "rel_y": 0.6353,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a36775": 1
+      },
+      "ema_latency_sec": 0.353,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140561.25
+    },
+    "village#836eb8|eudemon_kabutomushi_musha": {
+      "from_scene": "village#836eb8",
+      "action_name": "eudemon_kabutomushi_musha",
+      "rel_x": 0.2166,
+      "rel_y": 0.3761,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#1c03a0": 1,
+        "village#836eb8": 1
+      },
+      "ema_latency_sec": 0.047,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140768.8
+    },
+    "village#a9698d|btn_recruit_error_ok": {
+      "from_scene": "village#a9698d",
+      "action_name": "btn_recruit_error_ok",
+      "rel_x": 0.5219,
+      "rel_y": 0.5077,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a9298d": 1
+      },
+      "ema_latency_sec": 0.045,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140762.91
+    },
+    "unknown#ba6acc_1|slot_B3": {
+      "from_scene": "unknown#ba6acc_1",
+      "action_name": "slot_B3",
+      "rel_x": 0.3563,
+      "rel_y": 0.584,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b1669e": 1
+      },
+      "ema_latency_sec": 0.029,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140826.14
+    },
+    "unknown#ba6acc_1|slot_B5": {
+      "from_scene": "unknown#ba6acc_1",
+      "action_name": "slot_B5",
+      "rel_x": 0.6031,
+      "rel_y": 0.5769,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#b1669e": 1
+      },
+      "ema_latency_sec": 0.036,
+      "mission_modes": [
+        "eudemon_garden"
+      ],
+      "last_at": 140907.76
+    },
+    "mission_list#ab6968|btn_mission_next_page": {
+      "from_scene": "mission_list#ab6968",
+      "action_name": "btn_mission_next_page",
+      "rel_x": 0.9062,
+      "rel_y": 0.5793,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "mission_list#ab6962": 1
+      },
+      "ema_latency_sec": 0.06,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151663.08
+    },
+    "mission_list#ab6962|mission_fierce_cats": {
+      "from_scene": "mission_list#ab6962",
+      "action_name": "mission_fierce_cats",
+      "rel_x": 0.5833,
+      "rel_y": 0.2812,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#ab6966": 2
+      },
+      "ema_latency_sec": 0.019,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151898.08
+    },
+    "unknown#ab6966|btn_mission_confirm_ok": {
+      "from_scene": "unknown#ab6966",
+      "action_name": "btn_mission_confirm_ok",
+      "rel_x": 0.9111,
+      "rel_y": 0.5918,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "map_walk#ab43a0": 1,
+        "map_walk#ab4000": 1
+      },
+      "ema_latency_sec": 0.026,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151898.53
+    },
+    "story_dialog#a4082c|npc_cat_blue": {
+      "from_scene": "story_dialog#a4082c",
+      "action_name": "npc_cat_blue",
+      "rel_x": 0.7088,
+      "rel_y": 0.3488,
+      "attempts": 22,
+      "successes": 22,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#a4082c": 22
+      },
+      "ema_latency_sec": 0.05,
+      "mission_modes": [
+        "fierce_cats",
+        "turkey_pumpkin"
+      ],
+      "last_at": 154460.2
+    },
+    "unknown#a4082c|npc_cat_blue": {
+      "from_scene": "unknown#a4082c",
+      "action_name": "npc_cat_blue",
+      "rel_x": 0.7751,
+      "rel_y": 0.4071,
+      "attempts": 36,
+      "successes": 36,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#ba6380": 4,
+        "unknown#a6093c": 3,
+        "unknown#8368b0": 3,
+        "unknown#ab43a0": 3,
+        "unknown#ae086c": 9,
+        "unknown#834018": 2,
+        "unknown#a4082c": 3,
+        "unknown#8568c0": 5,
+        "unknown#8362d0": 2,
+        "unknown#a3e238": 1,
+        "unknown#836000": 1
+      },
+      "ema_latency_sec": 0.72,
+      "mission_modes": [
+        "fierce_cats",
+        "full_daily_chain"
+      ],
+      "last_at": 154468.64
+    },
+    "unknown#ba2780|npc_cat_blue": {
+      "from_scene": "unknown#ba2780",
+      "action_name": "npc_cat_blue",
+      "rel_x": 0.7104,
+      "rel_y": 0.4386,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#ba2780": 1
+      },
+      "ema_latency_sec": 0.044,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151689.62
+    },
+    "unknown#a6093c|npc_cat_blue": {
+      "from_scene": "unknown#a6093c",
+      "action_name": "npc_cat_blue",
+      "rel_x": 0.7851,
+      "rel_y": 0.4444,
+      "attempts": 8,
+      "successes": 7,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#ae086c": 2,
+        "unknown#a4082c": 5
+      },
+      "ema_latency_sec": 0.94,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 153815.89
+    },
+    "unknown#ae086c|slot_B3": {
+      "from_scene": "unknown#ae086c",
+      "action_name": "slot_B3",
+      "rel_x": 0.3616,
+      "rel_y": 0.5737,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4092c": 2
+      },
+      "ema_latency_sec": 0.032,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151727.92
+    },
+    "battle#a4092c|btn_mission_victory_ok": {
+      "from_scene": "battle#a4092c",
+      "action_name": "btn_mission_victory_ok",
+      "rel_x": 0.621,
+      "rel_y": 0.583,
+      "attempts": 8,
+      "successes": 8,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#a4082c": 7,
+        "unknown#ab4000": 1
+      },
+      "ema_latency_sec": 0.047,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154259.04
+    },
+    "unknown#a4082c|npc_cat_orange": {
+      "from_scene": "unknown#a4082c",
+      "action_name": "npc_cat_orange",
+      "rel_x": 0.7951,
+      "rel_y": 0.5287,
+      "attempts": 73,
+      "successes": 72,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#ba6380": 17,
+        "unknown#836000": 7,
+        "unknown#8368b0": 4,
+        "unknown#a4082c": 21,
+        "unknown#a6093c": 3,
+        "unknown#ba6320": 1,
+        "unknown#a3e238": 1,
+        "unknown#8568c0": 8,
+        "unknown#834018": 2,
+        "unknown#ae086c": 4,
+        "unknown#8362d0": 4
+      },
+      "ema_latency_sec": 0.951,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154520.28
+    },
+    "unknown#a6093c|npc_cat_orange": {
+      "from_scene": "unknown#a6093c",
+      "action_name": "npc_cat_orange",
+      "rel_x": 0.7625,
+      "rel_y": 0.4505,
+      "attempts": 31,
+      "successes": 29,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#a6093c": 5,
+        "unknown#a90240": 1,
+        "unknown#ae086c": 7,
+        "unknown#a4082c": 16
+      },
+      "ema_latency_sec": 0.184,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154479.88
+    },
+    "unknown#ba2780|npc_cat_orange": {
+      "from_scene": "unknown#ba2780",
+      "action_name": "npc_cat_orange",
+      "rel_x": 0.8448,
+      "rel_y": 0.4493,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#b82f42": 1
+      },
+      "ema_latency_sec": 0.042,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151720.82
+    },
+    "battle#a4092c|slot_B1": {
+      "from_scene": "battle#a4092c",
+      "action_name": "slot_B1",
+      "rel_x": 0.2542,
+      "rel_y": 0.584,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4092c": 1
+      },
+      "ema_latency_sec": 0.028,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151747.86
+    },
+    "unknown#b82f42|npc_cat_orange": {
+      "from_scene": "unknown#b82f42",
+      "action_name": "npc_cat_orange",
+      "rel_x": 0.776,
+      "rel_y": 0.4505,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#ba2780": 1
+      },
+      "ema_latency_sec": 0.047,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151777.45
+    },
+    "minigame_seal#b82f40|npc_cat_orange": {
+      "from_scene": "minigame_seal#b82f40",
+      "action_name": "npc_cat_orange",
+      "rel_x": 0.8448,
+      "rel_y": 0.4493,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#b82f42": 1
+      },
+      "ema_latency_sec": 0.05,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151779.21
+    },
+    "unknown#ae086c|slot_B1": {
+      "from_scene": "unknown#ae086c",
+      "action_name": "slot_B1",
+      "rel_x": 0.2542,
+      "rel_y": 0.5626,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4092c": 1
+      },
+      "ema_latency_sec": 0.032,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151783.85
+    },
+    "battle#a4092c|slot_B8": {
+      "from_scene": "battle#a4092c",
+      "action_name": "slot_B8",
+      "rel_x": 0.7604,
+      "rel_y": 0.5864,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a52b20": 1
+      },
+      "ema_latency_sec": 23.997,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151843.79
+    },
+    "battle#a52b20|btn_mission_victory_ok": {
+      "from_scene": "battle#a52b20",
+      "action_name": "btn_mission_victory_ok",
+      "rel_x": 0.6208,
+      "rel_y": 0.5757,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#ab4000": 1
+      },
+      "ema_latency_sec": 0.044,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 151844.37
+    },
+    "unknown#ae086c|slot_B2": {
+      "from_scene": "unknown#ae086c",
+      "action_name": "slot_B2",
+      "rel_x": 0.3025,
+      "rel_y": 0.5747,
+      "attempts": 62,
+      "successes": 62,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4092c": 11,
+        "battle#a4082c": 51
+      },
+      "ema_latency_sec": 0.034,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154523.6
+    },
+    "battle#a4092c|slot_T1": {
+      "from_scene": "battle#a4092c",
+      "action_name": "slot_T1",
+      "rel_x": 0.4865,
+      "rel_y": 0.2205,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#ae0870": 1
+      },
+      "ema_latency_sec": 0.029,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 152007.69
+    },
+    "battle#ae0870|slot_T2": {
+      "from_scene": "battle#ae0870",
+      "action_name": "slot_T2",
+      "rel_x": 0.5396,
+      "rel_y": 0.2026,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4092c": 1
+      },
+      "ema_latency_sec": 0.034,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 152008.78
+    },
+    "unknown#ab44c2|banner_click_continue": {
+      "from_scene": "unknown#ab44c2",
+      "action_name": "banner_click_continue",
+      "rel_x": 0.4808,
+      "rel_y": 0.6046,
+      "attempts": 20,
+      "successes": 20,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "story_dialog#ab44c0": 20
+      },
+      "ema_latency_sec": 0.012,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154443.52
+    },
+    "story_dialog#aa44ce|generic_forest_walk": {
+      "from_scene": "story_dialog#aa44ce",
+      "action_name": "generic_forest_walk",
+      "rel_x": 0.8856,
+      "rel_y": 0.4057,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "map_walk#ab44cc": 2
+      },
+      "ema_latency_sec": 0.047,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 153007.17
+    },
+    "map_walk#ab44cc|btn_mission_success_ok": {
+      "from_scene": "map_walk#ab44cc",
+      "action_name": "btn_mission_success_ok",
+      "rel_x": 0.8925,
+      "rel_y": 0.5219,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a9298d": 2
+      },
+      "ema_latency_sec": 0.059,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 153007.87
+    },
+    "mission_list#ab6a62|mission_fierce_cats": {
+      "from_scene": "mission_list#ab6a62",
+      "action_name": "mission_fierce_cats",
+      "rel_x": 0.614,
+      "rel_y": 0.2762,
+      "attempts": 21,
+      "successes": 21,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#ab6a66": 20,
+        "village#ab6a66": 1
+      },
+      "ema_latency_sec": 0.023,
+      "mission_modes": [
+        "fierce_cats",
+        "turkey_pumpkin"
+      ],
+      "last_at": 154454.1
+    },
+    "battle#a4092c|slot_B7": {
+      "from_scene": "battle#a4092c",
+      "action_name": "slot_B7",
+      "rel_x": 0.705,
+      "rel_y": 0.5776,
+      "attempts": 4,
+      "successes": 4,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4092c": 1,
+        "battle#a4082c": 3
+      },
+      "ema_latency_sec": 0.032,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 152837.08
+    },
+    "battle#a4092c|slot_B6": {
+      "from_scene": "battle#a4092c",
+      "action_name": "slot_B6",
+      "rel_x": 0.6518,
+      "rel_y": 0.572,
+      "attempts": 4,
+      "successes": 4,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4082c": 4
+      },
+      "ema_latency_sec": 0.033,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 153268.64
+    },
+    "battle#a4082c|btn_mission_victory_ok": {
+      "from_scene": "battle#a4082c",
+      "action_name": "btn_mission_victory_ok",
+      "rel_x": 0.6215,
+      "rel_y": 0.5894,
+      "attempts": 57,
+      "successes": 57,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#a4082c": 37,
+        "unknown#ab4000": 19,
+        "unknown#c99387": 1
+      },
+      "ema_latency_sec": 0.051,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154545.68
+    },
+    "story_dialog#ab44cc|btn_mission_success_ok": {
+      "from_scene": "story_dialog#ab44cc",
+      "action_name": "btn_mission_success_ok",
+      "rel_x": 0.9075,
+      "rel_y": 0.5065,
+      "attempts": 18,
+      "successes": 18,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a9298d": 17,
+        "village#a36034": 1
+      },
+      "ema_latency_sec": 0.09,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154447.64
+    },
+    "battle#a4082c|slot_B6": {
+      "from_scene": "battle#a4082c",
+      "action_name": "slot_B6",
+      "rel_x": 0.6516,
+      "rel_y": 0.5765,
+      "attempts": 25,
+      "successes": 25,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4082c": 25
+      },
+      "ema_latency_sec": 0.032,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154505.99
+    },
+    "battle#a4082c|slot_B7": {
+      "from_scene": "battle#a4082c",
+      "action_name": "slot_B7",
+      "rel_x": 0.7086,
+      "rel_y": 0.5722,
+      "attempts": 5,
+      "successes": 5,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4082c": 4,
+        "battle#a4092c": 1
+      },
+      "ema_latency_sec": 0.031,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154534.51
+    },
+    "battle#a4082c|slot_B5": {
+      "from_scene": "battle#a4082c",
+      "action_name": "slot_B5",
+      "rel_x": 0.5885,
+      "rel_y": 0.5776,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4082c": 1
+      },
+      "ema_latency_sec": 0.029,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 152860.03
+    },
+    "mission_list#ab6a62|btn_mission_back": {
+      "from_scene": "mission_list#ab6a62",
+      "action_name": "btn_mission_back",
+      "rel_x": 0.5177,
+      "rel_y": 0.5728,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#ab6a66": 1
+      },
+      "ema_latency_sec": 0.205,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 153013.9
+    },
+    "unknown#ab6a66|btn_grade_a_mission": {
+      "from_scene": "unknown#ab6a66",
+      "action_name": "btn_grade_a_mission",
+      "rel_x": 0.774,
+      "rel_y": 0.4117,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "mission_list#ab6a48": 1
+      },
+      "ema_latency_sec": 0.017,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 153014.09
+    },
+    "story_dialog#a4082c|npc_cat_orange": {
+      "from_scene": "story_dialog#a4082c",
+      "action_name": "npc_cat_orange",
+      "rel_x": 0.7823,
+      "rel_y": 0.4512,
+      "attempts": 4,
+      "successes": 4,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#a4082c": 4
+      },
+      "ema_latency_sec": 0.052,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154296.92
+    },
+    "confirm_modal#ab44c1|banner_click_continue": {
+      "from_scene": "confirm_modal#ab44c1",
+      "action_name": "banner_click_continue",
+      "rel_x": 0.4917,
+      "rel_y": 0.6086,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "story_dialog#ab44c0": 1
+      },
+      "ema_latency_sec": 0.052,
+      "mission_modes": [
+        "turkey_pumpkin"
+      ],
+      "last_at": 153488.17
+    },
+    "story_dialog#ae6a99|village_popup_claim": {
+      "from_scene": "story_dialog#ae6a99",
+      "action_name": "village_popup_claim",
+      "rel_x": 0.1583,
+      "rel_y": 0.3819,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "popup#ba5331": 1
+      },
+      "ema_latency_sec": 0.259,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 153520.87
+    },
+    "popup#a9698d|btn_mission_room": {
+      "from_scene": "popup#a9698d",
+      "action_name": "btn_mission_room",
+      "rel_x": 0.1624,
+      "rel_y": 0.3444,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "mission_room#ab4841": 2
+      },
+      "ema_latency_sec": 0.05,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154118.86
+    },
+    "village#ab44d8|level_up_banner": {
+      "from_scene": "village#ab44d8",
+      "action_name": "level_up_banner",
+      "rel_x": 0.499,
+      "rel_y": 0.2757,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#ab44d8": 1
+      },
+      "ema_latency_sec": 0.033,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154231.32
+    },
+    "unknown#ab44d8|btn_level_up_ok": {
+      "from_scene": "unknown#ab44d8",
+      "action_name": "btn_level_up_ok",
+      "rel_x": 0.9021,
+      "rel_y": 0.58,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#a9698d": 1
+      },
+      "ema_latency_sec": 0.036,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154234.5
+    },
+    "story_dialog#ae086c|slot_B2": {
+      "from_scene": "story_dialog#ae086c",
+      "action_name": "slot_B2",
+      "rel_x": 0.3073,
+      "rel_y": 0.5871,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4092c": 1
+      },
+      "ema_latency_sec": 0.04,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154255.42
+    },
+    "battle#a4082c|slot_B4": {
+      "from_scene": "battle#a4082c",
+      "action_name": "slot_B4",
+      "rel_x": 0.4115,
+      "rel_y": 0.5692,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "battle#a4082c": 1
+      },
+      "ema_latency_sec": 0.03,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154332.99
+    },
+    "story_dialog#ae086c|npc_cat_orange": {
+      "from_scene": "story_dialog#ae086c",
+      "action_name": "npc_cat_orange",
+      "rel_x": 0.8448,
+      "rel_y": 0.4511,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "unknown#a4082c": 1
+      },
+      "ema_latency_sec": 0.041,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154409.76
+    },
+    "unknown#0c64cd|btn_win_close": {
+      "from_scene": "unknown#0c64cd",
+      "action_name": "btn_win_close",
+      "rel_x": 0.7597,
+      "rel_y": 0.2021,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#ab4c00": 1
+      },
+      "ema_latency_sec": 0.06,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 154547.91
+    },
+    "story_dialog#aa44ce|btn_mission_success_ok": {
+      "from_scene": "story_dialog#aa44ce",
+      "action_name": "btn_mission_success_ok",
+      "rel_x": 0.8969,
+      "rel_y": 0.5161,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#ab445c": 1
+      },
+      "ema_latency_sec": 0.065,
+      "mission_modes": [
+        "cat_msn174"
+      ],
+      "last_at": 6368.41
+    },
+    "story_dialog#ab445c|btn_win_close": {
+      "from_scene": "story_dialog#ab445c",
+      "action_name": "btn_win_close",
+      "rel_x": 0.9292,
+      "rel_y": 0.4887,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#a9298d": 1
+      },
+      "ema_latency_sec": 0.068,
+      "mission_modes": [
+        "cat_msn174"
+      ],
+      "last_at": 6464.7
+    },
+    "village#a9298d|btn_mission_room": {
+      "from_scene": "village#a9298d",
+      "action_name": "btn_mission_room",
+      "rel_x": 0.1645,
+      "rel_y": 0.3483,
+      "attempts": 2,
+      "successes": 2,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "mission_room#ab43a0": 1,
+        "mission_room#8b6001": 1
+      },
+      "ema_latency_sec": 0.05,
+      "mission_modes": [
+        "cat_msn174",
+        "fierce_cats"
+      ],
+      "last_at": 21328.59
+    },
+    "village#99d1ad|btn_mission_room": {
+      "from_scene": "village#99d1ad",
+      "action_name": "btn_mission_room",
+      "rel_x": 0.1896,
+      "rel_y": 0.2888,
+      "attempts": 1,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "mission_room#8c0805": 1
+      },
+      "ema_latency_sec": 0.045,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 21242.79
+    },
+    "village#a36575|btn_play_character": {
+      "from_scene": "village#a36575",
+      "action_name": "btn_play_character",
+      "rel_x": 0.8315,
+      "rel_y": 0.6802,
+      "attempts": 2,
+      "successes": 1,
+      "dead_clicks": 0,
+      "to_scenes": {
+        "village#1303e0": 1
+      },
+      "ema_latency_sec": 0.046,
+      "mission_modes": [
+        "fierce_cats"
+      ],
+      "last_at": 21324.59
+    }
+  },
+  "mission_profiles": {
+    "daily_tp_routine": {
+      "runs": 39,
+      "observed_scene_types": [
+        "village",
+        "mission_room",
+        "mission_list",
+        "map_walk",
+        "story_dialog",
+        "minigame_card",
+        "minigame_seal"
+      ],
+      "archetype": "kekkai_seal",
+      "has_walk": true,
+      "has_battle": false,
+      "has_seal": true,
+      "has_card": true,
+      "has_dialog": true
+    },
+    "cat_msn171": {
+      "runs": 4,
+      "observed_scene_types": [
+        "minigame_card",
+        "village",
+        "mission_room",
+        "mission_list",
+        "map_walk",
+        "story_dialog",
+        "minigame_seal",
+        "popup",
+        "battle"
+      ],
+      "archetype": "kekkai_seal",
+      "has_walk": true,
+      "has_battle": true,
+      "has_seal": true,
+      "has_card": true,
+      "has_dialog": true,
+      "blueprint_kind": "interactive_click"
+    },
+    "cat_msn174": {
+      "runs": 2,
+      "observed_scene_types": [
+        "map_walk",
+        "minigame_seal",
+        "village",
+        "mission_room",
+        "mission_list",
+        "story_dialog",
+        "minigame_card"
+      ],
+      "archetype": "kekkai_seal",
+      "has_walk": true,
+      "has_battle": false,
+      "has_seal": true,
+      "has_card": true,
+      "has_dialog": true,
+      "blueprint_kind": "minigame_quiz"
+    },
+    "full_daily_chain": {
+      "runs": 0,
+      "observed_scene_types": [
+        "village",
+        "minigame_seal",
+        "story_dialog"
+      ],
+      "archetype": "kekkai_seal",
+      "has_walk": false,
+      "has_battle": false,
+      "has_seal": true,
+      "has_card": false,
+      "has_dialog": true
+    },
+    "fierce_cats": {
+      "runs": 72,
+      "observed_scene_types": [
+        "village",
+        "mission_room",
+        "mission_list",
+        "map_walk",
+        "story_dialog",
+        "battle",
+        "popup",
+        "minigame_seal"
+      ],
+      "archetype": "kekkai_seal",
+      "has_walk": true,
+      "has_battle": true,
+      "has_seal": true,
+      "has_card": false,
+      "has_dialog": true,
+      "blueprint_kind": "walk_battle"
+    },
+    "cat_msn172": {
+      "runs": 5,
+      "observed_scene_types": [
+        "minigame_seal",
+        "village",
+        "mission_room",
+        "event_menu",
+        "mission_confirm",
+        "cutscene",
+        "minigame_card",
+        "mission_list",
+        "map_walk",
+        "story_dialog"
+      ],
+      "archetype": "kekkai_seal",
+      "has_walk": true,
+      "has_battle": false,
+      "has_seal": true,
+      "has_card": true,
+      "has_dialog": true,
+      "blueprint_kind": "minigame_quiz"
+    },
+    "cat_msn173": {
+      "runs": 0,
+      "observed_scene_types": [
+        "village",
+        "mission_list",
+        "map_walk",
+        "story_dialog",
+        "minigame_seal",
+        "mission_room",
+        "minigame_card"
+      ],
+      "archetype": "kekkai_seal",
+      "has_walk": true,
+      "has_battle": false,
+      "has_seal": true,
+      "has_card": true,
+      "has_dialog": true,
+      "blueprint_kind": "minigame_quiz"
+    },
+    "cat_msn217": {
+      "runs": 0,
+      "observed_scene_types": [
+        "minigame_seal"
+      ],
+      "archetype": "kekkai_seal",
+      "has_walk": false,
+      "has_battle": false,
+      "has_seal": true,
+      "has_card": false,
+      "has_dialog": false,
+      "blueprint_kind": "walk_battle"
+    },
+    "cat_msn142": {
+      "runs": 0,
+      "observed_scene_types": [
+        "minigame_seal",
+        "village",
+        "mission_room",
+        "mission_list",
+        "map_walk",
+        "story_dialog",
+        "battle"
+      ],
+      "archetype": "kekkai_seal",
+      "has_walk": true,
+      "has_battle": true,
+      "has_seal": true,
+      "has_card": false,
+      "has_dialog": true,
+      "blueprint_kind": "walk_battle"
+    },
+    "cat_msn60": {
+      "runs": 0,
+      "observed_scene_types": [
+        "battle"
+      ],
+      "archetype": "walk_and_battle",
+      "has_walk": false,
+      "has_battle": true,
+      "has_seal": false,
+      "has_card": false,
+      "has_dialog": false,
+      "blueprint_kind": "walk_battle"
+    },
+    "cat_msn78": {
+      "runs": 0,
+      "observed_scene_types": [
+        "battle",
+        "map_walk",
+        "village",
+        "mission_room",
+        "mission_list",
+        "story_dialog"
+      ],
+      "archetype": "walk_and_battle",
+      "has_walk": true,
+      "has_battle": true,
+      "has_seal": false,
+      "has_card": false,
+      "has_dialog": true,
+      "blueprint_kind": "walk_battle"
+    },
+    "turkey_pumpkin": {
+      "runs": 14,
+      "observed_scene_types": [
+        "mission_room",
+        "village",
+        "battle",
+        "story_dialog",
+        "mission_list",
+        "confirm_modal"
+      ],
+      "archetype": "boss_rush",
+      "has_walk": false,
+      "has_battle": true,
+      "has_seal": false,
+      "has_card": false,
+      "has_dialog": true
+    },
+    "eudemon_garden": {
+      "runs": 49,
+      "observed_scene_types": [
+        "mission_room",
+        "village",
+        "battle",
+        "mission_list",
+        "map_walk",
+        "minigame_seal",
+        "popup"
+      ],
+      "archetype": "kekkai_seal",
+      "has_walk": true,
+      "has_battle": true,
+      "has_seal": true,
+      "has_card": false,
+      "has_dialog": false
+    },
+    "cat_msn46": {
+      "runs": 0,
+      "observed_scene_types": [
+        "village"
+      ],
+      "archetype": "unknown",
+      "has_walk": false,
+      "has_battle": false,
+      "has_seal": false,
+      "has_card": false,
+      "has_dialog": false
+    },
+    "assassins_plot": {
+      "runs": 7,
+      "observed_scene_types": [
+        "village",
+        "mission_room",
+        "mission_list",
+        "map_walk",
+        "story_dialog",
+        "battle"
+      ],
+      "archetype": "walk_and_battle",
+      "has_walk": true,
+      "has_battle": true,
+      "has_seal": false,
+      "has_card": false,
+      "has_dialog": true,
+      "blueprint_kind": "walk_battle"
+    },
+    "cat_msn170": {
+      "runs": 3,
+      "observed_scene_types": [
+        "village",
+        "mission_list",
+        "map_walk",
+        "story_dialog",
+        "minigame_card",
+        "mission_room"
+      ],
+      "archetype": "tp_card_minigame",
+      "has_walk": true,
+      "has_battle": false,
+      "has_seal": false,
+      "has_card": true,
+      "has_dialog": true,
+      "blueprint_kind": "minigame_quiz"
+    },
+    "custom_event_natal_bos_normal": {
+      "runs": 2,
+      "observed_scene_types": [
+        "village",
+        "event_menu",
+        "map_walk",
+        "cutscene",
+        "battle",
+        "story_dialog"
+      ],
+      "archetype": "walk_and_battle",
+      "has_walk": true,
+      "has_battle": true,
+      "has_seal": false,
+      "has_card": false,
+      "has_dialog": true,
+      "blueprint_kind": "cutscene_and_battle"
+    },
+    "custom_event_natal_bos_medium": {
+      "runs": 1,
+      "observed_scene_types": [
+        "story_dialog",
+        "village",
+        "event_menu",
+        "battle",
+        "map_walk"
+      ],
+      "archetype": "walk_and_battle",
+      "has_walk": true,
+      "has_battle": true,
+      "has_seal": false,
+      "has_card": false,
+      "has_dialog": true,
+      "blueprint_kind": "direct_battle"
+    },
+    "custom_event_natal_minigame": {
+      "runs": 6,
+      "observed_scene_types": [
+        "village",
+        "event_menu",
+        "mission_confirm",
+        "story_dialog",
+        "battle",
+        "minigame_card"
+      ],
+      "archetype": "boss_rush",
+      "has_walk": false,
+      "has_battle": true,
+      "has_seal": false,
+      "has_card": true,
+      "has_dialog": true,
+      "blueprint_kind": "card_matching"
+    },
+    "custom_event_turkery_minigame": {
+      "runs": 8,
+      "observed_scene_types": [
+        "village",
+        "event_menu",
+        "mission_confirm",
+        "minigame_target",
+        "story_dialog"
+      ],
+      "archetype": "dialog_story",
+      "has_walk": false,
+      "has_battle": false,
+      "has_seal": false,
+      "has_card": false,
+      "has_dialog": true,
+      "blueprint_kind": "target_shooter"
+    },
+    "blacksmith_trouble": {
+      "runs": 3,
+      "observed_scene_types": [
+        "village",
+        "mission_room",
+        "mission_list",
+        "map_walk",
+        "story_dialog",
+        "battle"
+      ],
+      "archetype": "walk_and_battle",
+      "has_walk": true,
+      "has_battle": true,
+      "has_seal": false,
+      "has_card": false,
+      "has_dialog": true,
+      "blueprint_kind": "walk_battle"
+    },
+    "cat_msn215": {
+      "runs": 2,
+      "observed_scene_types": [
+        "map_walk"
+      ],
+      "archetype": "walk_and_battle",
+      "has_walk": true,
+      "has_battle": false,
+      "has_seal": false,
+      "has_card": false,
+      "has_dialog": false,
+      "blueprint_kind": "walk_battle"
+    },
+    "rock_village": {
+      "runs": 1,
+      "observed_scene_types": [
+        "village",
+        "mission_room",
+        "mission_list",
+        "map_walk",
+        "story_dialog",
+        "battle"
+      ],
+      "archetype": "walk_and_battle",
+      "has_walk": true,
+      "has_battle": true,
+      "has_seal": false,
+      "has_card": false,
+      "has_dialog": true,
+      "blueprint_kind": "walk_battle"
+    }
+  },
+  "healed_templates": [],
+  "pc_calibration": {
+    "last_stage_w": 960,
+    "last_stage_h": 846,
+    "detected_scale": 1.0,
+    "pc_fingerprint": "f997762f99db"
+  }
+}

@@ -20,6 +20,11 @@ from bot.config import (
     normalize_priority_skill,
     normalize_thanksgiving_enemy,
 )
+from bot.mission_ocr import (
+    detect_character_play_button_ocr,
+    detect_select_character_banner_ocr,
+)
+from bot.village_popups import estimate_village_canvas_bounds
 from bot.vision import LoadedTemplate, MatchResult, TemplateMatcher
 
 # Native Flash battle layout uses a fixed 960px-wide stage anchored around btn_attack (436, 358).
@@ -397,6 +402,40 @@ def locate_battle_anchor_with_scale(
                 and _has_battle_bar_slots(frame_bgr, can_box[0], can_box[1], scale=scale)
             ):
                 return (can_box, f"paired_gray_{scale:.2f}x", scale)
+
+    # Icon-only paired fallback (strips bottom Attack/Charge text so Adobe PPAPI Flash font differences never break Battle detection)
+    if gray_atk is not None and gray_chg is not None and t_atk is not None:
+        atk_icon_h = max(20, int(round(gray_atk.shape[0] * 0.72)))
+        chg_icon_h = max(20, int(round(gray_chg.shape[0] * 0.72)))
+        gray_atk_icon = gray_atk[:atk_icon_h, :]
+        gray_chg_icon = gray_chg[:chg_icon_h, :]
+        icon_scales: list[float] = [1.0]
+        if hint_scale is not None and 0.55 <= float(hint_scale) <= 1.85 and abs(float(hint_scale) - 1.0) > 0.02:
+            icon_scales.append(round(float(hint_scale), 2))
+        for s_item in (1.10, 0.95, 1.20, 0.90, 1.25, 0.85, 0.80, 1.35):
+            if all(abs(s_item - prev) > 0.015 for prev in icon_scales):
+                icon_scales.append(s_item)
+        for scale in icon_scales:
+            sw_full = max(24, int(round(t_atk.width * scale)))
+            sh_full = max(24, int(round(t_atk.height * scale)))
+            if sub_h < sh_full + int(round(65 * scale)) or fw < sw_full:
+                continue
+            s_ai, l_ai = _match_gray_with_half(gray_atk_icon, scale)
+            if s_ai < 0.78:
+                continue
+            s_ci, l_ci = _match_gray_with_half(gray_chg_icon, scale)
+            if s_ci < 0.74:
+                continue
+            ax_raw, ay_raw = int(l_ai[0]), int(l_ai[1]) + y_off
+            cx_raw, cy_raw = int(l_ci[0]), int(l_ci[1]) + y_off
+            can_box = _canonicalize_attack_box((ax_raw, ay_raw, sw_full, sh_full), scale)
+            exp_dy = int(round(55 * scale))
+            if (
+                abs(cx_raw - ax_raw) <= int(round(6 * scale))
+                and abs((cy_raw - ay_raw) - exp_dy) <= int(round(9 * scale))
+                and _has_battle_bar_slots(frame_bgr, can_box[0], can_box[1], scale=scale)
+            ):
+                return (can_box, f"paired_icon_{scale:.2f}x", scale)
 
     return None
 
@@ -1314,6 +1353,15 @@ def locate_team_badge(
                 _, sub_sc, _, sub_loc = cv2.minMaxLoc(cv2.matchTemplate(g_sub, g_tmpl, cv2.TM_CCOEFF_NORMED))
                 if sub_sc >= 0.58:
                     return (rx0 + int(sub_loc[0]), ry0 + int(sub_loc[1]), t_badge.width, t_badge.height)
+            ex0 = max(0, est_x)
+            ey0 = max(0, est_y)
+            if ex0 + t_badge.width <= fw and ey0 + t_badge.height <= fh:
+                badge_roi = frame_bgr[ey0 + 12 : ey0 + min(t_badge.height, 38), ex0 : ex0 + t_badge.width]
+                if badge_roi.size > 0:
+                    bhsv = cv2.cvtColor(badge_roi, cv2.COLOR_BGR2HSV)
+                    yellow_team = float(((bhsv[:, :, 0] >= 18) & (bhsv[:, :, 0] <= 50) & (bhsv[:, :, 1] >= 75) & (bhsv[:, :, 2] >= 90)).mean())
+                    if yellow_team >= 0.03:
+                        return (ex0, ey0, t_badge.width, t_badge.height)
     return None
 
 
@@ -1789,13 +1837,31 @@ def locate_select_character_banner(
     *,
     offset_x: int = 0,
     offset_y: int = 0,
+    stage_rect: tuple[int, int, int, int] | None = None,
 ) -> MatchResult | None:
     """Locate the 'Select Character' scroll banner on the 6-slot character selector."""
     t_sc = templates.get("popup_select_character")
-    if t_sc is None:
-        return None
-    res = matcher.inspect(frame_bgr, t_sc, offset_x=offset_x, offset_y=offset_y)
-    return res if res.matched and res.box is not None else None
+    if t_sc is not None:
+        res = matcher.inspect(frame_bgr, t_sc, offset_x=offset_x, offset_y=offset_y)
+        if res.matched and res.box is not None:
+            return res
+    st_rect = stage_rect if stage_rect is not None else estimate_village_canvas_bounds(frame_bgr)
+    ocr_box = detect_select_character_banner_ocr(
+        frame_bgr,
+        st_rect,
+        offset_x=offset_x,
+        offset_y=offset_y,
+    )
+    if ocr_box is not None:
+        return MatchResult(
+            name="popup_select_character",
+            matched=True,
+            score=0.92,
+            box=ocr_box,
+            center=_box_center(*ocr_box),
+            reason="ocr_select_character_banner",
+        )
+    return None
 
 
 def compute_character_slot_box(
@@ -1852,6 +1918,22 @@ def detect_character_play_button(
                         if abs(res.center[0] - ax) > 180 or abs(res.center[1] - ay) > 100:
                             continue
                     return res
+        if header_box is not None:
+            ocr_play = detect_character_play_button_ocr(
+                frame_bgr,
+                header_box,
+                offset_x=offset_x,
+                offset_y=offset_y,
+            )
+            if ocr_play is not None:
+                return MatchResult(
+                    name="btn_play_character",
+                    matched=True,
+                    score=0.92,
+                    box=ocr_play,
+                    center=_box_center(*ocr_play),
+                    reason="ocr_play_button",
+                )
 
     if anchor_box is not None:
         return MatchResult(
