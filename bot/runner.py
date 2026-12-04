@@ -2212,6 +2212,8 @@ class BossMissionRunner:
         ox: int,
         oy: int,
         script: ParsedCombatScript,
+        *,
+        enemies: Sequence[DetectedEnemyTarget] = (),
     ) -> set[str]:
         """Detect enemies referenced by active combat script rules."""
         referenced = {r.condition.enemy for r in script.rules if r.condition.enemy}
@@ -2251,6 +2253,19 @@ class BossMissionRunner:
             res = self._inspect("enemy_ninja_assassin", frame, ox, oy)
             if res and res.matched:
                 detected.add("ninja_assassin")
+
+        if referenced & {"toxic_village_jounin", "toxic_village_chunin", "toxic_village_genin"}:
+            jounin = self._find_legendary_weapon_jounin_target(enemies)
+            if jounin is not None:
+                detected.add("toxic_village_jounin")
+            for e in enemies:
+                low_nm = str(e.name or "").lower()
+                if "jounin" in low_nm or "jonin" in low_nm:
+                    detected.add("toxic_village_jounin")
+                elif "chunin" in low_nm:
+                    detected.add("toxic_village_chunin")
+                elif "genin" in low_nm:
+                    detected.add("toxic_village_genin")
         return detected
 
     def _execute_hud_decision(
@@ -2867,8 +2882,24 @@ class BossMissionRunner:
         # Always collect enemy telemetry, AMF loadout, and HUD stats so Auto-Learn works in EVERY mode!
         is_lw_mode = self._effective_mission_mode() == "the_legendary_weapon"
         lw_battle_num = self._current_mission_battle_number() if is_lw_mode else 0
+        active_script = (
+            self._load_active_combat_script()
+            if (self.config.combat_skill_mode not in ("universal", "smart_ai") and not self.config.manual_attack_override)
+            else None
+        )
+        script_uses_toxic = bool(
+            active_script is not None
+            and any(
+                r.condition.enemy in ("toxic_village_jounin", "toxic_village_chunin", "toxic_village_genin")
+                for r in active_script.rules
+            )
+        )
         need_enemy_ocr = (
-            (self.config.combat_skill_mode == "smart_ai" or (is_lw_mode and lw_battle_num >= 3))
+            (
+                self.config.combat_skill_mode == "smart_ai"
+                or (is_lw_mode and lw_battle_num >= 3)
+                or script_uses_toxic
+            )
             and not self.config.manual_attack_override
         )
         enemies = self._detect_enriched_enemies(frame, ox, oy, allow_ocr=need_enemy_ocr)
@@ -2901,7 +2932,12 @@ class BossMissionRunner:
             self._last_battle_cp_ratio = hud.cp_ratio
             self.brain.observe_turn_hud(hud, max(1, self.battle_turn_count), enemy_hp_ratio=primary_enemy_hp)
 
-        if is_lw_mode and not self.config.manual_attack_override and lw_battle_num < 3:
+        if (
+            is_lw_mode
+            and not self.config.manual_attack_override
+            and lw_battle_num < 3
+            and not (active_script is not None and active_script.rules)
+        ):
             # Combat 1 & 2 (Toxic Village Chunin & Genin): skip Offense Class buff & all CP skills -> pure Basic Attack!
             early_attack_only = True
             effective_priority = ("attack", "charge")
@@ -2972,10 +3008,13 @@ class BossMissionRunner:
                 if last_cast_t is not None and (cur_turn_num - last_cast_t) < min_cd:
                     effective_blocked.add(slot_key)
 
-        # Dedicated High-ROI Combat AI for Grade A Lv 78 'The Legendary Weapon':
-        # - Combat 1 & 2 (Toxic Village Chunin/Genin): fast Basic Attack only (zero CP/animation waste)
-        # - Combat 3 (Toxic Village Jounin + 2 minions): burst Jounin with Hell Fire -> Extreme Starfire -> Flame Ghost -> random ready jutsu; Basic Attack only for remaining 2 minions!
-        if is_lw_mode and not self.config.manual_attack_override:
+        # Dedicated High-ROI Combat AI for Grade A Lv 78 'The Legendary Weapon' when NOT using a custom Markdown script
+        # (When user selects 'Attack: SESUAI SCRIPT' with e.g. 'Level 80 ala Edgar.md', the Markdown Script Engine below executes!)
+        if (
+            is_lw_mode
+            and not self.config.manual_attack_override
+            and not (active_script is not None and active_script.rules)
+        ):
             lw_out = self._handle_legendary_weapon_combat_turn(
                 battle_num=lw_battle_num,
                 hud=hud,
@@ -3057,10 +3096,10 @@ class BossMissionRunner:
             and not self.config.manual_attack_override
             and not early_attack_only
         ):
-            script = self._load_active_combat_script()
+            script = active_script if active_script is not None else self._load_active_combat_script()
             if script is not None and script.rules:
                 if hud is not None:
-                    active_enemies = self._detect_battle_enemies(frame, ox, oy, script)
+                    active_enemies = self._detect_battle_enemies(frame, ox, oy, script, enemies=enemies)
                     cur_battle_num = self._current_mission_battle_number()
                     decision = evaluate_combat_script(
                         script,
@@ -3076,6 +3115,22 @@ class BossMissionRunner:
                         rng=self.rng,
                     )
                     if decision is not None:
+                        if decision.action_key != "charge" and len(enemies) >= 2:
+                            jounin_tgt = (
+                                self._find_legendary_weapon_jounin_target(enemies)
+                                if "toxic_village_jounin" in active_enemies
+                                else None
+                            )
+                            if jounin_tgt is not None:
+                                self._click_ai_enemy_target(jounin_tgt, "highest_hp", len(enemies))
+                            elif decision.action_key == "attack":
+                                fin_tgt = choose_ai_enemy_target(
+                                    list(enemies), strategy="lowest_hp", prefer_finisher=True
+                                )
+                                if fin_tgt is not None:
+                                    self._click_ai_enemy_target(fin_tgt, "lowest_hp", len(enemies))
+                        if decision.skill_kind in ("basic", "talent"):
+                            self._battle_slot_last_cast_turn[decision.action_key] = max(1, self.battle_turn_count)
                         self.brain.record_skill_cast(
                             decision.action_key,
                             max(1, self.battle_turn_count),

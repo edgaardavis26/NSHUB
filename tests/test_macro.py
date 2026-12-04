@@ -12955,6 +12955,63 @@ class V21UpgradeTests(unittest.TestCase):
         assert m_out is not None
         self.assertEqual(m_out.action, "lw78_attack")
 
+        # 3) Verify 'Level 80 ala Edgar.md' in Markdown Script Engine ('Attack: SESUAI SCRIPT')
+        from bot.combat_script import evaluate_combat_script, load_combat_script_file
+
+        sc80 = load_combat_script_file(base_dir / "combat_scripts", "Level 80 ala Edgar.md")
+        self.assertIsNotNone(sc80)
+        assert sc80 is not None
+        self.assertEqual(sc80.warnings, ())
+        self.assertFalse(sc80.allow_charge)
+
+        # Combat 1 & 2 -> Attack biasa
+        for bn in (1, 2):
+            d_c = evaluate_combat_script(
+                sc80,
+                _make_hud(("B1", "B2", "B3", "B4")),
+                turn_number=1,
+                battle_number=bn,
+                equipped_skill_ids=equipped,
+                base_dir=base_dir,
+            )
+            self.assertIsNotNone(d_c)
+            assert d_c is not None
+            self.assertEqual(d_c.action_key, "attack")
+
+        # Combat 3 vs Toxic Village Jounin -> Hell Fire (B4) -> Extreme Starfire (B3) -> Flame Ghost (B2) -> Random other (B1)
+        for ready, exp_key in (
+            (("B1", "B2", "B3", "B4"), "B4"),
+            (("B1", "B2", "B3"), "B3"),
+            (("B1", "B2"), "B2"),
+            (("B1",), "B1"),
+        ):
+            d_b = evaluate_combat_script(
+                sc80,
+                _make_hud(ready),
+                turn_number=1,
+                battle_number=3,
+                active_enemies=("toxic_village_jounin",),
+                equipped_skill_ids=equipped,
+                base_dir=base_dir,
+            )
+            self.assertIsNotNone(d_b)
+            assert d_b is not None
+            self.assertEqual(d_b.action_key, exp_key)
+
+        # Combat 3 after Jounin is defeated (no toxic_village_jounin in active_enemies) -> Attack biasa
+        d_rem = evaluate_combat_script(
+            sc80,
+            _make_hud(("B1", "B2", "B3", "B4")),
+            turn_number=4,
+            battle_number=3,
+            active_enemies=("toxic_village_chunin", "toxic_village_genin"),
+            equipped_skill_ids=equipped,
+            base_dir=base_dir,
+        )
+        self.assertIsNotNone(d_rem)
+        assert d_rem is not None
+        self.assertEqual(d_rem.action_key, "attack")
+
 
 if __name__ == "__main__":
     unittest.main()

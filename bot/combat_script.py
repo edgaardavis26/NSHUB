@@ -127,6 +127,25 @@ DEFAULT_COMBAT_SCRIPT_TEXTS: dict[str, str] = {
 ## Fallback
 - Kalau semua cooldown, attack biasa
 """,
+    "Level 80 ala Edgar.md": """# Level 80 ala Edgar
+# Misi Grade A (Lv 78) - The Legendary Weapon (ROI Farming Cepat)
+
+- Jangan pakai charge
+- Jika kena restriction, attack biasa
+
+## Combat 1 dan 2
+- Attack biasa
+
+## Combat 3 - Lawan Toxic Village Jounin
+- Gunakan "Hell Fire", lalu "Extreme Starfire", lalu "Flame Ghost"
+- Sisanya pakai semua slot secara acak
+
+## Combat 3
+- Sisanya attack biasa
+
+## Fallback
+- Kalau semua cooldown, attack biasa
+""",
 }
 
 ENEMY_LABELS: dict[str, str] = {
@@ -134,6 +153,9 @@ ENEMY_LABELS: dict[str, str] = {
     "fierce_cat": "Fierce Cat",
     "assassin_leader": "Assassin Leader",
     "ninja_assassin": "Ninja Assassin",
+    "toxic_village_jounin": "Toxic Village Jounin",
+    "toxic_village_chunin": "Toxic Village Chunin",
+    "toxic_village_genin": "Toxic Village Genin",
 }
 
 # Ordered longest/most-specific first so 'Fierce Evil Cat' is always checked before 'Fierce Cat'.
@@ -142,6 +164,9 @@ ENEMY_ALIASES: tuple[tuple[str, str], ...] = (
     ("fierce_cat", r"\b(?:fierce\s+cat|singa\s+merah|singa\s+oranye|singa\s+orange|kucing\s+merah|kucing\s+oranye)\b"),
     ("assassin_leader", r"\bassassin\s+leader\b"),
     ("ninja_assassin", r"\bninja\s+assassin\b"),
+    ("toxic_village_jounin", r"\b(?:toxic\s+village\s+jounin|toxic\s+jounin|jounin)\b"),
+    ("toxic_village_chunin", r"\b(?:toxic\s+village\s+chunin|toxic\s+chunin)\b"),
+    ("toxic_village_genin", r"\b(?:toxic\s+village\s+genin|toxic\s+genin)\b"),
 )
 
 _ENEMY_LEAD_PREFIX_RE = re.compile(
