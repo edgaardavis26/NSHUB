@@ -657,6 +657,7 @@ class BossMissionRunner:
         self._temple_white_defeated: bool = False
         self._temple_white_absent_streak: int = 0
         self._lw_go_seen_at: float = 0.0
+        self._lw_go_x: int | None = None
         self._lw_go_y: int | None = None
         self._lw_brown_engaged: bool = False
         self._lw_brown_defeated: bool = False
@@ -807,6 +808,7 @@ class BossMissionRunner:
         self._temple_white_defeated = False
         self._temple_white_absent_streak = 0
         self._lw_go_seen_at = 0.0
+        self._lw_go_x = None
         self._lw_go_y = None
         self._lw_brown_engaged = False
         self._lw_brown_defeated = False
@@ -2255,7 +2257,8 @@ class BossMissionRunner:
                 detected.add("ninja_assassin")
 
         if referenced & {"toxic_village_jounin", "toxic_village_chunin", "toxic_village_genin"}:
-            jounin = self._find_legendary_weapon_jounin_target(enemies)
+            allow_struct = self._current_mission_battle_number() >= 3
+            jounin = self._find_legendary_weapon_jounin_target(enemies, allow_structural_fallback=allow_struct)
             if jounin is not None:
                 detected.add("toxic_village_jounin")
             for e in enemies:
@@ -4216,6 +4219,8 @@ class BossMissionRunner:
     def _find_legendary_weapon_jounin_target(
         self,
         enemies: Sequence[DetectedEnemyTarget],
+        *,
+        allow_structural_fallback: bool = True,
     ) -> DetectedEnemyTarget | None:
         """Identify the Toxic Village Jounin boss among alive Combat 3 enemies, or None if only minions remain."""
         if not enemies:
@@ -4234,6 +4239,9 @@ class BossMissionRunner:
         ]
         if named_minions and len(named_minions) == len(enemies):
             self._lw_jounin_defeated = True
+            return None
+
+        if not allow_structural_fallback:
             return None
 
         # 3. Structural fallback when OCR didn't read names cleanly:
@@ -4425,7 +4433,7 @@ class BossMissionRunner:
     ) -> StepOutcome | None:
         """Ultra-fast 2-location state machine for Grade A Lv 78 'The Legendary Weapon'.
 
-        Flow: Loc1 Ninja -> Go! Right -> Loc2 Lower Brown Ninja FIRST -> Loc2 Upper Jounin Boss.
+        Flow: Loc1 Ninja -> Go! Cave Doorway -> Loc2 Lower Brown Ninja FIRST -> Loc2 Upper Jounin Boss.
         """
         if self.in_battle:
             return None
@@ -4434,8 +4442,88 @@ class BossMissionRunner:
             and (now - self.last_nav_click_at) < 0.85
         )
 
-        # Priority 1: Location 2 Lower Brown Ninja MUST ALWAYS be engaged before Upper Jounin Boss
-        brown_res = self._inspect("npc_toxic_cave_brown", frame, ox, oy)
+        # Priority 1: Location 1 Canyon Ninja (Combat 1)
+        loc1_out = self._handle_forest_walk_right(
+            now,
+            frame,
+            ox,
+            oy,
+            "npc_toxic_loc1",
+            "jalan mendekati musuh lokasi 1 (The Legendary Weapon)",
+            "click_npc_toxic_loc1",
+        )
+        if loc1_out is not None:
+            self._lw_go_seen_at = 0.0
+            return loc1_out
+        if self.in_battle:
+            return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
+
+        # Priority 2: Location 2 Lower Brown Ninja MUST ALWAYS be engaged before Upper Jounin Boss
+        # (Skip once already defeated so dark cave rocks can never pull character away from Jounin!)
+        brown_res = (
+            None
+            if self._lw_brown_defeated
+            else self._inspect("npc_toxic_cave_brown", frame, ox, oy)
+        )
+        jounin_res = self._inspect("npc_toxic_jounin", frame, ox, oy)
+
+        # Priority 3: Blinking orange 'Go!' arrow -> walk INTO THE DARK CAVE DOORWAY (below-left of arrow, NOT onto right pillar!)
+        go_res = self._inspect("arrow_toxic_go", frame, ox, oy)
+        if not (go_res and go_res.matched):
+            go_res = self._inspect("arrow_go_right", frame, ox, oy)
+        if go_res and go_res.matched and go_res.center is not None:
+            self._lw_go_seen_at = now
+            self._lw_go_x = go_res.center[0]
+            self._lw_go_y = go_res.center[1]
+        go_active = (
+            not (brown_res and brown_res.matched)
+            and not (jounin_res and jounin_res.matched)
+            and not self._lw_brown_defeated
+            and (
+                bool(go_res and go_res.matched)
+                or (self._lw_go_seen_at > 0.0 and (now - self._lw_go_seen_at) < 5.5)
+            )
+        )
+        if go_active:
+            self.unknown_since = None
+            if self.last_nav_click_name == "arrow_toxic_go" and (now - self.last_nav_click_at) < 0.16:
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="debounce_nav")
+            sx0, sy0, sw, sh = self._get_stage_rect(frame)
+            sc = max(0.60, float(sw) / 960.0)
+            # Cave doorway floor is directly below-left of the 'Go!' arrow (between the two stone pillars)
+            raw_x = (
+                self._lw_go_x - int(round(45.0 * sc))
+                if self._lw_go_x is not None
+                else (ox + sx0 + int(round(sw * 0.84)))
+            )
+            raw_y = (
+                self._lw_go_y + int(round(78.0 * sc))
+                if self._lw_go_y is not None
+                else (oy + sy0 + int(round(sh * 0.52)))
+            )
+            walk_x = max(ox + sx0 + int(round(sw * 0.74)), min(ox + sx0 + int(round(sw * 0.88)), raw_x))
+            walk_y = max(oy + sy0 + int(round(sh * 0.42)), min(oy + sy0 + int(round(sh * 0.66)), raw_y))
+            go_target = MatchResult(
+                name="arrow_toxic_go",
+                matched=True,
+                score=float(go_res.score) if (go_res and go_res.matched) else 1.0,
+                box=(walk_x - 14, walk_y - 14, 28, 28),
+                center=(walk_x, walk_y),
+                reason="legendary_weapon_cave_doorway",
+            )
+            pt = self._perform_click(
+                go_target,
+                "masuk ke pintu gua lokasi 2 (bawah-kiri panah Go! - The Legendary Weapon)",
+                unhover=True,
+                allow_self_heal=False,
+            )
+            self._note_walk_activity(now)
+            self.last_nav_click_name = "arrow_toxic_go"
+            self.last_nav_click_at = self.clock()
+            self.inputs.sleep(self.config.post_action_wait_seconds)
+            return StepOutcome(action="click_lw_go_right", clicked_template="arrow_toxic_go", click_point=pt)
+
         if brown_res and brown_res.matched:
             self._lw_brown_absent_streak = 0
             self._lw_go_seen_at = 0.0
@@ -4454,67 +4542,6 @@ class BossMissionRunner:
                 return brown_out
             if self.in_battle:
                 return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
-
-        # Priority 2: Location 1 Canyon Ninja (Combat 1)
-        loc1_out = self._handle_forest_walk_right(
-            now,
-            frame,
-            ox,
-            oy,
-            "npc_toxic_loc1",
-            "jalan mendekati musuh lokasi 1 (The Legendary Weapon)",
-            "click_npc_toxic_loc1",
-        )
-        if loc1_out is not None:
-            self._lw_go_seen_at = 0.0
-            return loc1_out
-        if self.in_battle:
-            return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
-
-        jounin_res = self._inspect("npc_toxic_jounin", frame, ox, oy)
-
-        # Priority 3: Blinking orange 'Go!' arrow -> walk immediately to right edge to enter Location 2 cave
-        go_res = self._inspect("arrow_toxic_go", frame, ox, oy)
-        if not (go_res and go_res.matched):
-            go_res = self._inspect("arrow_go_right", frame, ox, oy)
-        if go_res and go_res.matched and go_res.center is not None:
-            self._lw_go_seen_at = now
-            self._lw_go_y = go_res.center[1]
-        go_active = (
-            not (jounin_res and jounin_res.matched)
-            and (
-                bool(go_res and go_res.matched)
-                or (self._lw_go_seen_at > 0.0 and (now - self._lw_go_seen_at) < 5.5)
-            )
-        )
-        if go_active:
-            self.unknown_since = None
-            if self.last_nav_click_name == "arrow_toxic_go" and (now - self.last_nav_click_at) < 0.16:
-                self.inputs.sleep(self.config.poll_interval_seconds)
-                return StepOutcome(action="debounce_nav")
-            sx0, sy0, sw, sh = self._get_stage_rect(frame)
-            walk_x = ox + sx0 + int(round(sw * 0.96))
-            raw_y = self._lw_go_y if self._lw_go_y is not None else (oy + sy0 + int(round(sh * 0.48)))
-            walk_y = max(oy + sy0 + int(round(sh * 0.28)), min(oy + sy0 + int(round(sh * 0.72)), raw_y))
-            go_target = MatchResult(
-                name="arrow_toxic_go",
-                matched=True,
-                score=float(go_res.score) if (go_res and go_res.matched) else 1.0,
-                box=(walk_x - 14, walk_y - 14, 28, 28),
-                center=(walk_x, walk_y),
-                reason="legendary_weapon_go_right",
-            )
-            pt = self._perform_click(
-                go_target,
-                "ikuti panah Go! ke kanan menuju gua lokasi 2 (The Legendary Weapon)",
-                unhover=True,
-                allow_self_heal=False,
-            )
-            self._note_walk_activity(now)
-            self.last_nav_click_name = "arrow_toxic_go"
-            self.last_nav_click_at = self.clock()
-            self.inputs.sleep(self.config.post_action_wait_seconds)
-            return StepOutcome(action="click_lw_go_right", clicked_template="arrow_toxic_go", click_point=pt)
 
         # Priority 4: Location 2 Upper Toxic Village Jounin Boss (ONLY after Lower Brown Ninja is defeated or absent >= 3 frames)
         if jounin_res and jounin_res.matched:
