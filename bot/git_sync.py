@@ -7,6 +7,7 @@ import io
 import json
 import os
 import posixpath
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,8 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+
+from bot.changelog import get_latest_release_note
 
 DEFAULT_GITHUB_REPO = "edgaardavis26/NSHUB"
 DEFAULT_GITHUB_BRANCH = "main"
@@ -48,6 +51,7 @@ class GitSyncResult:
     changed: bool
     message: str
     commit_line: str = ""
+    conflicts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,39 @@ class UpdateCheckResult:
     available: bool
     behind_count: int = 0
     latest_commit: str = ""
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class AppVersionInfo:
+    """Human-readable local application version and Git update revision counter."""
+
+    app_version: str
+    update_number: int | None
+    short_sha: str
+    branch: str
+    ahead_count: int = 0
+    behind_count: int = 0
+    dirty_count: int = 0
+    display_label: str = ""
+
+
+@dataclass(frozen=True)
+class UpdatePreviewResult:
+    """Non-destructive pre-flight preview of incoming GitHub updates and potential merge conflicts."""
+
+    ok: bool
+    has_git: bool
+    branch: str
+    local_version_label: str
+    local_commit: str
+    remote_latest_commit: str = ""
+    behind_count: int = 0
+    ahead_count: int = 0
+    incoming_commits: tuple[str, ...] = ()
+    local_modified_files: tuple[str, ...] = ()
+    overlapping_files: tuple[str, ...] = ()
+    conflict_files: tuple[str, ...] = ()
     error: str = ""
 
 
@@ -140,6 +177,198 @@ def _head_hash(base_dir: Path) -> str:
 def _latest_commit_line(base_dir: Path) -> str:
     res = _run_cmd(["git", "log", "-1", "--oneline"], base_dir, timeout=10.0)
     return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def _dirty_tracked_code_files(base_dir: Path) -> list[str]:
+    """Return modified tracked files excluding config.json."""
+    out: set[str] = set()
+    for args in (["git", "diff", "--name-only"], ["git", "diff", "--cached", "--name-only"]):
+        res = _run_cmd(args, base_dir, timeout=10.0)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                rel = line.strip().replace("\\", "/")
+                if rel and rel.lower() != "config.json":
+                    out.add(rel)
+    return sorted(out)
+
+
+def get_app_version_info(base_dir: Path) -> AppVersionInfo:
+    """Return local semantic app version, Git update revision count (#N), short SHA, and status."""
+    base_dir = Path(base_dir)
+    note = get_latest_release_note(base_dir)
+    app_ver = note.version if note is not None else "2.3"
+
+    err = _ensure_git_ready(base_dir)
+    if err is not None:
+        meta = _read_local_version(base_dir)
+        sha = str(meta.get("sha") or "").strip()[:7]
+        label = f"V{app_ver} · Update ({sha})" if sha else f"V{app_ver}"
+        return AppVersionInfo(
+            app_version=app_ver,
+            update_number=None,
+            short_sha=sha,
+            branch=DEFAULT_GITHUB_BRANCH,
+            display_label=label,
+        )
+
+    branch = _current_branch(base_dir)
+    cnt_res = _run_cmd(["git", "rev-list", "--count", "HEAD"], base_dir, timeout=10.0)
+    update_num = int(cnt_res.stdout.strip()) if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit() else None
+    sha_res = _run_cmd(["git", "rev-parse", "--short", "HEAD"], base_dir, timeout=10.0)
+    short_sha = sha_res.stdout.strip() if sha_res.returncode == 0 else ""
+
+    ahead = 0
+    behind = 0
+    ab_res = _run_cmd(["git", "rev-list", "--left-right", "--count", f"HEAD...origin/{branch}"], base_dir, timeout=10.0)
+    if ab_res.returncode == 0:
+        parts = ab_res.stdout.strip().split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            ahead, behind = int(parts[0]), int(parts[1])
+
+    dirty_files = _dirty_tracked_code_files(base_dir)
+    rev_part = f"Update #{update_num}" if update_num is not None else "Git"
+    sha_part = f" ({short_sha})" if short_sha else ""
+    extra_parts: list[str] = []
+    if ahead > 0:
+        extra_parts.append(f"+{ahead} lokal")
+    if dirty_files:
+        extra_parts.append(f"{len(dirty_files)} ubah")
+    extra_str = f" · {', '.join(extra_parts)}" if extra_parts else ""
+    label = f"V{app_ver} · {rev_part}{sha_part}{extra_str}"
+    return AppVersionInfo(
+        app_version=app_ver,
+        update_number=update_num,
+        short_sha=short_sha,
+        branch=branch,
+        ahead_count=ahead,
+        behind_count=behind,
+        dirty_count=len(dirty_files),
+        display_label=label,
+    )
+
+
+def _simulate_merge_conflicts(base_dir: Path, remote_ref: str) -> list[str] | None:
+    """Dry-run an in-memory 3-way merge using `git merge-tree --write-tree` without touching disk."""
+    res = _run_cmd(["git", "merge-tree", "--write-tree", "HEAD", remote_ref], base_dir, timeout=20.0)
+    if res.returncode == 0:
+        return []
+    combined = (res.stdout or "") + "\n" + (res.stderr or "")
+    if "unknown option" in combined.lower() or "usage:" in combined.lower():
+        return None
+    conflicts: set[str] = set()
+    for line in combined.splitlines():
+        m = re.search(r"CONFLICT\s*\([^)]+\):.*?\bin\s+(.+?)\s*$", line)
+        if m:
+            path_s = m.group(1).strip().strip('"').replace("\\", "/")
+            if path_s:
+                conflicts.add(path_s)
+    return sorted(conflicts)
+
+
+def inspect_update_preview(base_dir: Path) -> UpdatePreviewResult:
+    """Fetch remote metadata and preview incoming commits, local edits, and potential merge conflicts."""
+    base_dir = Path(base_dir)
+    vinfo = get_app_version_info(base_dir)
+    err = _ensure_git_ready(base_dir)
+    if err is not None:
+        http_chk = _check_update_http(base_dir)
+        if http_chk.error:
+            return UpdatePreviewResult(
+                ok=False,
+                has_git=False,
+                branch=DEFAULT_GITHUB_BRANCH,
+                local_version_label=vinfo.display_label,
+                local_commit=vinfo.short_sha,
+                error=http_chk.error,
+            )
+        return UpdatePreviewResult(
+            ok=True,
+            has_git=False,
+            branch=DEFAULT_GITHUB_BRANCH,
+            local_version_label=vinfo.display_label,
+            local_commit=vinfo.short_sha,
+            remote_latest_commit=http_chk.latest_commit,
+            behind_count=http_chk.behind_count,
+            incoming_commits=(http_chk.latest_commit,) if http_chk.available and http_chk.latest_commit else (),
+        )
+
+    branch = _current_branch(base_dir)
+    try:
+        fetch_res = _run_cmd(["git", "fetch", "origin", branch, "--quiet"], base_dir, timeout=20.0)
+    except Exception as exc:
+        return UpdatePreviewResult(
+            ok=False,
+            has_git=True,
+            branch=branch,
+            local_version_label=vinfo.display_label,
+            local_commit=_latest_commit_line(base_dir),
+            error=str(exc),
+        )
+    if fetch_res.returncode != 0:
+        detail = (fetch_res.stderr or fetch_res.stdout).strip()
+        return UpdatePreviewResult(
+            ok=False,
+            has_git=True,
+            branch=branch,
+            local_version_label=vinfo.display_label,
+            local_commit=_latest_commit_line(base_dir),
+            error=detail or "Gagal mengambil info terbaru dari GitHub.",
+        )
+
+    remote_ref = f"origin/{branch}"
+    vinfo = get_app_version_info(base_dir)
+    ab_res = _run_cmd(["git", "rev-list", "--left-right", "--count", f"HEAD...{remote_ref}"], base_dir, timeout=10.0)
+    ahead, behind = 0, 0
+    if ab_res.returncode == 0:
+        parts = ab_res.stdout.strip().split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            ahead, behind = int(parts[0]), int(parts[1])
+
+    inc_res = _run_cmd(["git", "log", "--oneline", "-n", "6", f"HEAD..{remote_ref}"], base_dir, timeout=10.0)
+    incoming = tuple(line.strip() for line in inc_res.stdout.splitlines() if line.strip()) if inc_res.returncode == 0 else ()
+    rem_log = _run_cmd(["git", "log", "-1", "--oneline", remote_ref], base_dir, timeout=10.0)
+    remote_latest = rem_log.stdout.strip() if rem_log.returncode == 0 else ""
+
+    dirty_files = _dirty_tracked_code_files(base_dir)
+    remote_touched: set[str] = set()
+    if behind > 0:
+        r_diff = _run_cmd(["git", "diff", "--name-only", f"HEAD..{remote_ref}"], base_dir, timeout=10.0)
+        if r_diff.returncode == 0:
+            remote_touched = {ln.strip().replace("\\", "/") for ln in r_diff.stdout.splitlines() if ln.strip()}
+
+    local_commit_touched: set[str] = set()
+    if ahead > 0:
+        l_diff = _run_cmd(["git", "diff", "--name-only", f"{remote_ref}..HEAD"], base_dir, timeout=10.0)
+        if l_diff.returncode == 0:
+            local_commit_touched = {ln.strip().replace("\\", "/") for ln in l_diff.stdout.splitlines() if ln.strip()}
+
+    local_all_touched = set(dirty_files) | local_commit_touched
+    overlapping = sorted(local_all_touched & remote_touched)
+
+    conflict_set: set[str] = set()
+    # Any uncommitted local edit on a file also modified by incoming remote commits risks conflict
+    conflict_set.update(set(dirty_files) & remote_touched)
+    if behind > 0 and ahead > 0:
+        sim = _simulate_merge_conflicts(base_dir, remote_ref)
+        if sim is None:
+            conflict_set.update(overlapping)
+        else:
+            conflict_set.update(sim)
+
+    return UpdatePreviewResult(
+        ok=True,
+        has_git=True,
+        branch=branch,
+        local_version_label=vinfo.display_label,
+        local_commit=_latest_commit_line(base_dir),
+        remote_latest_commit=remote_latest,
+        behind_count=behind,
+        ahead_count=ahead,
+        incoming_commits=incoming,
+        local_modified_files=tuple(dirty_files),
+        overlapping_files=tuple(overlapping),
+        conflict_files=tuple(sorted(conflict_set)),
+    )
 
 
 def _ensure_local_config(base_dir: Path) -> None:
@@ -443,8 +672,13 @@ def _cleanup_stale_git_conflicts(base_dir: Path) -> list[str]:
     return cleared
 
 
-def pull_latest_from_github(base_dir: Path, *, install_requirements: bool = True) -> GitSyncResult:
-    """Pull latest updates from GitHub via Git or Zero-Git HTTP without overwriting config.json."""
+def pull_latest_from_github(
+    base_dir: Path,
+    *,
+    install_requirements: bool = True,
+    mode: str = "rebase",
+) -> GitSyncResult:
+    """Pull latest updates from GitHub via Git ('rebase', 'merge', or 'latest') or Zero-Git HTTP."""
     base_dir = Path(base_dir)
     err = _ensure_git_ready(base_dir)
     if err is not None:
@@ -460,8 +694,142 @@ def pull_latest_from_github(base_dir: Path, *, install_requirements: bool = True
         )
 
     _cleanup_stale_git_conflicts(base_dir)
+    norm_mode = (mode or "rebase").strip().lower()
+    if norm_mode not in ("rebase", "merge", "latest"):
+        norm_mode = "rebase"
 
     before_head = _head_hash(base_dir)
+
+    if norm_mode == "merge":
+        fetch_res = _run_cmd(["git", "fetch", "origin", branch, "--quiet"], base_dir, timeout=60.0)
+        if fetch_res.returncode != 0:
+            detail = (fetch_res.stderr or fetch_res.stdout).strip()
+            return GitSyncResult(ok=False, changed=False, message=f"Gagal mengambil data GitHub:\n{detail}")
+
+        cnt_res = _run_cmd(["git", "rev-list", "--count", f"HEAD..origin/{branch}"], base_dir, timeout=10.0)
+        behind = int(cnt_res.stdout.strip()) if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit() else 0
+        if behind == 0:
+            return GitSyncResult(
+                ok=True,
+                changed=False,
+                message=f"Sudah memakai update terbaru ({branch}).",
+                commit_line=_latest_commit_line(base_dir),
+            )
+
+        dirty_files = _dirty_tracked_code_files(base_dir)
+        stashed = False
+        if dirty_files:
+            st_res = _run_cmd(
+                ["git", "stash", "push", "-m", "nshub-safe-merge-autostash", "--", *dirty_files],
+                base_dir,
+                timeout=30.0,
+            )
+            if st_res.returncode == 0 and "no local changes to save" not in (st_res.stdout or "").lower():
+                stashed = True
+
+        merge_res = _run_cmd(
+            ["git", "merge", "--no-ff", f"origin/{branch}", "-m", f"Merge update GitHub ({branch}) dengan lokal"],
+            base_dir,
+            timeout=120.0,
+        )
+        if merge_res.returncode != 0:
+            conflicted = _unmerged_paths(base_dir)
+            _run_cmd(["git", "merge", "--abort"], base_dir, timeout=15.0)
+            if stashed:
+                _run_cmd(["git", "stash", "pop"], base_dir, timeout=20.0)
+            conflict_list = "\n".join(f"• {p}" for p in conflicted) if conflicted else (merge_res.stderr or merge_res.stdout).strip()
+            return GitSyncResult(
+                ok=False,
+                changed=False,
+                conflicts=tuple(conflicted),
+                commit_line=_latest_commit_line(base_dir),
+                message=(
+                    "Gabungkan update dibatalkan secara aman karena ditemukan konflik isi pada file berikut:\n"
+                    f"{conflict_list}\n\n"
+                    "Perubahan lokal Anda TETAP AMAN dan tidak tertimpa. "
+                    "Anda bisa menyelesaikan konflik secara manual atau memilih 'Ambil Update Terakhir (GitHub)'."
+                ),
+            )
+
+        if stashed:
+            pop_res = _run_cmd(["git", "stash", "pop"], base_dir, timeout=30.0)
+            if pop_res.returncode != 0:
+                conflicted = _unmerged_paths(base_dir)
+                # Roll back cleanly to pre-merge HEAD and restore user's uncommitted local edits intact!
+                if before_head:
+                    _run_cmd(["git", "reset", "--hard", before_head], base_dir, timeout=15.0)
+                    _run_cmd(["git", "stash", "pop"], base_dir, timeout=20.0)
+                conflict_list = "\n".join(f"• {p}" for p in conflicted) if conflicted else (pop_res.stderr or pop_res.stdout).strip()
+                return GitSyncResult(
+                    ok=False,
+                    changed=False,
+                    conflicts=tuple(conflicted),
+                    commit_line=_latest_commit_line(base_dir),
+                    message=(
+                        "Gabungkan update dibatalkan secara aman karena file lokal yang belum di-commit bentrok dengan update GitHub:\n"
+                        f"{conflict_list}\n\n"
+                        "Perubahan lokal Anda TETAP AMAN dan dikembalikan seperti semula."
+                    ),
+                )
+
+        _run_cmd(["git", "branch", f"--set-upstream-to=origin/{branch}", branch], base_dir, timeout=10.0)
+        _ensure_local_config(base_dir)
+        after_head = _head_hash(base_dir)
+        commit_line = _latest_commit_line(base_dir)
+        changed = bool(after_head and before_head != after_head)
+        if changed and install_requirements and (base_dir / "requirements.txt").is_file():
+            _run_cmd([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"], base_dir, timeout=180.0)
+        return GitSyncResult(
+            ok=True,
+            changed=changed,
+            message=f"Berhasil menggabungkan update GitHub ({branch}) dengan perubahan lokal tanpa konflik!",
+            commit_line=commit_line,
+        )
+
+    if norm_mode == "latest":
+        fetch_res = _run_cmd(["git", "fetch", "origin", branch, "--quiet"], base_dir, timeout=60.0)
+        if fetch_res.returncode != 0:
+            detail = (fetch_res.stderr or fetch_res.stdout).strip()
+            return GitSyncResult(ok=False, changed=False, message=f"Gagal mengambil data GitHub:\n{detail}")
+
+        cfg_path = base_dir / "config.json"
+        saved_cfg = cfg_path.read_bytes() if cfg_path.is_file() else None
+        dirty_files = _dirty_tracked_code_files(base_dir)
+        stashed_backup = False
+        if dirty_files:
+            st_res = _run_cmd(
+                ["git", "stash", "push", "-m", "nshub-backup-before-latest-update", "--", *dirty_files],
+                base_dir,
+                timeout=30.0,
+            )
+            if st_res.returncode == 0 and "no local changes to save" not in (st_res.stdout or "").lower():
+                stashed_backup = True
+
+        reset_res = _run_cmd(["git", "reset", "--hard", f"origin/{branch}"], base_dir, timeout=30.0)
+        if saved_cfg is not None:
+            try:
+                _write_bytes_atomic(cfg_path, saved_cfg)
+            except OSError:
+                pass
+        _ensure_local_config(base_dir)
+        if reset_res.returncode != 0:
+            detail = (reset_res.stderr or reset_res.stdout).strip()
+            return GitSyncResult(ok=False, changed=False, message=f"Gagal menerapkan update terakhir GitHub:\n{detail}")
+
+        _run_cmd(["git", "branch", f"--set-upstream-to=origin/{branch}", branch], base_dir, timeout=10.0)
+        after_head = _head_hash(base_dir)
+        commit_line = _latest_commit_line(base_dir)
+        changed = bool(after_head and before_head != after_head) or stashed_backup
+        if changed and install_requirements and (base_dir / "requirements.txt").is_file():
+            _run_cmd([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"], base_dir, timeout=180.0)
+        backup_note = "\n(Cadangan perubahan lokal tersimpan di git stash.)" if stashed_backup else ""
+        return GitSyncResult(
+            ok=True,
+            changed=changed,
+            message=f"Update terakhir dari GitHub ({branch}) berhasil diterapkan!{backup_note}",
+            commit_line=commit_line,
+        )
+
     pull_res = _run_cmd(["git", "pull", "--rebase", "--autostash", "origin", branch], base_dir, timeout=120.0)
     if pull_res.returncode != 0:
         _run_cmd(["git", "rebase", "--abort"], base_dir, timeout=10.0)

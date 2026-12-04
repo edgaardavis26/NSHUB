@@ -1,6 +1,22 @@
 {
   "releases": [
     {
+      "version": "2.3",
+      "date": "2026-12-04",
+      "title": "V2.3 — Lv 70 Save the temple!, Script Per-Combat, Anti-Revive 50 Token & Safe Merge Update",
+      "changes": [
+        "Misi Built-In Grade A Lv 70 'Save the temple!' (Hal 5 · Baris 3, +40.290 XP): Alur otomatis lengkap 2 lokasi (Scout -> panah Go! -> Biksu Putih wajib duluan -> Biksu Hitam), anti-stuck atap merah Lokasi 2, & toleransi layar kalah agar tetap farming XP.",
+        "Script Combat Baru 'Level 70 ala Edgar.md' + Dukungan Per-Combat (`## Combat 1 dan 2`, `## Combat 3`): Combat 1 & 2 otomatis memakai Slot 6 -> 7 -> 8, lalu Combat 3 fokus Slot 1 -> 2 -> 3 -> 4 -> 5.",
+        "Proteksi Revive 50 Token: Popup 'Do you want to revive by using 50 token?' otomatis menekan tombol X merah (tidak akan lagi mengklik centang hijau / menghabiskan token).",
+        "Indikator Versi & Nomor Update di HUD + Popup Update Cerdas: Menampilkan versi & nomor update aktif, preview file yang berpotensi bentrok sebelum update, serta pilihan 'Gabungkan dengan Update Lokal (Merge Aman)' atau 'Ambil Update Terakhir GitHub' dengan konfirmasi lanjut/batal.",
+        "Percepatan Responsif & Auto-Cooldown Learning: Fast-path aktif di dalam misi Grade A, hapus jalan zig-zag NPC kuil, deteksi geser halaman resolusi tinggi (144x108), dan skip otomatis skill yang terdeteksi masih cooldown."
+      ],
+      "how_to_use": [
+        "1. Farming Lv 70: Pilih misi '[Grade A] Lv 70 · Save the temple! (Hal 5·B3)', lalu di mode Attack pilih Script -> 'Level 70 ala Edgar.md' (Combat 1-2: Slot 6-8, Combat 3: Slot 1-5).",
+        "2. Cek Versi & Update Aman: Lihat versi & nomor update di header HUD. Saat klik '⬇ Update', pilih '🔀 Gabungkan dengan Update Lokal' agar perubahan lokal & update GitHub tergabung tanpa tertimpa (jika ada konflik, daftar file akan ditampilkan & merge dibatalkan aman)."
+      ]
+    },
+    {
       "version": "2.1",
       "date": "2026-12-02",
       "title": "V2.1 — Rekam & Pelajari Misi Sendiri, Anti-Sleep AFK, Debug 1-Klik & Full Daily Chain",

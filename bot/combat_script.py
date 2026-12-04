@@ -29,6 +29,7 @@ class CombatCondition:
     enemy_hp_above: float | None = None
     when_restriction: bool = False
     enemy: str | None = None
+    battles: tuple[int, ...] = ()
     fallback_rank: int = 1  # 0=conditional, 1=general/sisanya, 2=cooldown/last-resort
 
     @property
@@ -48,6 +49,7 @@ class CombatCondition:
                 self.enemy_hp_above is not None,
                 self.when_restriction,
                 self.enemy is not None,
+                bool(self.battles),
             )
         )
 
@@ -106,6 +108,21 @@ DEFAULT_COMBAT_SCRIPT_TEXTS: dict[str, str] = {
 
 ## Lawan Fierce Cat (Singa Merah)
 - Gunakan slot 6, lalu slot 4, lalu slot 1, lalu slot 2, lalu slot 3
+
+## Fallback
+- Kalau semua cooldown, attack biasa
+""",
+    "Level 70 ala Edgar.md": """# Level 70 ala Edgar
+# Misi Grade A (Lv 70) - Save the temple!
+
+- Jangan pakai charge
+- Jika kena restriction, attack biasa
+
+## Combat 1 dan 2
+- Gunakan slot 6, lalu slot 7, lalu slot 8
+
+## Combat 3
+- Gunakan slot 1, lalu slot 2, lalu slot 3, lalu slot 4, lalu slot 5
 
 ## Fallback
 - Kalau semua cooldown, attack biasa
@@ -251,14 +268,50 @@ def _strip_markdown_syntax(line: str) -> str:
     return s.strip()
 
 
+_BATTLE_NUM_CLAUSE_RE = re.compile(
+    r"\b(?:(?:pada|di|untuk|saat|ketika|jika|kalau|bila)\s+)?"
+    r"(?:combat|battle|pertarungan|gelombang|wave|babak)\s*(?:ke[-\s]*)?"
+    r"(\d+(?:\s*(?:(?:-|–|s/?d\.?|sampai|hingga|to|dan|&|,|\+)\s*(?:ke[-\s]*)?\d+))*)\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_battle_numbers(text: str) -> tuple[tuple[int, ...], str]:
+    """Detect combat/wave numbers such as 'Combat 1 dan 2', 'Combat ke-3', 'Battle 1-2' and strip them."""
+    work = text or ""
+    found: set[int] = set()
+
+    def _collect(m: re.Match[str]) -> str:
+        spec = m.group(1) or ""
+        # Expand ranges like "1-2" or "1 sampai 3" first
+        for rm in re.finditer(r"(\d+)\s*(?:-|–|s/?d\.?|sampai|hingga|to)\s*(\d+)", spec, flags=re.IGNORECASE):
+            lo, hi = int(rm.group(1)), int(rm.group(2))
+            if lo > hi:
+                lo, hi = hi, lo
+            for n in range(max(1, lo), min(9, hi) + 1):
+                found.add(n)
+        spec_no_range = re.sub(r"\d+\s*(?:-|–|s/?d\.?|sampai|hingga|to)\s*\d+", " ", spec, flags=re.IGNORECASE)
+        for dm in re.finditer(r"\d+", spec_no_range):
+            n = int(dm.group(0))
+            if 1 <= n <= 9:
+                found.add(n)
+        return " "
+
+    work = _BATTLE_NUM_CLAUSE_RE.sub(_collect, work)
+    return tuple(sorted(found)), work
+
+
 def _parse_condition_and_strip(
     clause: str,
     *,
     default_enemy: str | None = None,
+    default_battles: tuple[int, ...] = (),
 ) -> tuple[CombatCondition, str]:
     enemy_key, work = _detect_enemy_key(clause)
     if enemy_key is None:
         enemy_key = default_enemy
+    inline_battles, work = _detect_battle_numbers(work)
+    battles = inline_battles if inline_battles else tuple(default_battles)
     turn_exact: int | None = None
     turn_min: int | None = None
     turn_max: int | None = None
@@ -457,6 +510,7 @@ def _parse_condition_and_strip(
             enemy_hp_above is not None,
             when_restriction,
             enemy_key is not None,
+            bool(battles),
         )
     )
     if is_cooldown_fallback:
@@ -480,6 +534,7 @@ def _parse_condition_and_strip(
         enemy_hp_above=enemy_hp_above,
         when_restriction=when_restriction,
         enemy=enemy_key,
+        battles=battles,
         fallback_rank=fallback_rank,
     )
     return cond, work
@@ -494,6 +549,7 @@ def parse_combat_script(text: str, *, name: str = "default.md") -> ParsedCombatS
     warnings: list[str] = []
     in_code_block = False
     section_enemy: str | None = None
+    section_battles: tuple[int, ...] = ()
 
     for raw_line in (text or "").splitlines():
         stripped_line = raw_line.strip()
@@ -506,14 +562,18 @@ def parse_combat_script(text: str, *, name: str = "default.md") -> ParsedCombatS
             heading = stripped_line.lstrip("#").strip()
             if stripped_line.startswith("##"):
                 sec_enemy, _ = _detect_enemy_key(heading)
-                if sec_enemy is not None:
+                sec_battles, _ = _detect_battle_numbers(heading)
+                if sec_enemy is not None or sec_battles:
                     section_enemy = sec_enemy
+                    section_battles = sec_battles
                 elif any(w in heading.lower() for w in ("umum", "default", "fallback", "semua musuh", "global")):
                     section_enemy = None
+                    section_battles = ()
             else:
                 if heading and title == name:
                     title = heading
                 section_enemy = None
+                section_battles = ()
             continue
 
         body = _strip_markdown_syntax(stripped_line)
@@ -533,10 +593,14 @@ def parse_combat_script(text: str, *, name: str = "default.md") -> ParsedCombatS
                     clauses.append(cleaned)
 
         line_enemy = section_enemy
+        line_battles = section_battles
         for clause in clauses:
             inline_enemy, _ = _detect_enemy_key(clause)
             if inline_enemy is not None:
                 line_enemy = inline_enemy
+            inline_battles, _ = _detect_battle_numbers(clause)
+            if inline_battles:
+                line_battles = inline_battles
             # Handle "... kecuali jika <cond>" exception clauses cleanly (e.g. "Jangan pakai charge kecuali CP di bawah 15%")
             except_cond_text = ""
             m_exc = _EXCEPT_IF_RE.search(clause)
@@ -566,7 +630,11 @@ def parse_combat_script(text: str, *, name: str = "default.md") -> ParsedCombatS
                 positive_part = positive_part.replace(m_neg.group(0), " ")
 
             if m_exc and except_cond_text:
-                exc_cond, _ = _parse_condition_and_strip(except_cond_text, default_enemy=line_enemy)
+                exc_cond, _ = _parse_condition_and_strip(
+                    except_cond_text,
+                    default_enemy=line_enemy,
+                    default_battles=line_battles,
+                )
                 exc_toks = _extract_tokens(main_part)
                 if exc_cond.has_explicit_condition and exc_toks:
                     rules.append(
@@ -579,7 +647,11 @@ def parse_combat_script(text: str, *, name: str = "default.md") -> ParsedCombatS
                     )
                     continue
 
-            cond, remaining_text = _parse_condition_and_strip(positive_part, default_enemy=line_enemy)
+            cond, remaining_text = _parse_condition_and_strip(
+                positive_part,
+                default_enemy=line_enemy,
+                default_battles=line_battles,
+            )
             random_hint = bool(re.search(r"\b(?:acak|random|ngacak)\b", remaining_text, re.IGNORECASE))
             actions = _extract_tokens(remaining_text, random_hint=random_hint)
             if actions:
@@ -609,6 +681,7 @@ def _condition_matches(
     cond: CombatCondition,
     *,
     turn_number: int,
+    battle_number: int = 1,
     hp_ratio: float | None,
     cp_ratio: float | None,
     restriction_active: bool,
@@ -616,6 +689,8 @@ def _condition_matches(
     enemy_hp_ratio: float | None = None,
 ) -> bool:
     if cond.when_restriction and not restriction_active:
+        return False
+    if cond.battles and battle_number not in cond.battles:
         return False
     if cond.enemy is not None and cond.enemy not in active_enemies:
         return False
@@ -763,6 +838,7 @@ def evaluate_combat_script(
     hud: BattleHudSnapshot,
     *,
     turn_number: int = 1,
+    battle_number: int = 1,
     restriction_active: bool = False,
     blocked_actions: Iterable[str] = (),
     active_enemies: Iterable[str] = (),
@@ -783,6 +859,7 @@ def evaluate_combat_script(
         if not _condition_matches(
             rule.condition,
             turn_number=max(1, int(turn_number)),
+            battle_number=max(1, int(battle_number)),
             hp_ratio=hud.hp_ratio,
             cp_ratio=hud.cp_ratio,
             restriction_active=restriction_active,
@@ -870,6 +947,8 @@ def _describe_condition(cond: CombatCondition) -> str:
         parts.append(f"HP >= {int(round(cond.hp_above * 100))}%")
     if cond.when_restriction:
         parts.append("Kena Restriction")
+    if cond.battles:
+        parts.append("Combat " + "/".join(str(b) for b in cond.battles))
     if cond.enemy is not None:
         parts.append(f"Musuh: {ENEMY_LABELS.get(cond.enemy, cond.enemy)}")
     if parts:

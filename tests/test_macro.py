@@ -8664,7 +8664,7 @@ class V21UpgradeTests(unittest.TestCase):
         latest = get_latest_release_note(PROJECT_DIR)
         self.assertIsNotNone(latest)
         assert latest is not None
-        self.assertEqual(latest.version, "2.1")
+        self.assertGreaterEqual(tuple(int(p) for p in latest.version.split(".")), (2, 3))
 
         sched = DailyChainScheduler()
         self.assertEqual(sched.current_stage(), "hunting_house")
@@ -12291,6 +12291,227 @@ class V21UpgradeTests(unittest.TestCase):
         assert resolved is not None
         self.assertEqual([deck_canon_crops[idx].shape for idx in resolved], [(44, 36, 3)] * 8)
         self.assertEqual([classify_canonical_seal_names([deck_canon_crops[idx]])[0] for idx in resolved], list(m_dws[1]))
+
+    def test_level_70_ala_edgar_script_per_combat_waves_and_runner_integration(self) -> None:
+        from bot.combat_script import (
+            evaluate_combat_script,
+            format_script_preview,
+            load_combat_script_file,
+        )
+        from bot.combat_slots import BattleHudSnapshot, SlotState
+
+        parsed = load_combat_script_file(PROJECT_DIR / "combat_scripts", "Level 70 ala Edgar.md")
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertFalse(parsed.allow_charge)
+        preview = format_script_preview(parsed)
+        self.assertIn("Combat 1/2", preview)
+        self.assertIn("Combat 3", preview)
+
+        def _make_hud(ready_slots: set[str], cp: float = 0.80) -> BattleHudSnapshot:
+            def _mk(sid: str, x: int) -> SlotState:
+                kind = "attack" if sid == "attack" else ("charge" if sid == "charge" else "basic")
+                st = "ready" if sid in ready_slots else "cooldown"
+                return SlotState(slot_id=sid, kind=kind, box=(x, 720, 42, 42), center=(x + 21, 741), status=st)
+
+            return BattleHudSnapshot(
+                anchor_box=(240, 720, 42, 42),
+                anchor_source="btn_attack",
+                hp_ratio=0.95,
+                cp_ratio=cp,
+                attack_slot=_mk("attack", 240),
+                charge_slot=_mk("charge", 840),
+                basic_slots={f"B{i}": _mk(f"B{i}", 260 + i * 50) for i in range(1, 9)},
+                talent_slots={},
+                ring_slots={},
+            )
+
+        all_ready = {f"B{i}" for i in range(1, 9)} | {"attack", "charge"}
+
+        # Combat 1 -> strictly Slot 6 -> 7 -> 8 -> fallback attack (never B1..B5 or charge)
+        for bnum in (1, 2):
+            d1 = evaluate_combat_script(parsed, _make_hud(all_ready), turn_number=1, battle_number=bnum)
+            assert d1 is not None
+            self.assertEqual(d1.action_key, "B6")
+
+            d2 = evaluate_combat_script(parsed, _make_hud(all_ready - {"B6"}), turn_number=2, battle_number=bnum)
+            assert d2 is not None
+            self.assertEqual(d2.action_key, "B7")
+
+            d3 = evaluate_combat_script(parsed, _make_hud(all_ready - {"B6", "B7"}), turn_number=3, battle_number=bnum)
+            assert d3 is not None
+            self.assertEqual(d3.action_key, "B8")
+
+            d_cd = evaluate_combat_script(parsed, _make_hud(all_ready - {"B6", "B7", "B8"}), turn_number=4, battle_number=bnum)
+            assert d_cd is not None
+            self.assertEqual(d_cd.action_key, "attack")
+
+        # Combat 3 -> strictly Slot 1 -> 2 -> 3 -> 4 -> 5 -> fallback attack
+        rem = set(all_ready)
+        for expected_slot in ("B1", "B2", "B3", "B4", "B5"):
+            dec = evaluate_combat_script(parsed, _make_hud(rem), turn_number=1, battle_number=3)
+            assert dec is not None
+            self.assertEqual(dec.action_key, expected_slot)
+            rem.remove(expected_slot)
+        d_c3_fb = evaluate_combat_script(parsed, _make_hud(rem), turn_number=6, battle_number=3)
+        assert d_c3_fb is not None
+        self.assertEqual(d_c3_fb.action_key, "attack")
+
+        # Restriction -> attack biasa
+        d_rest = evaluate_combat_script(
+            parsed,
+            _make_hud(all_ready),
+            turn_number=1,
+            battle_number=3,
+            restriction_active=True,
+        )
+        assert d_rest is not None
+        self.assertEqual(d_rest.action_key, "attack")
+
+        # BossMissionRunner._current_mission_battle_number() on Save the temple!
+        cfg = load_config(PROJECT_DIR / "config.json")
+        cfg.mission_mode = "save_the_temple"
+        cfg.mission_name = MISSION_MODE_LABELS["save_the_temple"]
+        tmpls = load_templates(cfg, PROJECT_DIR)
+        clk = FakeClock()
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = BossMissionRunner(
+                cfg,
+                tmpls,
+                FakeScreenBackend([]),
+                FakeInputBackend(clk),
+                clock=clk,
+                base_dir=Path(tmp),
+            )
+            runner._run_wave_count = 1
+            self.assertEqual(runner._current_mission_battle_number(), 1)
+            runner._temple_white_engaged = True
+            self.assertEqual(runner._current_mission_battle_number(), 2)
+            runner._temple_white_defeated = True
+            runner._temple_white_engaged = False
+            self.assertEqual(runner._current_mission_battle_number(), 3)
+
+    def test_git_sync_version_info_preview_safe_merge_conflict_abort_and_latest_mode(self) -> None:
+        import shutil
+        import subprocess
+        from unittest.mock import patch
+        import bot.git_sync as gs
+        from bot.git_sync import (
+            get_app_version_info,
+            inspect_update_preview,
+            pull_latest_from_github,
+        )
+
+        if shutil.which("git") is None:
+            self.skipTest("git binary not installed")
+
+        def _git(cwd: Path, *args: str) -> str:
+            res = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+            if res.returncode != 0:
+                raise AssertionError(f"git {' '.join(args)} failed: {res.stderr or res.stdout}")
+            return res.stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_local = Path(tmp) / "local"
+            repo_local.mkdir()
+            _git(repo_local, "init", "-b", "main")
+            _git(repo_local, "config", "user.email", "edgar@example.com")
+            _git(repo_local, "config", "user.name", "Edgar")
+            _git(repo_local, "remote", "add", "origin", "https://github.com/example/nshub.git")
+            (repo_local / ".gitignore").write_text("config.json\n", encoding="utf-8")
+            (repo_local / "data").mkdir()
+            (repo_local / "data" / "release_notes.json").write_text(
+                '{"releases": [{"version": "2.3", "date": "2026-12-04", "title": "V2.3", "changes": [], "how_to_use": []}]}',
+                encoding="utf-8",
+            )
+            (repo_local / "shared.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (repo_local / "config.example.json").write_text('{"mission_mode": "save_the_temple"}\n', encoding="utf-8")
+            _git(repo_local, "add", ".")
+            _git(repo_local, "commit", "-m", "Initial commit")
+            base_sha = _git(repo_local, "rev-parse", "HEAD")
+            _git(repo_local, "update-ref", "refs/remotes/origin/main", base_sha)
+            (repo_local / "config.json").write_text('{"secret_local": true}\n', encoding="utf-8")
+
+            real_run_cmd = gs._run_cmd
+
+            def _mock_network_only(args: list[str], cwd: Path, timeout: float = 60.0):
+                if args[:3] == ["git", "ls-remote", "--heads"]:
+                    sha = _git(cwd, "rev-parse", "refs/remotes/origin/main")
+                    return subprocess.CompletedProcess(args, 0, stdout=f"{sha}\trefs/heads/main\n", stderr="")
+                if args[:2] == ["git", "fetch"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                return real_run_cmd(args, cwd, timeout=timeout)
+
+            with patch.object(gs, "_run_cmd", side_effect=_mock_network_only):
+                # 1) Version info shows semantic version + Update #N + short SHA
+                vinfo = get_app_version_info(repo_local)
+                self.assertEqual(vinfo.app_version, "2.3")
+                self.assertEqual(vinfo.update_number, 1)
+                self.assertTrue(len(vinfo.short_sha) >= 6)
+                self.assertIn("V2.3", vinfo.display_label)
+                self.assertIn("Update #1", vinfo.display_label)
+
+                # 2) Clean non-conflicting merge: friend adds friend_feat.py on origin/main, local adds local_feat.py on main
+                _git(repo_local, "checkout", "-b", "friend_sim", base_sha)
+                (repo_local / "friend_feat.py").write_text("FRIEND = True\n", encoding="utf-8")
+                _git(repo_local, "add", "friend_feat.py")
+                _git(repo_local, "commit", "-m", "Add friend feature")
+                friend_sha_1 = _git(repo_local, "rev-parse", "HEAD")
+                _git(repo_local, "update-ref", "refs/remotes/origin/main", friend_sha_1)
+                _git(repo_local, "checkout", "main")
+
+                (repo_local / "local_feat.py").write_text("LOCAL = True\n", encoding="utf-8")
+                _git(repo_local, "add", "local_feat.py")
+                _git(repo_local, "commit", "-m", "Add local feature")
+
+                prev_clean = inspect_update_preview(repo_local)
+                self.assertTrue(prev_clean.ok)
+                self.assertTrue(prev_clean.has_git)
+                self.assertEqual(prev_clean.behind_count, 1)
+                self.assertEqual(prev_clean.ahead_count, 1)
+                self.assertEqual(prev_clean.conflict_files, ())
+
+                merge_ok = pull_latest_from_github(repo_local, install_requirements=False, mode="merge")
+                self.assertTrue(merge_ok.ok, merge_ok.message)
+                self.assertTrue(merge_ok.changed)
+                self.assertTrue((repo_local / "friend_feat.py").is_file())
+                self.assertTrue((repo_local / "local_feat.py").is_file())
+                self.assertIn('"secret_local": true', (repo_local / "config.json").read_text(encoding="utf-8"))
+
+                # 3) Conflicting merge: both edit shared.py line 1 -> preview flags shared.py, merge aborts safely!
+                _git(repo_local, "checkout", "friend_sim")
+                (repo_local / "shared.py").write_text("VALUE = 999  # friend\n", encoding="utf-8")
+                _git(repo_local, "add", "shared.py")
+                _git(repo_local, "commit", "-m", "Friend modifies shared")
+                friend_sha_2 = _git(repo_local, "rev-parse", "HEAD")
+                _git(repo_local, "update-ref", "refs/remotes/origin/main", friend_sha_2)
+                _git(repo_local, "checkout", "main")
+
+                (repo_local / "shared.py").write_text("VALUE = 777  # local\n", encoding="utf-8")
+                _git(repo_local, "add", "shared.py")
+                _git(repo_local, "commit", "-m", "Local modifies shared")
+
+                prev_conf = inspect_update_preview(repo_local)
+                self.assertTrue(prev_conf.ok)
+                self.assertEqual(prev_conf.behind_count, 1)
+                self.assertIn("shared.py", prev_conf.overlapping_files)
+                self.assertIn("shared.py", prev_conf.conflict_files)
+
+                merge_conf = pull_latest_from_github(repo_local, install_requirements=False, mode="merge")
+                self.assertFalse(merge_conf.ok)
+                self.assertFalse(merge_conf.changed)
+                self.assertIn("shared.py", merge_conf.conflicts)
+                # Local shared.py MUST remain untouched and free of conflict markers!
+                local_shared_txt = (repo_local / "shared.py").read_text(encoding="utf-8")
+                self.assertEqual(local_shared_txt, "VALUE = 777  # local\n")
+                self.assertNotIn("<<<<<<<", local_shared_txt)
+
+                # 4) mode="latest" cleanly switches to GitHub version while preserving config.json
+                latest_res = pull_latest_from_github(repo_local, install_requirements=False, mode="latest")
+                self.assertTrue(latest_res.ok, latest_res.message)
+                self.assertTrue(latest_res.changed)
+                self.assertEqual((repo_local / "shared.py").read_text(encoding="utf-8"), "VALUE = 999  # friend\n")
+                self.assertIn('"secret_local": true', (repo_local / "config.json").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

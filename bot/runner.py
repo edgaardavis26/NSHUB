@@ -784,6 +784,16 @@ class BossMissionRunner:
         self._temple_white_defeated = False
         self._temple_white_absent_streak = 0
 
+    def _current_mission_battle_number(self) -> int:
+        """Return 1-based combat/wave number within the current mission run (1, 2, 3...)."""
+        if self._effective_mission_mode() == "save_the_temple":
+            if self._temple_white_defeated or self.last_nav_click_name == "npc_temple_black":
+                return 3
+            if self._temple_white_engaged or self.last_nav_click_name == "npc_temple_white":
+                return 2
+            return max(1, min(2, int(self._run_wave_count) or 1))
+        return max(1, int(self._run_wave_count) or 1)
+
     def _effective_mission_mode(self) -> str:
         mode = str(self.config.mission_mode or "")
         if mode == "full_daily_chain":
@@ -2976,10 +2986,12 @@ class BossMissionRunner:
             if script is not None and script.rules:
                 if hud is not None:
                     active_enemies = self._detect_battle_enemies(frame, ox, oy, script)
+                    cur_battle_num = self._current_mission_battle_number()
                     decision = evaluate_combat_script(
                         script,
                         hud,
                         turn_number=max(1, self.battle_turn_count),
+                        battle_number=cur_battle_num,
                         restriction_active=self.restriction_seen_this_turn,
                         blocked_actions=effective_blocked,
                         active_enemies=active_enemies,
@@ -2998,7 +3010,7 @@ class BossMissionRunner:
                         return self._execute_hud_decision(
                             decision,
                             action_prefix="script",
-                            log_label=f"Script [{script.name}] {decision.action_key} (T{max(1, self.battle_turn_count)}: {decision.reason})",
+                            log_label=f"Script [{script.name}] {decision.action_key} (C{cur_battle_num}·T{max(1, self.battle_turn_count)}: {decision.reason})",
                         )
 
         # Universal Combat Engine (8 Basic + 3 Talent + HP/CP Smart + Interleaving)

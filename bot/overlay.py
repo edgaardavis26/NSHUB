@@ -48,7 +48,14 @@ from bot.game_catalog import (
     list_all_catalog_skill_entries,
     list_catalog_missions,
 )
-from bot.git_sync import GitSyncResult, UpdateCheckResult
+from bot.git_sync import (
+    AppVersionInfo,
+    GitSyncResult,
+    UpdateCheckResult,
+    UpdatePreviewResult,
+    get_app_version_info,
+    inspect_update_preview,
+)
 from bot.changelog import (
     format_release_note_text,
     get_latest_release_note,
@@ -163,9 +170,10 @@ class MacroToggleHUD:
         login_password: str = "",
         login_history: list[dict[str, str]] | None = None,
         on_change_login: Callable[[bool, str, str], None] | None = None,
-        on_git_update: Callable[[], GitSyncResult] | None = None,
+        on_git_update: Callable[..., GitSyncResult] | None = None,
         on_git_upload: Callable[[str], GitSyncResult] | None = None,
         on_check_update: Callable[[], UpdateCheckResult] | None = None,
+        on_inspect_update: Callable[[], UpdatePreviewResult] | None = None,
         on_restart_app: Callable[[], None] | None = None,
         career_autopilot_enabled: bool = False,
         fleet_char_slots: tuple[int, ...] = (),
@@ -300,6 +308,7 @@ class MacroToggleHUD:
         self.on_git_update = on_git_update
         self.on_git_upload = on_git_upload
         self.on_check_update = on_check_update
+        self.on_inspect_update = on_inspect_update
         self.on_restart_app = on_restart_app
         self.career_autopilot_enabled = bool(career_autopilot_enabled)
         self.fleet_char_slots: tuple[int, ...] = tuple(int(s) for s in fleet_char_slots if 1 <= int(s) <= 6)
@@ -318,8 +327,14 @@ class MacroToggleHUD:
         self._password_visible: bool = False
         self.require_friend_selection = require_friend_selection
 
+        self._version_info: AppVersionInfo = self._load_version_info_safe()
+        title_rev = (
+            f"V{self._version_info.app_version} (Update #{self._version_info.update_number})"
+            if self._version_info.update_number is not None
+            else f"V{self._version_info.app_version}"
+        )
         self.root = tk.Tk()
-        self.root.title("NSHUB")
+        self.root.title(f"NSHUB {title_rev}")
         self.root.attributes("-topmost", True)
         self.root.resizable(False, True)
         self.root.geometry(position)
@@ -342,7 +357,7 @@ class MacroToggleHUD:
 
         # Header + live badge
         header_row = tk.Frame(self.root, bg=_BG_ROOT)
-        header_row.pack(fill=tk.X, padx=10, pady=(6, 2))
+        header_row.pack(fill=tk.X, padx=10, pady=(6, 0))
         tk.Label(
             header_row,
             text="NSHUB  ·  by edgaar, emdiphi & Wyz23",
@@ -360,6 +375,18 @@ class MacroToggleHUD:
             pady=1,
         )
         self.live_badge.pack(side=tk.RIGHT)
+
+        version_row = tk.Frame(self.root, bg=_BG_ROOT)
+        version_row.pack(fill=tk.X, padx=10, pady=(0, 2))
+        self.version_lbl = tk.Label(
+            version_row,
+            text=f"Versi: {self._version_info.display_label}",
+            bg=_BG_ROOT,
+            fg="#94a3b8",
+            font=("Segoe UI", 7, "bold"),
+            anchor=tk.W,
+        )
+        self.version_lbl.pack(side=tk.LEFT)
 
         self.header_lbl = tk.Label(
             self.root,
@@ -2506,6 +2533,31 @@ class MacroToggleHUD:
         self.controller.request_stop(source="HUD")
         self.root.after(50, self.close)
 
+    def _load_version_info_safe(self) -> AppVersionInfo:
+        try:
+            return get_app_version_info(self.base_dir)
+        except Exception:
+            return AppVersionInfo(
+                app_version="2.3",
+                update_number=None,
+                short_sha="",
+                branch="main",
+                display_label="V2.3",
+            )
+
+    def _refresh_version_badge(self) -> None:
+        self._version_info = self._load_version_info_safe()
+        title_rev = (
+            f"V{self._version_info.app_version} (Update #{self._version_info.update_number})"
+            if self._version_info.update_number is not None
+            else f"V{self._version_info.app_version}"
+        )
+        try:
+            self.root.title(f"NSHUB {title_rev}")
+            self.version_lbl.configure(text=f"Versi: {self._version_info.display_label}")
+        except tk.TclError:
+            pass
+
     def _set_git_busy(self, busy: bool, notice: str = "") -> None:
         self._git_busy = busy
         state = tk.DISABLED if busy else tk.NORMAL
@@ -2518,20 +2570,29 @@ class MacroToggleHUD:
             self._error_msg = notice
             self._schedule_refresh()
 
-    def _on_git_update_clicked(self) -> None:
+    def _run_git_update_mode(self, mode: str) -> None:
         if self._git_busy or self.on_git_update is None:
             return
-        self._set_git_busy(True, "Mengecek update dari GitHub...")
+        mode_lbl = (
+            "Menggabungkan update GitHub dengan perubahan lokal..."
+            if mode == "merge"
+            else "Mengunduh update terakhir dari GitHub..."
+        )
+        self._set_git_busy(True, mode_lbl)
 
         def _worker() -> None:
             try:
                 assert self.on_git_update is not None
-                res = self.on_git_update()
+                try:
+                    res = self.on_git_update(mode)
+                except TypeError:
+                    res = self.on_git_update()
             except Exception as exc:
                 res = GitSyncResult(ok=False, changed=False, message=f"Error update GitHub: {exc}")
 
             def _finish() -> None:
                 self._set_git_busy(False)
+                self._refresh_version_badge()
                 if res.ok and res.changed:
                     self._apply_update_status(UpdateCheckResult(available=False))
                     self._error_msg = f"Update selesai ({res.commit_line or 'baru'}). Restart untuk menerapkan."
@@ -2540,7 +2601,7 @@ class MacroToggleHUD:
                     note_hint = f"\n\nApa yang Baru:\n{latest_note.title}" if latest_note is not None else ""
                     ask = messagebox.askyesno(
                         "Update Berhasil",
-                        f"{res.message}\nCommit: {res.commit_line}{note_hint}\n\nRestart aplikasi sekarang agar perubahan aktif?",
+                        f"{res.message}\nVersi sekarang: {self._version_info.display_label}\nCommit: {res.commit_line}{note_hint}\n\nRestart aplikasi sekarang agar perubahan aktif?",
                         parent=self.root,
                     )
                     if ask and self.on_restart_app is not None:
@@ -2550,11 +2611,16 @@ class MacroToggleHUD:
                     self._error_msg = ""
                     self._refresh_ui()
                     extra = f"\nCommit: {res.commit_line}" if res.commit_line else ""
-                    messagebox.showinfo("Info Update GitHub", f"{res.message}{extra}", parent=self.root)
+                    messagebox.showinfo(
+                        "Info Update GitHub",
+                        f"{res.message}\nVersi sekarang: {self._version_info.display_label}{extra}",
+                        parent=self.root,
+                    )
                 else:
-                    self._error_msg = "Update GitHub gagal — lihat pesan detail."
+                    self._error_msg = "Update dibatalkan / gagal — perubahan lokal tetap aman." if res.conflicts else "Update GitHub gagal — lihat pesan detail."
                     self._refresh_ui()
-                    messagebox.showerror("Update GitHub Gagal", res.message, parent=self.root)
+                    title = "Konflik Terdeteksi (Merge Dibatalkan Aman)" if res.conflicts else "Update GitHub Gagal"
+                    messagebox.showwarning(title, res.message, parent=self.root) if res.conflicts else messagebox.showerror(title, res.message, parent=self.root)
 
             try:
                 self.root.after(0, _finish)
@@ -2562,6 +2628,253 @@ class MacroToggleHUD:
                 pass
 
         threading.Thread(target=_worker, daemon=True, name="hud-git-update").start()
+
+    def _show_update_options_dialog(self, preview: UpdatePreviewResult) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("Pilihan Update NSHUB")
+        win.configure(bg=_BG_ROOT)
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+        win.attributes("-topmost", True)
+
+        body = tk.Frame(win, bg=_BG_ROOT, padx=14, pady=12)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            body,
+            text="Pilih Metode Update dari GitHub",
+            bg=_BG_ROOT,
+            fg=_FG_GOLD,
+            font=("Segoe UI", 10, "bold"),
+            anchor=tk.W,
+        ).pack(fill=tk.X, pady=(0, 6))
+
+        info_card = tk.Frame(
+            body,
+            bg=_BG_CARD,
+            padx=10,
+            pady=8,
+            highlightthickness=1,
+            highlightbackground=_BORDER_CARD,
+        )
+        info_card.pack(fill=tk.X, pady=(0, 8))
+
+        tk.Label(
+            info_card,
+            text=f"Versi Lokal: {preview.local_version_label}",
+            bg=_BG_CARD,
+            fg="#e2e8f0",
+            font=("Segoe UI", 8, "bold"),
+            anchor=tk.W,
+            justify=tk.LEFT,
+        ).pack(fill=tk.X)
+
+        if preview.behind_count > 0:
+            remote_txt = f"Update GitHub ({preview.branch}): +{preview.behind_count} commit baru"
+            if preview.incoming_commits:
+                commits_preview = "\n".join(f"  • {c[:66]}" for c in preview.incoming_commits[:4])
+                remote_txt += f"\n{commits_preview}"
+            remote_fg = "#38bdf8"
+        else:
+            remote_txt = f"GitHub ({preview.branch}): Sudah tidak ada commit baru (0 tertinggal)."
+            remote_fg = "#4ade80"
+        tk.Label(
+            info_card,
+            text=remote_txt,
+            bg=_BG_CARD,
+            fg=remote_fg,
+            font=("Consolas", 8),
+            anchor=tk.W,
+            justify=tk.LEFT,
+        ).pack(fill=tk.X, pady=(4, 0))
+
+        local_parts: list[str] = []
+        if preview.ahead_count > 0:
+            local_parts.append(f"{preview.ahead_count} commit lokal belum di-upload")
+        if preview.local_modified_files:
+            sample = ", ".join(preview.local_modified_files[:4])
+            more = f" (+{len(preview.local_modified_files) - 4} lainnya)" if len(preview.local_modified_files) > 4 else ""
+            local_parts.append(f"{len(preview.local_modified_files)} file diubah lokal: {sample}{more}")
+        if local_parts:
+            tk.Label(
+                info_card,
+                text="Perubahan Lokal:\n  • " + "\n  • ".join(local_parts),
+                bg=_BG_CARD,
+                fg="#fbbf24",
+                font=("Segoe UI", 8),
+                anchor=tk.W,
+                justify=tk.LEFT,
+                wraplength=420,
+            ).pack(fill=tk.X, pady=(5, 0))
+
+        # Conflict preview banner
+        risk_files = preview.conflict_files or preview.overlapping_files
+        if not preview.has_git:
+            status_bg, status_fg = "#1e293b", "#cbd5e1"
+            status_txt = "Mode Tanpa Git (HTTP): Update akan mengunduh versi terbaru GitHub (config.json tetap aman)."
+        elif preview.conflict_files:
+            status_bg, status_fg = "#451a03", "#fca5a5"
+            flist = "\n".join(f"  • {f}" for f in preview.conflict_files[:6])
+            more_c = f"\n  ... (+{len(preview.conflict_files) - 6} file lainnya)" if len(preview.conflict_files) > 6 else ""
+            status_txt = (
+                f"⚠ Potensi KONFLIK terdeteksi pada {len(preview.conflict_files)} file:\n"
+                f"{flist}{more_c}\n"
+                "Jika memilih Gabungkan, merge akan batal aman bila konflik tidak bisa digabung otomatis."
+            )
+        elif preview.overlapping_files:
+            status_bg, status_fg = "#422006", "#fde047"
+            flist = ", ".join(preview.overlapping_files[:5])
+            status_txt = (
+                f"ℹ File sama-sama diubah (tidak konflik secara otomatis): {flist}\n"
+                "Aman dicoba digabungkan dengan Merge Aman."
+            )
+        else:
+            status_bg, status_fg = "#052e16", "#86efac"
+            status_txt = "✅ Aman digabungkan — tidak ada konflik file terdeteksi."
+
+        tk.Label(
+            body,
+            text=status_txt,
+            bg=status_bg,
+            fg=status_fg,
+            font=("Segoe UI", 8),
+            padx=10,
+            pady=7,
+            anchor=tk.W,
+            justify=tk.LEFT,
+            wraplength=430,
+        ).pack(fill=tk.X, pady=(0, 10))
+
+        def _choose_merge() -> None:
+            if risk_files:
+                file_lines = "\n".join(f"• {f}" for f in risk_files[:8])
+                ok_go = messagebox.askyesno(
+                    "Konfirmasi Gabungkan Update",
+                    "Ditemukan file yang sama-sama diubah / berpotensi konflik:\n"
+                    f"{file_lines}\n\n"
+                    "Bot akan mencoba menggabungkan (merge) secara aman.\n"
+                    "Jika terjadi konflik isi, proses otomatis dibatalkan sehingga perubahan lokal Anda TIDAK tertimpa.\n\n"
+                    "Apakah ingin teruskan?",
+                    parent=win,
+                )
+                if not ok_go:
+                    return
+            win.destroy()
+            self._run_git_update_mode("merge")
+
+        def _choose_latest() -> None:
+            if preview.ahead_count > 0 or preview.local_modified_files:
+                warn_lines: list[str] = []
+                if preview.ahead_count > 0:
+                    warn_lines.append(f"• {preview.ahead_count} commit lokal akan diganti ke versi terbaru GitHub")
+                if preview.local_modified_files:
+                    warn_lines.append(
+                        f"• {len(preview.local_modified_files)} file diubah lokal akan dicadangkan ke git stash & diganti versi GitHub"
+                    )
+                ok_go = messagebox.askyesno(
+                    "Konfirmasi Update Terakhir (Timpa Lokal)",
+                    "Peringatan: Anda memiliki perubahan lokal:\n"
+                    + "\n".join(warn_lines)
+                    + "\n\nFile config.json Anda tetap aman tidak tertimpa.\n"
+                    "Yakin ingin meneruskan Ambil Update Terakhir GitHub?",
+                    parent=win,
+                )
+                if not ok_go:
+                    return
+            win.destroy()
+            self._run_git_update_mode("latest")
+
+        btn_row = tk.Frame(body, bg=_BG_ROOT)
+        btn_row.pack(fill=tk.X)
+
+        if preview.has_git:
+            tk.Button(
+                btn_row,
+                text="🔀 Gabungkan dengan Update Lokal",
+                command=_choose_merge,
+                bg="#15803d",
+                activebackground="#166534",
+                fg="#ffffff",
+                activeforeground="#ffffff",
+                font=("Segoe UI", 8, "bold"),
+                relief=tk.FLAT,
+                cursor="hand2",
+                padx=10,
+                pady=6,
+            ).pack(fill=tk.X, pady=(0, 5))
+
+        tk.Button(
+            btn_row,
+            text="⬇ Ambil Update Terakhir (GitHub)",
+            command=_choose_latest,
+            bg="#0284c7",
+            activebackground="#0369a1",
+            fg="#ffffff",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=10,
+            pady=6,
+        ).pack(fill=tk.X, pady=(0, 5))
+
+        tk.Button(
+            btn_row,
+            text="✖ Batal",
+            command=win.destroy,
+            bg="#334155",
+            activebackground="#475569",
+            fg="#e2e8f0",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 8),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=10,
+            pady=4,
+        ).pack(fill=tk.X)
+
+    def _on_git_update_clicked(self) -> None:
+        if self._git_busy or self.on_git_update is None:
+            return
+        self._set_git_busy(True, "Mengecek versi & potensi konflik GitHub...")
+
+        def _preview_worker() -> None:
+            try:
+                if self.on_inspect_update is not None:
+                    preview = self.on_inspect_update()
+                else:
+                    preview = inspect_update_preview(self.base_dir)
+            except Exception as exc:
+                preview = UpdatePreviewResult(
+                    ok=False,
+                    has_git=False,
+                    branch="main",
+                    local_version_label=self._version_info.display_label,
+                    local_commit="",
+                    error=str(exc),
+                )
+
+            def _open_dialog() -> None:
+                self._set_git_busy(False)
+                self._refresh_version_badge()
+                if not preview.ok:
+                    self._error_msg = "Gagal mengecek update GitHub."
+                    self._refresh_ui()
+                    messagebox.showerror(
+                        "Gagal Cek Update GitHub",
+                        f"Tidak bisa mengecek update dari GitHub:\n{preview.error}",
+                        parent=self.root,
+                    )
+                    return
+                self._show_update_options_dialog(preview)
+
+            try:
+                self.root.after(0, _open_dialog)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=_preview_worker, daemon=True, name="hud-git-preview").start()
 
     def _on_git_upload_clicked(self) -> None:
         if self._git_busy or self.on_git_upload is None:
@@ -2585,6 +2898,7 @@ class MacroToggleHUD:
 
             def _finish() -> None:
                 self._set_git_busy(False)
+                self._refresh_version_badge()
                 if res.ok:
                     self._error_msg = f"Upload GitHub sukses ({res.commit_line})." if res.changed else ""
                     self._refresh_ui()

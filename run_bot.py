@@ -130,7 +130,12 @@ try:
     from bot.discord_notify import send_discord_webhook, send_discord_webhook_async
     from bot.discord_remote import DiscordRemoteBot
     from bot.dpi import enable_dpi_awareness, is_emergency_stop_triggered
-    from bot.git_sync import check_update_available, pull_latest_from_github, push_changes_to_github
+    from bot.git_sync import (
+        check_update_available,
+        inspect_update_preview,
+        pull_latest_from_github,
+        push_changes_to_github,
+    )
     from bot.hotkeys import GlobalHotkeyListener, MacroController
     from bot.overlay import MacroToggleHUD
     from bot.power import abort_pc_shutdown, schedule_pc_shutdown
@@ -1214,9 +1219,10 @@ def main(argv: list[str] | None = None) -> int:
             login_password=config.login_password,
             login_history=config.login_history,
             on_change_login=_on_change_login,
-            on_git_update=(lambda: pull_latest_from_github(BASE_DIR, install_requirements=True)),
+            on_git_update=(lambda mode="rebase": pull_latest_from_github(BASE_DIR, install_requirements=True, mode=mode)),
             on_git_upload=(lambda msg: push_changes_to_github(BASE_DIR, commit_message=msg)),
             on_check_update=(lambda: check_update_available(BASE_DIR)),
+            on_inspect_update=(lambda: inspect_update_preview(BASE_DIR)),
             on_restart_app=_on_restart_app,
             career_autopilot_enabled=config.career_autopilot_enabled,
             fleet_char_slots=config.fleet_char_slots,
