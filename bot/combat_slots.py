@@ -236,6 +236,7 @@ def locate_battle_anchor_with_scale(
     templates: Mapping[str, LoadedTemplate],
     *,
     hint_scale: float | None = None,
+    allow_multiscale: bool = True,
 ) -> tuple[tuple[int, int, int, int], str, float] | None:
     """Locate native btn_attack anchor box with stage scale across 1.0x, paired gray, single gray & multi-scale."""
     t_atk = templates.get("btn_attack")
@@ -357,7 +358,7 @@ def locate_battle_anchor_with_scale(
         if can_box[0] >= 0 and can_box[1] >= 0 and _has_battle_bar_slots(frame_bgr, can_box[0], can_box[1], scale=1.0):
             return (can_box, "single_charge_gray", 1.0)
 
-    if gray_atk is not None and gray_chg is not None and half_bot is not None:
+    if allow_multiscale and gray_atk is not None and gray_chg is not None and half_bot is not None:
         base_scales = (
             1.10,
             1.15,
@@ -633,6 +634,7 @@ def inspect_battle_hud(
     offset_x: int = 0,
     offset_y: int = 0,
     hint_scale: float | None = None,
+    allow_multiscale: bool = True,
 ) -> BattleHudSnapshot | None:
     """Analyze the universal Ninja Saga battle HUD (8 Basic + up to 3 Talent + HP/CP + Attack/Charge)."""
     anchor = locate_battle_anchor_with_scale(
@@ -640,6 +642,7 @@ def inspect_battle_hud(
         matcher,
         templates,
         hint_scale=hint_scale,
+        allow_multiscale=allow_multiscale,
     )
     if anchor is None:
         return None

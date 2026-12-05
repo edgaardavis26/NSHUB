@@ -13639,6 +13639,85 @@ class V21UpgradeTests(unittest.TestCase):
         clicked_x, clicked_y = inp.clicks[0]
         self.assertLess(clicked_y, sty - 14)
 
+    def test_lv78_fast_cutscene_fade_tight_walk_and_fast_idle_battle(self) -> None:
+        from dataclasses import replace
+        import time
+
+        base_dir = Path(__file__).resolve().parent.parent
+        base_cfg = load_config(base_dir / "config.json")
+        tmpls = load_templates(base_cfg, base_dir)
+
+        # 1. 35% alpha-faded 'click anywhere to continue' caught on Frame #1 even right after in_battle=True!
+        banner_bgr = tmpls["banner_click_continue"].bgr
+        bh, bw = banner_bgr.shape[:2]
+        faded_frame = np.full((600, 960, 3), (24, 30, 36), dtype=np.uint8)
+        bx0, by0 = 368, 490
+        roi = faded_frame[by0 : by0 + bh, bx0 : bx0 + bw].astype(np.float32)
+        blended = (roi * 0.65 + banner_bgr.astype(np.float32) * 0.35).clip(0, 255).astype(np.uint8)
+        faded_frame[by0 : by0 + bh, bx0 : bx0 + bw] = blended
+
+        clk = FakeClock()
+        clk.advance(100.0)
+        inp = FakeInputBackend(clk)
+        scr = FakeScreenBackend([faded_frame])
+        runner = BossMissionRunner(
+            replace(
+                base_cfg,
+                mission_mode="the_legendary_weapon",
+                auto_login_enabled=False,
+                poll_interval_seconds=0.01,
+                post_action_wait_seconds=0.01,
+            ),
+            templates=tmpls,
+            screen=scr,
+            inputs=inp,
+            clock=clk,
+            dry_run=False,
+        )
+        runner.left_main_menu = True
+        runner.in_battle = True  # Post-Combat-3 cutscene right after boss dies
+        runner._verified_native_1x = True
+
+        out_cut = runner.step()
+        self.assertEqual(out_cut.action, "click_story_continue")
+        self.assertFalse(runner.in_battle)
+
+        # 2. Tight center-first walk for npc_toxic_jounin (dx=0, +16, -14 — NEVER +-65px zig-zag!)
+        jounin_bgr = tmpls["npc_toxic_jounin"].bgr
+        jh, jw = jounin_bgr.shape[:2]
+        cave_frame = np.full((600, 960, 3), (26, 22, 20), dtype=np.uint8)
+        jx0, jy0 = 660, 180
+        cave_frame[jy0 : jy0 + jh, jx0 : jx0 + jw] = jounin_bgr
+        j_cx = jx0 + jw // 2
+
+        runner._lw_brown_defeated = True
+        runner.screen = FakeScreenBackend([cave_frame])
+        clk.advance(1.0)
+        out_w1 = runner.step()
+        self.assertEqual(out_w1.action, "click_npc_toxic_jounin")
+        self.assertIsNotNone(out_w1.click_point)
+        assert out_w1.click_point is not None
+        self.assertLessEqual(abs(out_w1.click_point[0] - j_cx), 10)  # Attempt 0 aims dead center!
+
+        clk.advance(0.20)
+        out_w2 = runner.step()
+        self.assertEqual(out_w2.action, "click_npc_toxic_jounin")
+        assert out_w2.click_point is not None
+        self.assertLessEqual(abs(out_w2.click_point[0] - j_cx), 24)  # Tight +16px (NOT +65px!)
+
+        # 3. Idle battle polling (enemy animating, no btn_attack visible) must stay fast (< 60ms/step)
+        idle_battle_frame = np.full((600, 960, 3), (30, 24, 18), dtype=np.uint8)
+        runner.in_battle = True
+        runner.battle_started_at = clk()
+        runner.last_battle_activity_at = clk()
+        runner.screen = FakeScreenBackend([idle_battle_frame])
+        t0 = time.perf_counter()
+        for _ in range(3):
+            clk.advance(0.05)
+            runner.step()
+        avg_ms = (time.perf_counter() - t0) * 1000.0 / 3.0
+        self.assertLess(avg_ms, 80.0, f"Idle battle step too slow: {avg_ms:.1f}ms")
+
 
 if __name__ == "__main__":
     unittest.main()

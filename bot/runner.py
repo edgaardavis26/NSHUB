@@ -2642,7 +2642,10 @@ class BossMissionRunner:
         )
         dodge_res: MatchResult | None = None
         if not turn_ui_visible:
-            dodge_res = self._inspect_multiscale("btn_dodge", frame, ox, oy)
+            if self._verified_native_1x and self._cross_pc_scale is None:
+                dodge_res = self._inspect("btn_dodge", frame, ox, oy, allow_scale_probe=False)
+            else:
+                dodge_res = self._inspect_multiscale("btn_dodge", frame, ox, oy)
             if dodge_res is not None and dodge_res.matched:
                 turn_ui_visible = True
         if not turn_ui_visible and (
@@ -2654,7 +2657,10 @@ class BossMissionRunner:
                     turn_ui_visible = True
                     break
             if not turn_ui_visible:
-                s_chk = self._inspect_multiscale("btn_class_sensor", frame, ox, oy)
+                if self._verified_native_1x and self._cross_pc_scale is None:
+                    s_chk = self._inspect("btn_class_sensor", frame, ox, oy, allow_scale_probe=False)
+                else:
+                    s_chk = self._inspect_multiscale("btn_class_sensor", frame, ox, oy)
                 if s_chk is not None and s_chk.matched:
                     turn_ui_visible = True
 
@@ -2666,6 +2672,7 @@ class BossMissionRunner:
                 offset_x=ox,
                 offset_y=oy,
                 hint_scale=self._cross_pc_scale,
+                allow_multiscale=not (self._verified_native_1x and self._cross_pc_scale is None),
             )
             if hud_fb is not None and (
                 hud_fb.attack_slot.status == "ready"
@@ -2943,6 +2950,7 @@ class BossMissionRunner:
             offset_x=ox,
             offset_y=oy,
             hint_scale=self._cross_pc_scale,
+            allow_multiscale=not (self._verified_native_1x and self._cross_pc_scale is None),
         )
         local_anchor: tuple[int, int, int, int] | None = None
         if hud is not None:
@@ -4046,12 +4054,14 @@ class BossMissionRunner:
         action_label: str,
         *,
         allow_multiscale: bool = False,
+        pre_matched: MatchResult | None = None,
+        check_battle_fallback: bool = True,
     ) -> StepOutcome | None:
         """Click directly onto the detected forest NPC smoothly without zig-zagging."""
         if self.in_battle:
             return None
-        is_temple_npc = tmpl_name.startswith("npc_temple_")
-        npc = self._inspect(tmpl_name, frame, ox, oy)
+        is_tight_npc = tmpl_name.startswith(("npc_temple_", "npc_toxic_"))
+        npc = pre_matched if (pre_matched is not None and pre_matched.matched) else self._inspect(tmpl_name, frame, ox, oy)
         if not (npc and npc.matched) and allow_multiscale:
             npc = self._inspect_multiscale(
                 tmpl_name,
@@ -4061,15 +4071,16 @@ class BossMissionRunner:
                 scales=(0.90, 1.10, 0.85, 1.15),
             )
         if not (npc and npc.matched):
-            recent_post_battle_ok = (
-                self.last_nav_click_name in ("btn_mission_victory_ok", "btn_mission_success_ok")
-                and (now - self.last_nav_click_at) < 0.85
-            )
-            if not recent_post_battle_ok and self._has_active_battle_enemy_hud(frame, ox, oy):
-                self._mark_in_battle(now)
+            if check_battle_fallback:
+                recent_post_battle_ok = (
+                    self.last_nav_click_name in ("btn_mission_victory_ok", "btn_mission_success_ok")
+                    and (now - self.last_nav_click_at) < 0.85
+                )
+                if not recent_post_battle_ok and self._has_active_battle_enemy_hud(frame, ox, oy):
+                    self._mark_in_battle(now)
             return None
         self.unknown_since = None
-        walk_debounce = 0.15 if is_temple_npc else 0.20
+        walk_debounce = 0.12 if is_tight_npc else 0.20
         if self.last_nav_click_name == tmpl_name and (now - self.last_nav_click_at) < walk_debounce:
             self.inputs.sleep(self.config.poll_interval_seconds)
             return StepOutcome(action="debounce_nav")
@@ -4083,17 +4094,21 @@ class BossMissionRunner:
             self._forest_walk_attempts = 0
         attempt = self._forest_walk_attempts % 3
         self._forest_walk_attempts += 1
-        offset_idx = self.brain.get_preferred_forest_offset_order(tmpl_name)[attempt]
+        if is_tight_npc:
+            # Always aim straight at NPC center first, then tight +-14..16px adjustments (never +-65px wall zig-zag!)
+            offset_idx = (0, 1, 2)[attempt]
+        else:
+            offset_idx = self.brain.get_preferred_forest_offset_order(tmpl_name)[attempt]
         if offset_idx == 0:
             # Click directly on the enemy/dog first (works even if character is to its right/bottom-right)
             walk_x = cx
             walk_y = cy + 4
         elif offset_idx == 1:
-            dx = 18 if is_temple_npc else 65
+            dx = 16 if is_tight_npc else 65
             walk_x = min(ox + frame.shape[1] - 60, cx + dx)
             walk_y = cy + 4
         else:
-            dx = 14 if is_temple_npc else 65
+            dx = 14 if is_tight_npc else 65
             walk_x = max(ox + 60, cx - dx)
             walk_y = cy + 4
         self._last_forest_npc_and_offset = (tmpl_name, offset_idx)
@@ -4525,21 +4540,23 @@ class BossMissionRunner:
             and (now - self.last_nav_click_at) < 0.85
         )
 
-        # Priority 1: Location 1 Canyon Ninja (Combat 1)
-        loc1_out = self._handle_forest_walk_right(
-            now,
-            frame,
-            ox,
-            oy,
-            "npc_toxic_loc1",
-            "jalan mendekati musuh lokasi 1 (The Legendary Weapon)",
-            "click_npc_toxic_loc1",
-        )
-        if loc1_out is not None:
-            self._lw_go_seen_at = 0.0
-            return loc1_out
-        if self.in_battle:
-            return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
+        in_loc2 = bool(self._lw_brown_engaged or self._lw_brown_defeated or self._lw_boss_engaged)
+
+        # Priority 1: Location 1 Canyon Ninja (Combat 1) — skip scanning Loc1 once confirmed inside Location 2 cave!
+        if not in_loc2:
+            loc1_out = self._handle_forest_walk_right(
+                now,
+                frame,
+                ox,
+                oy,
+                "npc_toxic_loc1",
+                "jalan mendekati musuh lokasi 1 (The Legendary Weapon)",
+                "click_npc_toxic_loc1",
+                check_battle_fallback=False,
+            )
+            if loc1_out is not None:
+                self._lw_go_seen_at = 0.0
+                return loc1_out
 
         # Priority 2: Location 2 Lower Brown Ninja MUST ALWAYS be engaged before Upper Jounin Boss
         # (Skip once already defeated so dark cave rocks can never pull character away from Jounin!)
@@ -4548,20 +4565,41 @@ class BossMissionRunner:
             if self._lw_brown_defeated
             else self._inspect("npc_toxic_cave_brown", frame, ox, oy)
         )
+        if brown_res and brown_res.matched:
+            self._lw_brown_absent_streak = 0
+            self._lw_go_seen_at = 0.0
+            self._lw_brown_engaged = True
+            self._lw_boss_engaged = False
+            brown_out = self._handle_forest_walk_right(
+                now,
+                frame,
+                ox,
+                oy,
+                "npc_toxic_cave_brown",
+                "jalan mendekati musuh baju coklat bawah dulu (WAJIB - The Legendary Weapon)",
+                "click_npc_toxic_cave_brown",
+                pre_matched=brown_res,
+                check_battle_fallback=False,
+            )
+            if brown_out is not None:
+                return brown_out
+
         jounin_res = self._inspect("npc_toxic_jounin", frame, ox, oy)
 
         # Priority 3: Blinking orange 'Go!' arrow -> walk INTO THE DARK CAVE DOORWAY (below-left of arrow, NOT onto right pillar!)
-        go_res = self._inspect("arrow_toxic_go", frame, ox, oy)
-        if not (go_res and go_res.matched):
-            go_res = self._inspect("arrow_go_right", frame, ox, oy)
-        if go_res and go_res.matched and go_res.center is not None:
-            self._lw_go_seen_at = now
-            self._lw_go_x = go_res.center[0]
-            self._lw_go_y = go_res.center[1]
+        go_res = None
+        if not in_loc2 and not (jounin_res and jounin_res.matched):
+            go_res = self._inspect("arrow_toxic_go", frame, ox, oy)
+            if not (go_res and go_res.matched):
+                go_res = self._inspect("arrow_go_right", frame, ox, oy)
+            if go_res and go_res.matched and go_res.center is not None:
+                self._lw_go_seen_at = now
+                self._lw_go_x = go_res.center[0]
+                self._lw_go_y = go_res.center[1]
         go_active = (
-            not (brown_res and brown_res.matched)
+            not in_loc2
+            and not (brown_res and brown_res.matched)
             and not (jounin_res and jounin_res.matched)
-            and not self._lw_brown_defeated
             and (
                 bool(go_res and go_res.matched)
                 or (self._lw_go_seen_at > 0.0 and (now - self._lw_go_seen_at) < 5.5)
@@ -4569,7 +4607,7 @@ class BossMissionRunner:
         )
         if go_active:
             self.unknown_since = None
-            if self.last_nav_click_name == "arrow_toxic_go" and (now - self.last_nav_click_at) < 0.16:
+            if self.last_nav_click_name == "arrow_toxic_go" and (now - self.last_nav_click_at) < 0.14:
                 self.inputs.sleep(self.config.poll_interval_seconds)
                 return StepOutcome(action="debounce_nav")
             sx0, sy0, sw, sh = self._get_stage_rect(frame)
@@ -4607,31 +4645,12 @@ class BossMissionRunner:
             self.inputs.sleep(self.config.post_action_wait_seconds)
             return StepOutcome(action="click_lw_go_right", clicked_template="arrow_toxic_go", click_point=pt)
 
-        if brown_res and brown_res.matched:
-            self._lw_brown_absent_streak = 0
-            self._lw_go_seen_at = 0.0
-            self._lw_brown_engaged = True
-            self._lw_boss_engaged = False
-            brown_out = self._handle_forest_walk_right(
-                now,
-                frame,
-                ox,
-                oy,
-                "npc_toxic_cave_brown",
-                "jalan mendekati musuh baju coklat bawah dulu (WAJIB - The Legendary Weapon)",
-                "click_npc_toxic_cave_brown",
-            )
-            if brown_out is not None:
-                return brown_out
-            if self.in_battle:
-                return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
-
-        # Priority 4: Location 2 Upper Toxic Village Jounin Boss (ONLY after Lower Brown Ninja is defeated or absent >= 3 frames)
+        # Priority 4: Location 2 Upper Toxic Village Jounin Boss (ONLY after Lower Brown Ninja is defeated or absent >= 2 frames)
         if jounin_res and jounin_res.matched:
             self._lw_go_seen_at = 0.0
             if not self._lw_brown_defeated:
                 self._lw_brown_absent_streak += 1
-                if self._lw_brown_absent_streak < 3:
+                if self._lw_brown_absent_streak < 2:
                     self.unknown_since = None
                     self.inputs.sleep(self.config.poll_interval_seconds)
                     return StepOutcome(action="wait_lw_brown_check")
@@ -4644,11 +4663,11 @@ class BossMissionRunner:
                 "npc_toxic_jounin",
                 "jalan mendekati bos Toxic Village Jounin di atas (The Legendary Weapon)",
                 "click_npc_toxic_jounin",
+                pre_matched=jounin_res,
+                check_battle_fallback=False,
             )
             if jounin_out is not None:
                 return jounin_out
-            if self.in_battle:
-                return self._handle_combat_turn(now, frame, ox, oy) or StepOutcome(action="wait_battle_turn")
 
         if not recent_post_battle_ok and self._has_active_battle_enemy_hud(frame, ox, oy):
             self._mark_in_battle(now)
@@ -4935,20 +4954,22 @@ class BossMissionRunner:
         ox: int,
         oy: int,
     ) -> StepOutcome | None:
-        """Click story cutscene 'click anywhere to continue' banner rapidly with short debounce."""
+        """Click story cutscene 'click anywhere to continue' banner rapidly — even mid-fade/blink!"""
         tmpl = self.templates.get("banner_click_continue")
         if tmpl is None:
             return None
         fh, fw = frame.shape[:2]
         cont: MatchResult | None = None
+        roi_box: tuple[int, int, int, int] | None = None
         if fh >= int(round(min(fw, 960) * 1.15)) or fw >= 1150:
             sx0, sy0, sw, sh = self._get_stage_rect(frame)
             if sw >= 400 and sh >= 300:
-                rx0 = max(0, sx0 - 20)
-                rx1 = min(fw, sx0 + sw + 20)
-                ry0 = max(0, sy0 + sh // 2 - 20)
-                ry1 = min(fh, sy0 + sh + 60)
+                rx0 = max(0, sx0 + int(round(sw * 0.14)))
+                rx1 = min(fw, sx0 + int(round(sw * 0.86)))
+                ry0 = max(0, sy0 + int(round(sh * 0.54)))
+                ry1 = min(fh, sy0 + sh + 40)
                 if (rx1 - rx0) >= tmpl.width and (ry1 - ry0) >= tmpl.height:
+                    roi_box = (rx0, ry0, rx1, ry1)
                     cont = self.matcher.inspect(
                         frame[ry0:ry1, rx0:rx1],
                         tmpl,
@@ -4956,15 +4977,56 @@ class BossMissionRunner:
                         offset_y=oy + ry0,
                     )
         elif fh >= 240 and tmpl.height < (fh - fh // 2):
-            y0 = fh // 2
-            cont = self.matcher.inspect(frame[y0:, :], tmpl, offset_x=ox, offset_y=oy + y0)
+            rx0 = max(0, int(round(fw * 0.10)))
+            rx1 = min(fw, int(round(fw * 0.90)))
+            ry0 = fh // 2
+            ry1 = fh
+            if (rx1 - rx0) >= tmpl.width and (ry1 - ry0) >= tmpl.height:
+                roi_box = (rx0, ry0, rx1, ry1)
+                cont = self.matcher.inspect(
+                    frame[ry0:ry1, rx0:rx1],
+                    tmpl,
+                    offset_x=ox + rx0,
+                    offset_y=oy + ry0,
+                )
+
+        # Fade-tolerant grayscale shape NCC fallback: catches Ninja Saga's blinking 'click anywhere to continue'
+        # immediately even at 30%-60% alpha fade (zero wait for full brightness peak!).
+        if not (cont and cont.matched) and roi_box is not None:
+            rx0, ry0, rx1, ry1 = roi_box
+            roi_gray = cv2.cvtColor(frame[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2GRAY)
+            t_gray = (
+                tmpl.full_gray
+                if tmpl.full_gray is not None
+                else cv2.cvtColor(tmpl.bgr, cv2.COLOR_BGR2GRAY)
+            )
+            if roi_gray.shape[0] >= t_gray.shape[0] and roi_gray.shape[1] >= t_gray.shape[1]:
+                res_ncc = cv2.matchTemplate(roi_gray, t_gray, cv2.TM_CCOEFF_NORMED)
+                _, max_ncc, _, max_loc = cv2.minMaxLoc(res_ncc)
+                if np.isfinite(max_ncc) and float(max_ncc) >= 0.76:
+                    lx, ly = int(max_loc[0]), int(max_loc[1])
+                    patch_g = roi_gray[ly : ly + t_gray.shape[0], lx : lx + t_gray.shape[1]]
+                    if float(patch_g.std()) >= 8.0:
+                        bx = ox + rx0 + lx
+                        by = oy + ry0 + ly
+                        cont = MatchResult(
+                            name="banner_click_continue",
+                            matched=True,
+                            score=float(max_ncc),
+                            box=(bx, by, int(t_gray.shape[1]), int(t_gray.shape[0])),
+                            center=(bx + int(t_gray.shape[1]) // 2, by + int(t_gray.shape[0]) // 2),
+                            reason="fade_ncc_story_continue",
+                        )
+
         if not (cont and cont.matched):
             cont = self._inspect("banner_click_continue", frame, ox, oy, allow_scale_probe=False)
         if not (cont and cont.matched):
             return None
         self.unknown_since = None
+        if self.in_battle:
+            self._reset_battle_state()
         fast_story = self._effective_mission_mode() in ("blacksmith_trouble", "rock_village", "fierce_cats", "save_the_temple", "the_legendary_weapon")
-        cont_debounce = 0.015 if fast_story else 0.03
+        cont_debounce = 0.012 if fast_story else 0.03
         if self.last_nav_click_name == "banner_click_continue" and (now - self.last_nav_click_at) < cont_debounce:
             self.inputs.sleep(self.config.poll_interval_seconds)
             return StepOutcome(action="debounce_nav")
@@ -4974,7 +5036,7 @@ class BossMissionRunner:
         self._sticky_forest_npc = None
         self._sticky_generic_walk = None
         self._exhausted_walk_spots.clear()
-        self.inputs.sleep(min(0.012, self.config.post_action_wait_seconds * 0.15))
+        self.inputs.sleep(min(0.010, self.config.post_action_wait_seconds * 0.15))
         return StepOutcome(
             action="click_story_continue",
             clicked_template="banner_click_continue",
@@ -5057,10 +5119,10 @@ class BossMissionRunner:
             if self.last_nav_click_name == "btn_mission_next_page" and self.last_nav_click_at > 0.0:
                 self.brain.record_transition_latency("page_flip", self.clock() - self.last_nav_click_at)
             if is_live_cdp:
-                return 0.05
+                return 0.02
             return 0.22 if self.config.post_action_wait_seconds >= 0.10 else 0.025
         if is_live_cdp:
-            return 0.26
+            return 0.16
         if self.config.post_action_wait_seconds >= 0.10:
             return max(0.38, self.brain.get_tuned_debounce("page_flip", 0.38, 0.32, 0.50))
         return self.brain.get_tuned_debounce("page_flip", 0.15, 0.08, 0.22)
@@ -5104,7 +5166,7 @@ class BossMissionRunner:
             return None
 
         self.unknown_since = None
-        if self.last_nav_click_name == "btn_mission_confirm_ok" and (now - self.last_nav_click_at) < 0.20:
+        if self.last_nav_click_name == "btn_mission_confirm_ok" and (now - self.last_nav_click_at) < 0.12:
             self.inputs.sleep(self.config.poll_interval_seconds)
             return StepOutcome(action="debounce_nav")
         confirm_meta = {
@@ -5140,10 +5202,16 @@ class BossMissionRunner:
         for ok_name in ("btn_mission_confirm_ok", "btn_mission_victory_ok", "btn_level_up_ok"):
             ok_btn = self._inspect(ok_name, frame, ox, oy)
             if ok_btn and ok_btn.matched:
+                just_clicked_dedicated_row = bool(
+                    target_row_tmpl
+                    and self.last_nav_click_name == target_row_tmpl
+                    and (now - self.last_nav_click_at) < 2.5
+                )
                 if (
                     ok_name == "btn_mission_confirm_ok"
                     and ok_btn.box is not None
                     and expected_confirm_title
+                    and not just_clicked_dedicated_row
                     and self.config.mission_mode != "daily_tp_routine"
                     and self._confirm_wrong_title_backs < 3
                 ):
@@ -7685,7 +7753,12 @@ class BossMissionRunner:
                     self._recent_debug_frames.append(("capture.jpg", jpg_buf.tobytes()))
             except Exception:
                 pass
-        if not (self.in_battle and self._consecutive_idle_steps >= 1):
+        in_fast_nav_burst = (
+            not self.in_battle
+            and self.last_nav_click_name in ("banner_click_continue", *GRADE_A_FAST_NAV_NAMES)
+            and (now - self.last_nav_click_at) < 2.5
+        )
+        if not in_fast_nav_burst and not (self.in_battle and self._consecutive_idle_steps >= 1):
             self._observe_current_scene(now, frame)
 
         # 0. Periodic HUD Level/XP scan + Auto-Switch Mission + Auto-Stop at Target Level
@@ -7700,11 +7773,6 @@ class BossMissionRunner:
                 if self.progress.current_level != amf_lv:
                     self.progress.current_level = amf_lv
 
-        in_fast_nav_burst = (
-            not self.in_battle
-            and self.last_nav_click_name in ("banner_click_continue", *GRADE_A_FAST_NAV_NAMES)
-            and (now - self.last_nav_click_at) < 2.5
-        )
         if not self.in_battle and not in_fast_nav_burst and (now - self._last_hud_scan_at) >= 6.0:
             self._last_hud_scan_at = now
             hud_stats = read_hud_xp_and_level(
@@ -7947,19 +8015,26 @@ class BossMissionRunner:
             if fast_menu_outcome is not None:
                 return fast_menu_outcome
 
-        # 1-fast3. Active Grade A mission fast-path: cutscenes, walking NPCs/Go!, Victory OK, and combat entry
+        # 1-fast3. Active Grade A mission fast-path: cutscenes, Victory OK, combat entry, and walking NPCs/Go!
         eff_grade_mode_fast = self._effective_mission_mode()
         if (
             eff_grade_mode_fast in GRADE_A_MISSION_MODES
             and not self.in_battle
             and self.left_main_menu
-            and self.last_nav_click_name in _GRADE_A_ACTIVE_MISSION_NAV_NAMES
-            and (now - self.last_nav_click_at) < 3.5
+            and (
+                self.last_nav_click_name in _GRADE_A_ACTIVE_MISSION_NAV_NAMES
+                or (now - self.last_nav_click_at) < 12.0
+            )
         ):
+            if not checked_story_early:
+                checked_story_early = True
+                story_fast_out = self._handle_story_continue(now, frame, ox, oy)
+                if story_fast_out is not None:
+                    return story_fast_out
             vic_banner_fast = self._inspect("mission_victory_banner", frame, ox, oy, allow_scale_probe=False)
             if vic_banner_fast and vic_banner_fast.matched:
                 self.unknown_since = None
-                if self.last_nav_click_name == "btn_mission_victory_ok" and (now - self.last_nav_click_at) < 0.16:
+                if self.last_nav_click_name == "btn_mission_victory_ok" and (now - self.last_nav_click_at) < 0.14:
                     self.inputs.sleep(self.config.poll_interval_seconds)
                     return StepOutcome(action="debounce_nav")
                 for ok_name in ("btn_mission_victory_ok", "btn_mission_confirm_ok", "btn_level_up_ok"):
@@ -7975,11 +8050,6 @@ class BossMissionRunner:
                             clicked_template=ok_name,
                             click_point=pt,
                         )
-            if not checked_story_early:
-                checked_story_early = True
-                story_fast_out = self._handle_story_continue(now, frame, ox, oy)
-                if story_fast_out is not None:
-                    return story_fast_out
             atk_fast = self._inspect("btn_attack", frame, ox, oy, allow_scale_probe=False)
             chg_fast = self._inspect("btn_charge", frame, ox, oy, allow_scale_probe=False)
             if (atk_fast and atk_fast.matched) or (chg_fast and chg_fast.matched):
@@ -8257,19 +8327,19 @@ class BossMissionRunner:
                         self.inputs.sleep(self.config.post_action_wait_seconds)
                         return StepOutcome(action="dismiss_temple_defeat_ok", clicked_template="btn_temple_fail_ok", click_point=pt)
 
-        # 1d. Fast-path story cutscene ('click anywhere to continue') before scanning all 12 combat templates
-        if (
-            not checked_story_early
-            and is_grade_a_flow
-            and not self.in_battle
-        ):
+        # 1d. Fast-path story cutscene ('click anywhere to continue') — also catches post-boss cutscenes right after battle!
+        if not checked_story_early and is_grade_a_flow:
             checked_story_early = True
             story_outcome = self._handle_story_continue(now, frame, ox, oy)
             if story_outcome is not None:
                 return story_outcome
 
-        # 1e-weight. Pure-vision Ujian Hitung Berat Senjata — auto-active except when dedicated Red Orb / Pipe exam mode is selected
-        if not self.in_battle and self._effective_mission_mode() not in ("senior_tutor_red_orb", "senior_tutor_pipe"):
+        # 1e-weight. Pure-vision Ujian Hitung Berat Senjata — skip during Grade A farming & dedicated Red Orb/Pipe modes!
+        if not self.in_battle and self._effective_mission_mode() not in (
+            *GRADE_A_MISSION_MODES,
+            "senior_tutor_red_orb",
+            "senior_tutor_pipe",
+        ):
             weight_outcome = self._handle_weight_minigame(now, frame, ox, oy)
             if weight_outcome is not None:
                 return weight_outcome
@@ -8291,7 +8361,6 @@ class BossMissionRunner:
             and not (
                 self._effective_mission_mode() in GRADE_A_MISSION_MODES
                 and self.left_main_menu
-                and (now - self.last_nav_click_at) < 5.0
             )
         ):
             popup_outcome = self._handle_village_login_popup(now, frame, ox, oy)
