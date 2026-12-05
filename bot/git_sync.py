@@ -877,12 +877,23 @@ def pull_latest_from_github(
     )
 
 
+def _abort_incomplete_git_ops(base_dir: Path) -> None:
+    """Cleanly abort any stale rebase/merge left behind by an interrupted sync."""
+    git_dir = base_dir / ".git"
+    if (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists():
+        _run_cmd(["git", "rebase", "--abort"], base_dir, timeout=15.0)
+    if (git_dir / "MERGE_HEAD").exists():
+        _run_cmd(["git", "merge", "--abort"], base_dir, timeout=15.0)
+
+
 def push_changes_to_github(base_dir: Path, commit_message: str = "Update macro") -> GitSyncResult:
     """Stage safe files (never config.json), commit, sync if remote exists, and push to GitHub."""
     base_dir = Path(base_dir)
     err = _ensure_git_ready(base_dir)
     if err is not None:
         return GitSyncResult(ok=False, changed=False, message=err)
+
+    _abort_incomplete_git_ops(base_dir)
 
     msg = (commit_message or "").strip() or "Update macro"
     branch = _current_branch(base_dir)
@@ -922,10 +933,38 @@ def push_changes_to_github(base_dir: Path, commit_message: str = "Update macro")
     if not has_remote:
         has_remote = _remote_branch_exists(base_dir, branch)
     if has_remote:
-        sync_res = _run_cmd(["git", "pull", "--rebase", "--autostash", "origin", branch], base_dir, timeout=120.0)
-        if sync_res.returncode != 0:
-            detail = (sync_res.stderr or sync_res.stdout).strip()
-            return GitSyncResult(ok=False, changed=False, message=f"Konflik / gagal sinkronisasi sebelum push:\n{detail}")
+        fetch_res = _run_cmd(["git", "fetch", "origin", branch], base_dir, timeout=120.0)
+        if fetch_res.returncode != 0:
+            detail = (fetch_res.stderr or fetch_res.stdout).strip()
+            return GitSyncResult(ok=False, changed=False, message=f"Gagal mengambil info terbaru dari GitHub:\n{detail}")
+
+        behind_res = _run_cmd(["git", "rev-list", "--count", f"HEAD..origin/{branch}"], base_dir, timeout=15.0)
+        behind = int(behind_res.stdout.strip()) if (behind_res.returncode == 0 and behind_res.stdout.strip().isdigit()) else 0
+
+        # Only merge when remote actually has newer commits; never replay local merge/rollback commits via rebase!
+        if behind > 0:
+            merge_res = _run_cmd(
+                ["git", "merge", "--no-edit", f"origin/{branch}"],
+                base_dir,
+                timeout=120.0,
+            )
+            if merge_res.returncode != 0:
+                conflicts = _unmerged_paths(base_dir)
+                _run_cmd(["git", "merge", "--abort"], base_dir, timeout=15.0)
+                detail = (merge_res.stderr or merge_res.stdout).strip()
+                if conflicts:
+                    conflict_list = "\n".join(f"• {c}" for c in conflicts[:10])
+                    return GitSyncResult(
+                        ok=False,
+                        changed=False,
+                        conflicts=tuple(conflicts),
+                        message=(
+                            f"Konflik saat menggabungkan update GitHub sebelum upload (dibatalkan aman):\n"
+                            f"{conflict_list}"
+                        ),
+                    )
+                return GitSyncResult(ok=False, changed=False, message=f"Konflik / gagal sinkronisasi sebelum push:\n{detail}")
+
         ahead = _run_cmd(["git", "rev-list", "--count", f"origin/{branch}..HEAD"], base_dir, timeout=15.0)
         if ahead.returncode == 0 and ahead.stdout.strip() == "0":
             return GitSyncResult(

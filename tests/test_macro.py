@@ -13012,6 +13012,76 @@ class V21UpgradeTests(unittest.TestCase):
         assert d_rem is not None
         self.assertEqual(d_rem.action_key, "attack")
 
+    def test_push_changes_to_github_handles_merge_rollback_history_without_rebase_conflict(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        import bot.git_sync as gs
+
+        def _git(cwd: Path, *args: str) -> str:
+            res = subprocess.run(
+                ["git", *args],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return res.stdout.strip()
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "local"
+            work.mkdir()
+            _git(work, "init", "-b", "main")
+            _git(work, "config", "user.name", "Tester")
+            _git(work, "config", "user.email", "tester@example.com")
+            _git(work, "remote", "add", "origin", "https://example.invalid/repo.git")
+
+            (work / "app.py").write_text("V = 1\n", encoding="utf-8")
+            _git(work, "add", "app.py")
+            _git(work, "commit", "-m", "init")
+
+            # Simulate diverged friend commit on origin/main + local commit + merge + rollback commit
+            _git(work, "checkout", "-b", "friend")
+            (work / "app.py").write_text("V = 2  # friend\n", encoding="utf-8")
+            _git(work, "add", "app.py")
+            _git(work, "commit", "-m", "friend change")
+            friend_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "update-ref", "refs/remotes/origin/main", friend_sha)
+
+            _git(work, "checkout", "main")
+            (work / "local_only.py").write_text("L = 1\n", encoding="utf-8")
+            _git(work, "add", "local_only.py")
+            _git(work, "commit", "-m", "local feature")
+            _git(work, "merge", "--no-edit", friend_sha)
+
+            # Rollback friend change while keeping local_only.py
+            (work / "app.py").write_text("V = 1\n", encoding="utf-8")
+            _git(work, "add", "app.py")
+            _git(work, "commit", "-m", "rollback friend")
+
+            # Add new local file; mock ONLY network fetch/push while all local git ops run for real
+            (work / "new_fix.py").write_text("FIX = True\n", encoding="utf-8")
+            real_run = gs._run_cmd
+            seen_cmds: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], cwd: Path, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append(list(cmd))
+                if len(cmd) >= 2 and cmd[0] == "git" and cmd[1] in ("fetch", "push"):
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return real_run(cmd, cwd, timeout=timeout)
+
+            with (
+                patch.object(gs, "_remote_branch_exists", return_value=True),
+                patch.object(gs, "_run_cmd", side_effect=_fake_run),
+            ):
+                res = gs.push_changes_to_github(work, commit_message="Upload fix")
+
+            self.assertTrue(res.ok, res.message)
+            self.assertTrue(res.changed)
+            self.assertFalse((work / ".git" / "rebase-merge").exists())
+            # Must NEVER invoke `git pull --rebase` when remote has 0 newer commits!
+            self.assertFalse(any(len(c) >= 2 and c[1] == "pull" for c in seen_cmds))
+            self.assertTrue(any(len(c) >= 2 and c[1] == "push" for c in seen_cmds))
+
 
 if __name__ == "__main__":
     unittest.main()
