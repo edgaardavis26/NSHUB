@@ -29,6 +29,34 @@ MAX_STORED_SCENES = 160
 MAX_STORED_TRANSITIONS = 320
 
 SELF_HEAL_EXCLUDED_PREFIXES: tuple[str, ...] = ("npc_", "enemy_", "slot_", "char_slot_", "btn_grade_")
+SELF_HEAL_EXCLUDED_EXACT: frozenset[str] = frozenset(
+    {
+        "btn_hunting_house",
+        "btn_event_turkey",
+        "btn_eudemon_garden",
+        "btn_exam_senior_tutor",
+    }
+)
+
+_VILLAGE_FORBIDDEN_ACTION_EXACT: frozenset[str] = frozenset(
+    {
+        "generic_forest_walk",
+        "kekkai_walk_search",
+        "kekkai_signpost",
+    }
+)
+_VILLAGE_FORBIDDEN_ACTION_PREFIXES: tuple[str, ...] = (
+    "npc_",
+    "kekkai_",
+    "card_",
+    "seal_",
+    "target_",
+    "weight_",
+    "arrow_",
+    "click_npc_",
+    "click_lw_",
+    "click_temple_",
+)
 
 _UNSAFE_RECOVERY_EXACT: frozenset[str] = frozenset(
     {
@@ -53,12 +81,16 @@ _UNSAFE_RECOVERY_EXACT: frozenset[str] = frozenset(
 )
 
 
-def _is_safe_recovery_action(action_name: str) -> bool:
+def _is_safe_recovery_action(action_name: str, *, scene_type: str = "") -> bool:
     low = str(action_name or "").strip().lower()
     if not low or low in _UNSAFE_RECOVERY_EXACT:
         return False
     if low.startswith(("slot_", "btn_jutsu_", "enemy_", "popup_", "seal_", "card_", "village_popup_close")):
         return False
+    st = str(scene_type or "").strip().lower()
+    if st == "village" or st.startswith("village#"):
+        if low in _VILLAGE_FORBIDDEN_ACTION_EXACT or low.startswith(_VILLAGE_FORBIDDEN_ACTION_PREFIXES):
+            return False
     return True
 
 
@@ -193,6 +225,40 @@ class ActiveSceneEngine:
         if isinstance(raw.get("pc_calibration"), dict):
             self.pc_calibration.update(raw["pc_calibration"])
 
+        # Auto-purge legacy poisoned Village transitions (e.g. generic_forest_walk clicking Clan)
+        # and drifted/corrupt templates_local overrides that fail strict validation against canonical templates.
+        purged = False
+        for tk in list(self.transitions.keys()):
+            entry = self.transitions.get(tk) or {}
+            from_id = str(entry.get("from_scene") or "")
+            act_name = str(entry.get("action_name") or "")
+            if from_id.startswith("village#") and not _is_safe_recovery_action(act_name, scene_type="village"):
+                del self.transitions[tk]
+                purged = True
+        if self.base_dir is not None:
+            local_dir = self.base_dir / TEMPLATES_LOCAL_DIRNAME
+            if local_dir.is_dir():
+                for local_png in list(local_dir.glob("*.png")):
+                    tname = local_png.stem
+                    drop = tname in SELF_HEAL_EXCLUDED_EXACT or tname.startswith(SELF_HEAL_EXCLUDED_PREFIXES)
+                    if not drop:
+                        orig_png = self.base_dir / "templates" / local_png.name
+                        if orig_png.is_file():
+                            loc_raw = cv2.imread(str(local_png), cv2.IMREAD_UNCHANGED)
+                            orig_raw = cv2.imread(str(orig_png), cv2.IMREAD_UNCHANGED)
+                            if not is_valid_local_template_override(loc_raw, orig_raw, min_ncc=0.84):
+                                drop = True
+                    if drop:
+                        try:
+                            local_png.unlink()
+                            purged = True
+                        except OSError:
+                            pass
+                        if tname in self.healed_templates:
+                            self.healed_templates = [x for x in self.healed_templates if x != tname]
+        if purged:
+            self._mark_dirty(flush_now=True)
+
     def _prune_if_needed(self) -> None:
         if len(self.scenes) > MAX_STORED_SCENES:
             ordered = sorted(
@@ -316,7 +382,7 @@ class ActiveSceneEngine:
     ) -> np.ndarray | None:
         if self.base_dir is None or crop_bgr is None or crop_bgr.size == 0:
             return None
-        if tmpl_name.startswith(SELF_HEAL_EXCLUDED_PREFIXES):
+        if tmpl_name.startswith(SELF_HEAL_EXCLUDED_PREFIXES) or tmpl_name in SELF_HEAL_EXCLUDED_EXACT:
             return None
         norm_crop = crop_bgr
         if canonical_size is not None and len(canonical_size) == 2:
@@ -331,7 +397,7 @@ class ActiveSceneEngine:
         orig_path = self.base_dir / "templates" / f"{tmpl_name}.png"
         if orig_path.is_file():
             orig_raw = cv2.imread(str(orig_path), cv2.IMREAD_UNCHANGED)
-            if orig_raw is not None and not is_valid_local_template_override(norm_crop, orig_raw):
+            if orig_raw is not None and not is_valid_local_template_override(norm_crop, orig_raw, min_ncc=0.84):
                 return None
         local_dir = self.base_dir / TEMPLATES_LOCAL_DIRNAME
         try:
@@ -606,6 +672,10 @@ class ActiveSceneEngine:
         """Record an executed click with stage-normalized relative coordinates for transition verification."""
         if not scene_fp.cluster_id or not action_name:
             return
+        if (
+            scene_fp.scene_type == "village" or scene_fp.cluster_id.startswith("village#")
+        ) and not _is_safe_recovery_action(action_name, scene_type="village"):
+            return
         sx0, sy0, sw, sh = stage_rect
         rx = max(0.0, min(1.0, (float(click_pt[0]) - float(sx0)) / float(max(1, sw))))
         ry = max(0.0, min(1.0, (float(click_pt[1]) - float(sy0)) / float(max(1, sh))))
@@ -660,8 +730,16 @@ class ActiveSceneEngine:
             if from_id not in scene_weights:
                 continue
             act_name = str(entry.get("action_name") or "")
-            if not _is_safe_recovery_action(act_name):
+            eff_scene_type = scene_fp.scene_type or (from_id.split("#", 1)[0] if "#" in from_id else "")
+            if not _is_safe_recovery_action(act_name, scene_type=eff_scene_type):
                 continue
+            if eff_scene_type == "village" or from_id.startswith("village#"):
+                if not _is_safe_recovery_action(act_name, scene_type="village"):
+                    continue
+                # On Village, never replay another mission's click across unrelated mission modes!
+                recorded_modes = entry.get("mission_modes") or ()
+                if mission_mode and recorded_modes and mission_mode not in recorded_modes:
+                    continue
             attempts = int(entry.get("attempts", 0))
             successes = int(entry.get("successes", 0))
             dead_clicks = int(entry.get("dead_clicks", 0))

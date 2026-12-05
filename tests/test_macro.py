@@ -13107,6 +13107,94 @@ class V21UpgradeTests(unittest.TestCase):
             for m in loaded:
                 self.assertEqual(m.category, "event")
 
+    def test_scene_engine_blocks_and_purges_poisoned_village_walk_and_mission_room_heal(self) -> None:
+        from bot.scene_engine import ActiveSceneEngine, SceneFingerprint
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tmpl_dir = root / "templates"
+            tmpl_dir.mkdir(parents=True)
+            # Canonical cream Mission Room template vs drifted/corrupt pinkish local override
+            orig_mr = np.full((27, 118, 3), (210, 245, 250), dtype=np.uint8)
+            cv2.putText(orig_mr, "Mission", (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (20, 20, 20), 2)
+            cv2.imwrite(str(tmpl_dir / "btn_mission_room.png"), orig_mr)
+
+            local_dir = root / "templates_local"
+            local_dir.mkdir(parents=True)
+            stale_mr = local_dir / "btn_mission_room.png"
+            pink_mr = np.full((27, 118, 3), (210, 170, 240), dtype=np.uint8)
+            cv2.putText(pink_mr, "Mission", (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (20, 20, 20), 2)
+            cv2.imwrite(str(stale_mr), pink_mr)
+
+            # Seed poisoned graph mimicking the real 'village#ab43a0|generic_forest_walk' -> Clan bug
+            (root / "nshub_scene_graph.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "scenes": {
+                            "village#ab43a0": {
+                                "scene_type": "village",
+                                "dhash_hex": "ab43a0112233445566778899",
+                                "color_sig": [0] * 12,
+                                "seen_count": 20,
+                                "last_seen": 100.0,
+                                "missions": ["daily_tp_routine"],
+                            }
+                        },
+                        "transitions": {
+                            "village#ab43a0|generic_forest_walk": {
+                                "from_scene": "village#ab43a0",
+                                "action_name": "generic_forest_walk",
+                                "rel_x": 0.8749,
+                                "rel_y": 0.2612,
+                                "attempts": 8,
+                                "successes": 8,
+                                "dead_clicks": 0,
+                                "to_scenes": {"map_walk#a961cd": 8},
+                                "ema_latency_sec": 0.02,
+                                "mission_modes": ["daily_tp_routine"],
+                                "last_at": 100.0,
+                            }
+                        },
+                        "mission_profiles": {},
+                        "healed_templates": ["btn_mission_room"],
+                        "pc_calibration": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            eng = ActiveSceneEngine(root)
+            # 1) Legacy poisoned transition & stale btn_mission_room auto-heal are auto-purged on startup
+            self.assertNotIn("village#ab43a0|generic_forest_walk", eng.transitions)
+            self.assertNotIn("btn_mission_room", eng.healed_templates)
+            self.assertFalse(stale_mr.exists())
+
+            # 2) New attempts to record generic_forest_walk on Village or heal btn_mission_room are blocked
+            v_fp = SceneFingerprint(
+                scene_type="village",
+                dhash_hex="ab43a0112233445566778899",
+                color_sig=tuple([0] * 12),
+                cluster_id="village#ab43a0",
+            )
+            eng.record_click(
+                v_fp,
+                "generic_forest_walk",
+                (840, 150),
+                stage_rect=(0, 0, 960, 560),
+                mission_mode="daily_tp_routine",
+                now=200.0,
+            )
+            self.assertIsNone(eng._pending_click)
+            self.assertIsNone(
+                eng.suggest_recovery_action(
+                    v_fp,
+                    stage_rect=(0, 0, 960, 560),
+                    mission_mode="daily_tp_routine",
+                )
+            )
+            self.assertIsNone(eng._save_healed_template("btn_mission_room", pink_mr))
+
 
 if __name__ == "__main__":
     unittest.main()

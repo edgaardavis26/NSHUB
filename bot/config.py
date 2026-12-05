@@ -501,7 +501,7 @@ TEMPLATE_CATALOG: tuple[TemplateCatalogItem, ...] = (
         title="A1. Gedung 'Mission Room' (Desa Utama)",
         required=False,
         instruction="Papan nama 'Mission Room' di desa utama untuk membuka daftar misi Grade A.",
-        default_threshold=0.84,
+        default_threshold=0.78,
         default_brightness_tolerance=0.28,
         default_check_color=True,
     ),
