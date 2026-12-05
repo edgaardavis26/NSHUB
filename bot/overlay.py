@@ -184,6 +184,8 @@ class MacroToggleHUD:
         on_toggle_shadow_teach: Callable[..., str] | None = None,
         on_export_debug_bundle: Callable[[], Path | str] | None = None,
         on_show_calibration: Callable[[], tuple[Any, str] | None] | None = None,
+        on_capture_live_frame: Callable[[], Any | None] | None = None,
+        on_open_web_live: Callable[[], str | None] | None = None,
         require_friend_selection: bool = False,
         position: str = "+24+120",
     ) -> None:
@@ -319,6 +321,13 @@ class MacroToggleHUD:
         self.on_toggle_shadow_teach = on_toggle_shadow_teach
         self.on_export_debug_bundle = on_export_debug_bundle
         self.on_show_calibration = on_show_calibration
+        self.on_capture_live_frame = on_capture_live_frame
+        self.on_open_web_live = on_open_web_live
+        self._live_view_win: tk.Toplevel | None = None
+        self._live_view_after_id: str | None = None
+        self._live_view_photo: Any = None
+        self._live_view_lbl: tk.Label | None = None
+        self._live_view_meta_lbl: tk.Label | None = None
         self._git_busy: bool = False
         self._update_available: bool = False
         self._update_behind_count: int = 0
@@ -461,6 +470,22 @@ class MacroToggleHUD:
             padx=8,
             pady=2,
         ).pack(side=tk.RIGHT)
+
+        self.live_view_btn = tk.Button(
+            bottom,
+            text="📺 Live",
+            command=self.open_live_view_window,
+            bg="#0d9488",
+            activebackground="#0f766e",
+            fg="#ffffff",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=7,
+            pady=2,
+        )
+        self.live_view_btn.pack(side=tk.RIGHT, padx=(0, 5))
 
         self.git_upload_btn = tk.Button(
             bottom,
@@ -3469,6 +3494,148 @@ class MacroToggleHUD:
                 f"{target_line}{enemy_line}"
             )
         )
+
+    def open_live_view_window(self) -> None:
+        """Open a lightweight floating Live View window streaming the game canvas at ~4 FPS."""
+        if self._live_view_win is not None and self._live_view_win.winfo_exists():
+            try:
+                self._live_view_win.lift()
+                self._live_view_win.focus_force()
+            except tk.TclError:
+                pass
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("📺 NSHUB Live View — Ninja Saga")
+        win.configure(bg=_BG_ROOT)
+        win.geometry("760x500")
+        win.minsize(480, 320)
+        self._live_view_win = win
+
+        top_bar = tk.Frame(win, bg=_BG_CARD, padx=10, pady=6)
+        top_bar.pack(fill=tk.X)
+        meta_lbl = tk.Label(
+            top_bar,
+            text="Memuat Live View...",
+            bg=_BG_CARD,
+            fg=_FG_CYAN,
+            font=("Segoe UI", 8, "bold"),
+            anchor=tk.W,
+            justify=tk.LEFT,
+        )
+        meta_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._live_view_meta_lbl = meta_lbl
+
+        btn_row = tk.Frame(top_bar, bg=_BG_CARD)
+        btn_row.pack(side=tk.RIGHT)
+        tk.Button(
+            btn_row,
+            text="⏯ Pause/Play",
+            command=self._on_toggle,
+            bg="#0284c7",
+            activebackground="#0369a1",
+            fg="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            cursor="hand2",
+            padx=8,
+            pady=2,
+        ).pack(side=tk.LEFT, padx=(4, 0))
+
+        if self.on_open_web_live is not None:
+            def _open_web() -> None:
+                try:
+                    url = self.on_open_web_live() if self.on_open_web_live is not None else None
+                    if url:
+                        import webbrowser
+                        webbrowser.open(url)
+                except Exception:
+                    pass
+
+            tk.Button(
+                btn_row,
+                text="🌐 Web Live",
+                command=_open_web,
+                bg="#4f46e5",
+                activebackground="#4338ca",
+                fg="#ffffff",
+                font=("Segoe UI", 8, "bold"),
+                relief=tk.FLAT,
+                cursor="hand2",
+                padx=8,
+                pady=2,
+            ).pack(side=tk.LEFT, padx=(4, 0))
+
+        img_lbl = tk.Label(
+            win,
+            text="Menunggu frame layar game...",
+            bg="#020617",
+            fg=_FG_MUTED,
+            font=("Segoe UI", 10),
+        )
+        img_lbl.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        self._live_view_lbl = img_lbl
+
+        def _close_live() -> None:
+            if self._live_view_after_id is not None:
+                try:
+                    win.after_cancel(self._live_view_after_id)
+                except tk.TclError:
+                    pass
+                self._live_view_after_id = None
+            self._live_view_win = None
+            self._live_view_lbl = None
+            self._live_view_meta_lbl = None
+            self._live_view_photo = None
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _close_live)
+
+        def _tick_live() -> None:
+            if self._live_view_win is None or not win.winfo_exists():
+                return
+            try:
+                p = self._progress
+                lv_s = (
+                    f"Lv {p.current_level} ({p.current_xp:,}/{p.max_xp:,})"
+                    if (p.current_level is not None and p.current_xp is not None and p.max_xp is not None)
+                    else (f"Lv {p.current_level}" if p.current_level is not None else "Lv --")
+                )
+                xph_s = f"{int(round(p.xp_per_hour)):,} XP/j" if p.xp_per_hour is not None else "-- XP/j"
+                last_s = format_duration_short(p.last_run_seconds)
+                avg_s = format_duration_short(p.avg_run_seconds)
+                eta_s = format_duration_short(p.eta_seconds)
+                st_s = "ON" if self.controller.is_active else "OFF"
+                if self._live_view_meta_lbl is not None:
+                    self._live_view_meta_lbl.configure(
+                        text=f"[{st_s}] {lv_s} · {xph_s} · Terakhir {last_s} / Avg {avg_s} · ETA {eta_s} · Aksi: {self._last_action}"
+                    )
+                if self.on_capture_live_frame is not None and self._live_view_lbl is not None:
+                    frame_bgr = self.on_capture_live_frame()
+                    if frame_bgr is not None and getattr(frame_bgr, "size", 0) > 0:
+                        import cv2
+                        from PIL import Image, ImageTk
+
+                        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                        fh, fw = rgb.shape[:2]
+                        avail_w = max(320, self._live_view_lbl.winfo_width() - 8)
+                        avail_h = max(200, self._live_view_lbl.winfo_height() - 8)
+                        scale = min(avail_w / float(fw), avail_h / float(fh))
+                        nw = max(64, int(round(fw * scale)))
+                        nh = max(64, int(round(fh * scale)))
+                        pil_img = Image.fromarray(rgb).resize((nw, nh), Image.Resampling.BILINEAR)
+                        photo = ImageTk.PhotoImage(pil_img)
+                        self._live_view_photo = photo
+                        self._live_view_lbl.configure(image=photo, text="")
+            except Exception:
+                pass
+            if win.winfo_exists():
+                self._live_view_after_id = win.after(250, _tick_live)
+
+        self._live_view_after_id = win.after(80, _tick_live)
         if self._last_learning_summary:
             self.learn_lbl.configure(text=self._last_learning_summary, fg="#4ade80")
         else:

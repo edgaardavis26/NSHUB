@@ -597,6 +597,9 @@ class BossMissionRunner:
         self._last_battle_hud_anchor: tuple[int, int, int, int] | None = None
         self._last_sage_toggle_box: tuple[int, int, int, int] | None = None
         self._last_sage_exit_click_at: float = 0.0
+        self._last_story_continue_at: float = 0.0
+        self._last_story_nudge_at: float = 0.0
+        self._story_nudge_count: int = 0
         self._battle_slot_last_cast_turn: dict[str, int] = {}
         self._learned_slot_min_cooldown: dict[str, int] = {}
         self._learned_slot_loadout_sig: tuple[str, ...] = ()
@@ -1581,6 +1584,10 @@ class BossMissionRunner:
                 self.current_run_started_at = now
             self.battle_started_at = now
             self.last_battle_activity_at = now
+        self._story_nudge_count = 0
+        self._last_story_continue_at = 0.0
+        if self.current_run_started_at is None:
+            self.current_run_started_at = now
             self.pumpkin_selected_this_round = False
             logger.info("Masuk fase pertarungan vs Labu (Misi #%d).", self.runs_completed + 1)
 
@@ -4080,7 +4087,7 @@ class BossMissionRunner:
                     self._mark_in_battle(now)
             return None
         self.unknown_since = None
-        walk_debounce = 0.12 if is_tight_npc else 0.20
+        walk_debounce = 0.08 if is_tight_npc else 0.18
         if self.last_nav_click_name == tmpl_name and (now - self.last_nav_click_at) < walk_debounce:
             self.inputs.sleep(self.config.poll_interval_seconds)
             return StepOutcome(action="debounce_nav")
@@ -4122,11 +4129,12 @@ class BossMissionRunner:
             center=(walk_x, walk_y),
             reason=npc.reason,
         )
-        pt = self._perform_click(walk_target, desc, unhover=True, allow_self_heal=False)
+        pt = self._perform_click(walk_target, desc, unhover=(not is_tight_npc), allow_self_heal=False)
         self._note_walk_activity(now)
+        self._story_nudge_count = 0
         self.last_nav_click_name = tmpl_name
         self.last_nav_click_at = self.clock()
-        self.inputs.sleep(self.config.post_action_wait_seconds)
+        self.inputs.sleep(min(0.012, self.config.post_action_wait_seconds) if is_tight_npc else self.config.post_action_wait_seconds)
         return StepOutcome(action=action_label, clicked_template=tmpl_name, click_point=pt)
 
     def _handle_forest_npc_group(
@@ -4607,7 +4615,7 @@ class BossMissionRunner:
         )
         if go_active:
             self.unknown_since = None
-            if self.last_nav_click_name == "arrow_toxic_go" and (now - self.last_nav_click_at) < 0.14:
+            if self.last_nav_click_name == "arrow_toxic_go" and (now - self.last_nav_click_at) < 0.10:
                 self.inputs.sleep(self.config.poll_interval_seconds)
                 return StepOutcome(action="debounce_nav")
             sx0, sy0, sw, sh = self._get_stage_rect(frame)
@@ -4636,13 +4644,14 @@ class BossMissionRunner:
             pt = self._perform_click(
                 go_target,
                 "masuk ke pintu gua lokasi 2 (bawah-kiri panah Go! - The Legendary Weapon)",
-                unhover=True,
+                unhover=False,
                 allow_self_heal=False,
             )
             self._note_walk_activity(now)
+            self._story_nudge_count = 0
             self.last_nav_click_name = "arrow_toxic_go"
             self.last_nav_click_at = self.clock()
-            self.inputs.sleep(self.config.post_action_wait_seconds)
+            self.inputs.sleep(min(0.012, self.config.post_action_wait_seconds))
             return StepOutcome(action="click_lw_go_right", clicked_template="arrow_toxic_go", click_point=pt)
 
         # Priority 4: Location 2 Upper Toxic Village Jounin Boss (ONLY after Lower Brown Ninja is defeated or absent >= 2 frames)
@@ -5033,6 +5042,8 @@ class BossMissionRunner:
         pt = self._perform_click(cont, "klik layar cerita ('click anywhere to continue')")
         self.last_nav_click_name = "banner_click_continue"
         self.last_nav_click_at = self.clock()
+        self._last_story_continue_at = self.last_nav_click_at
+        self._story_nudge_count = 0
         self._sticky_forest_npc = None
         self._sticky_generic_walk = None
         self._exhausted_walk_spots.clear()
@@ -5261,6 +5272,8 @@ class BossMissionRunner:
                             )
                 pt = self._perform_click(ok_btn, confirm_desc)
                 self.left_main_menu = True
+                if self.current_run_started_at is None:
+                    self.current_run_started_at = now
                 self.in_assassins_boss_wave = False
                 self._mission_other_tab_clicked = False
                 self._last_grade_a_box = None
@@ -7772,8 +7785,16 @@ class BossMissionRunner:
                 amf_lv = int(amf_snap.player_stats.level)
                 if self.progress.current_level != amf_lv:
                     self.progress.current_level = amf_lv
+                if self.progress.start_level is None:
+                    self.progress.start_level = amf_lv
 
-        if not self.in_battle and not in_fast_nav_burst and (now - self._last_hud_scan_at) >= 6.0:
+        need_initial_hud = self.progress.current_xp is None
+        hud_scan_interval = 3.0 if need_initial_hud else 6.0
+        allow_hud_scan = (
+            (not self.in_battle and not in_fast_nav_burst and (now - self._last_hud_scan_at) >= hud_scan_interval)
+            or (need_initial_hud and (now - self._last_hud_scan_at) >= 4.0)
+        )
+        if allow_hud_scan:
             self._last_hud_scan_at = now
             hud_stats = read_hud_xp_and_level(
                 frame,
@@ -8105,6 +8126,44 @@ class BossMissionRunner:
                 )
             if map_fast_out is not None:
                 return map_fast_out
+            # Fast story-dialog advance: eliminate the 6-second freeze after 'click anywhere to continue'
+            # when the final dialog line awaits one more canvas tap to launch battle!
+            if (
+                self._last_story_continue_at > 0.0
+                and 0.45 <= (now - self._last_story_continue_at) <= 4.5
+                and self._story_nudge_count < 6
+                and (now - self._last_story_nudge_at) >= 0.45
+            ):
+                suc_chk = self._inspect("mission_success_banner", frame, ox, oy, allow_scale_probe=False)
+                suc_ok_chk = self._inspect("btn_mission_success_ok", frame, ox, oy, allow_scale_probe=False)
+                if not ((suc_chk and suc_chk.matched) or (suc_ok_chk and suc_ok_chk.matched)):
+                    sx0, sy0, sw, sh = self._get_stage_rect(frame)
+                    tap_x = ox + sx0 + sw // 2
+                    tap_y = oy + sy0 + int(round(sh * 0.84))
+                    nudge_tgt = MatchResult(
+                        name="banner_click_continue",
+                        matched=True,
+                        score=1.0,
+                        box=(tap_x - 24, tap_y - 12, 48, 24),
+                        center=(tap_x, tap_y),
+                        reason="fast_story_dialog_advance",
+                    )
+                    pt_n = self._perform_click(
+                        nudge_tgt,
+                        "lanjutkan dialog cutscene akhir (fast advance ke battle)",
+                        unhover=False,
+                        allow_self_heal=False,
+                    )
+                    self._story_nudge_count += 1
+                    self._last_story_nudge_at = self.clock()
+                    self.last_nav_click_name = "banner_click_continue"
+                    self.last_nav_click_at = self._last_story_nudge_at
+                    self.inputs.sleep(min(0.02, self.config.post_action_wait_seconds))
+                    return StepOutcome(
+                        action="click_story_continue",
+                        clicked_template="banner_click_continue",
+                        click_point=pt_n,
+                    )
 
         # 1a. Auto-Recovery on prolonged stuck / repeat-click / ping-pong loop (runs only AFTER CAPTCHA/Defeat safety checks)
         _minigame_exempt_prefixes = ("target_", "card_", "seal_", "weight_", "orb_", "pipe_")
@@ -9312,6 +9371,10 @@ class BossMissionRunner:
                         if self.in_battle:
                             self.battle_started_at = now_resumed
                             self.last_battle_activity_at = now_resumed
+                            self._story_nudge_count = 0
+                            self._last_story_continue_at = 0.0
+                            if self.current_run_started_at is None:
+                                self.current_run_started_at = now_resumed
 
                 if max_seconds is not None and (self.clock() - started_at) >= max_seconds:
                     logger.info("Batas waktu sesi %.0fs tercapai.", max_seconds)

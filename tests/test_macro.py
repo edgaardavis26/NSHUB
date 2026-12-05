@@ -13718,6 +13718,122 @@ class V21UpgradeTests(unittest.TestCase):
         avg_ms = (time.perf_counter() - t0) * 1000.0 / 3.0
         self.assertLess(avg_ms, 80.0, f"Idle battle step too slow: {avg_ms:.1f}ms")
 
+    def test_lv80_xp_curve_lv78_rewards_discord_stats_and_live_view(self) -> None:
+        from dataclasses import replace
+        import urllib.request
+        from bot.cloud_web import CloudWebServer
+        from bot.discord_remote import DiscordRemoteBot
+        from bot.hotkeys import MacroController
+        from bot.progress import (
+            HudStats,
+            MissionProgressTracker,
+            infer_level_from_max_xp,
+            resolve_default_mission_rewards,
+            xp_required_for_level,
+        )
+
+        # 1. Exact Lv 80 XP curve & Lv 78 mission rewards
+        self.assertEqual(xp_required_for_level(80), 5437326)
+        self.assertEqual(infer_level_from_max_xp(5437326), 80)
+        self.assertEqual(resolve_default_mission_rewards("the_legendary_weapon"), (76840, 3900))
+
+        # 2. Exact XP/jam, Last, Avg, and Target ETA math
+        clk = FakeClock()
+        tracker = MissionProgressTracker(mission_mode="the_legendary_weapon", target_level=81, clock=clk)
+        tracker.update_hud_stats(HudStats(level=80, current_xp=1795117, max_xp=5437326))
+        tracker.record_mission_completed("the_legendary_weapon", duration_seconds=100.0)
+        snap = tracker.snapshot()
+        self.assertEqual(snap.current_level, 80)
+        self.assertEqual(snap.current_xp, 1795117)
+        self.assertEqual(snap.max_xp, 5437326)
+        self.assertAlmostEqual(snap.last_run_seconds or 0.0, 100.0, places=2)
+        self.assertAlmostEqual(snap.avg_run_seconds or 0.0, 100.0, places=2)
+        self.assertAlmostEqual(snap.xp_per_hour or 0.0, 76840.0 * 36.0, delta=5.0)
+        self.assertAlmostEqual(snap.gold_per_hour or 0.0, 3900.0 * 36.0, delta=5.0)
+        self.assertEqual(snap.missions_to_target, 48)
+        self.assertAlmostEqual(snap.eta_seconds or 0.0, 4800.0, delta=1.0)
+
+        # 3. Discord status & Live View toggle (!live on/off + panel button)
+        cfg = BotConfig(
+            mission_mode="the_legendary_weapon",
+            mission_name=MISSION_MODE_LABELS["the_legendary_weapon"],
+            target_level=81,
+            character_name="edgaar",
+        )
+        ctrl = MacroController(start_active=True)
+        dummy_frame = np.full((360, 640, 3), (40, 80, 120), dtype=np.uint8)
+        bot = DiscordRemoteBot(
+            cfg,
+            ctrl,
+            capture_frame_fn=lambda: dummy_frame,
+            get_status_fn=lambda: {"snap": snap, "runs": 1, "refills": 0, "last_action": "slot_1"},
+            reload_browser_fn=lambda: True,
+            on_config_changed=lambda: None,
+        )
+        status_txt = bot._format_status_lines()
+        self.assertIn("Lv 80", status_txt)
+        self.assertIn("1,795,117 / 5,437,326", status_txt)
+        self.assertIn("Terakhir: 1m 40d", status_txt)
+        self.assertIn("Rata-rata: 1m 40d", status_txt)
+        self.assertIn("2,766,240 XP/jam", status_txt)
+        self.assertIn("ETA: 1j 20m", status_txt)
+
+        res_live_on = bot.handle_command("!live on")
+        self.assertIsNotNone(res_live_on)
+        assert res_live_on is not None
+        self.assertTrue(bot._live_view_active)
+        self.assertIsNotNone(res_live_on.frame_bgr)
+        res_live_off = bot.handle_component_interaction("nshub_toggle_live_view")
+        self.assertFalse(bot._live_view_active)
+        self.assertIn("DIMATIKAN", res_live_off.description)
+
+        # 4. CloudWebServer live MJPEG stream endpoint
+        srv = CloudWebServer(ctrl, cfg, host="127.0.0.1", port=0)
+        srv.update_preview_frame(dummy_frame)
+        srv.start()
+        try:
+            assert srv._httpd is not None
+            port = srv._httpd.server_address[1]
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/live.mjpeg", timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+                ctype = resp.headers.get("Content-Type", "")
+                self.assertIn("multipart/x-mixed-replace", ctype)
+                chunk = resp.read(256)
+                self.assertIn(b"--frame", chunk)
+                self.assertIn(b"image/jpeg", chunk)
+        finally:
+            srv.stop()
+
+        # 5. Lv 78 fast story-dialog advance (eliminates 6-second post-cutscene freeze!)
+        base_dir = Path(__file__).resolve().parent.parent
+        base_cfg = load_config(base_dir / "config.json")
+        tmpls = load_templates(base_cfg, base_dir)
+        blank_dialog = np.full((600, 960, 3), (20, 20, 20), dtype=np.uint8)
+        clk2 = FakeClock()
+        clk2.advance(100.0)
+        inp2 = FakeInputBackend(clk2)
+        runner = BossMissionRunner(
+            replace(
+                base_cfg,
+                mission_mode="the_legendary_weapon",
+                auto_login_enabled=False,
+                poll_interval_seconds=0.01,
+                post_action_wait_seconds=0.01,
+            ),
+            templates=tmpls,
+            screen=FakeScreenBackend([blank_dialog]),
+            inputs=inp2,
+            clock=clk2,
+            dry_run=False,
+        )
+        runner.left_main_menu = True
+        runner.last_nav_click_name = "banner_click_continue"
+        runner.last_nav_click_at = clk2() - 0.60
+        runner._last_story_continue_at = clk2() - 0.60
+        out_nudge = runner.step()
+        self.assertEqual(out_nudge.action, "click_story_continue")
+        self.assertEqual(runner._story_nudge_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

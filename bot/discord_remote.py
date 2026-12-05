@@ -89,8 +89,9 @@ def _build_channel_multipart(payload: dict[str, Any], image_bytes: bytes) -> tup
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
-def send_discord_channel_message(
-    channel_id: str,
+def _send_or_edit_discord_message(
+    url: str,
+    method: str,
     bot_token: str,
     *,
     title: str,
@@ -100,12 +101,11 @@ def send_discord_channel_message(
     fields: list[dict[str, Any]] | None = None,
     components: list[dict[str, Any]] | None = None,
     timeout: float = 12.0,
-) -> bool:
-    """Send an embed (with optional fields, components & JPEG screenshot) to a Discord channel."""
-    cid = (channel_id or "").strip()
+) -> str | None:
+    """POST or PATCH a Discord channel message; returns the message ID on success or None."""
     tok = (bot_token or "").strip()
-    if not cid or not tok:
-        return False
+    if not url or not tok:
+        return None
 
     embed: dict[str, Any] = {
         "title": title,
@@ -127,9 +127,9 @@ def send_discord_channel_message(
         content_type = "application/json"
 
     req = urllib.request.Request(
-        f"{DISCORD_API_BASE}/channels/{cid}/messages",
+        url,
         data=body,
-        method="POST",
+        method=method,
         headers={
             "Authorization": f"Bot {tok}",
             "Content-Type": content_type,
@@ -138,10 +138,87 @@ def send_discord_channel_message(
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return 200 <= int(resp.status) < 300
+            if not (200 <= int(resp.status) < 300):
+                return None
+            raw = resp.read().decode("utf-8", errors="ignore")
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("id"):
+                    return str(parsed["id"])
+            except Exception:
+                pass
+            return "ok"
     except Exception as exc:
-        logger.warning("Gagal membalas pesan ke channel Discord (%s): %s", cid, exc)
+        logger.warning("Gagal %s pesan ke Discord (%s): %s", method, url, exc)
+        return None
+
+
+def send_discord_channel_message(
+    channel_id: str,
+    bot_token: str,
+    *,
+    title: str,
+    description: str,
+    color: int = 0x38BDF8,
+    frame_bgr: np.ndarray | None = None,
+    fields: list[dict[str, Any]] | None = None,
+    components: list[dict[str, Any]] | None = None,
+    timeout: float = 12.0,
+) -> bool:
+    """Send an embed (with optional fields, components & JPEG screenshot) to a Discord channel."""
+    cid = (channel_id or "").strip()
+    if not cid or not (bot_token or "").strip():
         return False
+    return (
+        _send_or_edit_discord_message(
+            f"{DISCORD_API_BASE}/channels/{cid}/messages",
+            "POST",
+            bot_token,
+            title=title,
+            description=description,
+            color=color,
+            frame_bgr=frame_bgr,
+            fields=fields,
+            components=components,
+            timeout=timeout,
+        )
+        is not None
+    )
+
+
+def edit_discord_channel_message(
+    channel_id: str,
+    message_id: str,
+    bot_token: str,
+    *,
+    title: str,
+    description: str,
+    color: int = 0x38BDF8,
+    frame_bgr: np.ndarray | None = None,
+    fields: list[dict[str, Any]] | None = None,
+    components: list[dict[str, Any]] | None = None,
+    timeout: float = 12.0,
+) -> bool:
+    """Update an existing Discord panel/live-view message in place with a fresh JPEG screenshot."""
+    cid = (channel_id or "").strip()
+    mid = (message_id or "").strip()
+    if not cid or not mid or not (bot_token or "").strip():
+        return False
+    return (
+        _send_or_edit_discord_message(
+            f"{DISCORD_API_BASE}/channels/{cid}/messages/{mid}",
+            "PATCH",
+            bot_token,
+            title=title,
+            description=description,
+            color=color,
+            frame_bgr=frame_bgr,
+            fields=fields,
+            components=components,
+            timeout=timeout,
+        )
+        is not None
+    )
 
 
 def _send_discord_interaction_callback(
@@ -285,6 +362,13 @@ class DiscordRemoteBot:
         self.base_dir = Path(__file__).resolve().parent.parent
         self.poll_interval_seconds = max(1.2, float(poll_interval_seconds))
         self._panel_tab: str = "utama"
+        self._live_view_active: bool = False
+        self._live_view_channel_id: str | None = None
+        self._live_view_message_id: str | None = None
+        self._live_view_started_at: float = 0.0
+        self._live_view_last_edit_at: float = 0.0
+        self._live_view_interval_seconds: float = 6.0
+        self._live_view_max_seconds: float = 600.0
 
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -337,6 +421,7 @@ class DiscordRemoteBot:
 
         xp_hr = f"{int(round(snap.xp_per_hour)):,}" if (snap and snap.xp_per_hour is not None) else "--"
         g_hr = f"{int(round(snap.gold_per_hour)):,}" if (snap and snap.gold_per_hour is not None) else "--"
+        last_t = format_duration_short(snap.last_run_seconds if snap else None)
         avg_t = format_duration_short(snap.avg_run_seconds if snap else None)
         sess_t = format_duration_short(snap.session_elapsed_seconds if snap else None)
         tot_xp = f"{snap.total_xp_gained:,}" if snap else "0"
@@ -379,7 +464,7 @@ class DiscordRemoteBot:
             f"**EXP:** {xp_str}\n"
             f"**Kecepatan:** ~{xp_hr} XP/jam | ~{g_hr} Gold/jam\n"
             f"**Sesi:** {sess_t} | **Total:** +{tot_xp} XP, +{tot_g} Gold\n"
-            f"**Misi:** {self.config.mission_name} (Selesai: {runs} | Rata-rata: {avg_t} | Token: {refills})\n"
+            f"**Misi:** {self.config.mission_name} (Selesai: {runs} | Terakhir: {last_t} | Rata-rata: {avg_t} | Token: {refills})\n"
             f"**Target:** {target_str} | **Recruit:** {rec_str}\n"
             f"**Attack:** {atk_str} | **Auto-Shutdown:** {shut_str} | **Auto-Login:** {login_str}"
         )
@@ -461,6 +546,7 @@ class DiscordRemoteBot:
             xp_str = f"{snap.current_xp:,} / {snap.max_xp:,} ({pct:.1f}%)"
         else:
             xp_str = "--"
+        last_t = format_duration_short(snap.last_run_seconds if snap else None)
         avg_t = format_duration_short(snap.avg_run_seconds if snap else None)
         sess_t = format_duration_short(snap.session_elapsed_seconds if snap else None)
         xp_hr = f"{int(round(snap.xp_per_hour)):,}" if (snap and snap.xp_per_hour is not None) else "--"
@@ -513,7 +599,7 @@ class DiscordRemoteBot:
                 "value": (
                     f"**State:** `{state_badge}`\n"
                     f"**Misi:** `{runs}/{runs_cap}` | **Token:** `{refills}`\n"
-                    f"**Avg:** `{avg_t}` | **Sesi:** `{sess_t}`\n"
+                    f"**Terakhir:** `{last_t}` | **Avg:** `{avg_t}` | **Sesi:** `{sess_t}`\n"
                     f"**Aksi:** `{last_action}`"
                 ),
                 "inline": True,
@@ -541,13 +627,15 @@ class DiscordRemoteBot:
             },
         ]
 
+        live_btn_label = "📺 Live: ON" if self._live_view_active else "📸 Live View"
+        live_btn_style = 3 if self._live_view_active else (1 if active_tab == "live" else 2)
         row1 = {
             "type": 1,
             "components": [
                 {"type": 2, "style": toggle_btn_style, "label": toggle_btn_label, "custom_id": "nshub_toggle_macro"},
                 {"type": 2, "style": (1 if active_tab == "utama" else 2), "label": "⚔️ Utama", "custom_id": "nshub_tab_utama"},
                 {"type": 2, "style": (1 if active_tab == "akun" else 2), "label": "⚙️ Akun", "custom_id": "nshub_tab_akun"},
-                {"type": 2, "style": (1 if active_tab == "live" else 2), "label": "📸 Live SS", "custom_id": "nshub_screenshot"},
+                {"type": 2, "style": live_btn_style, "label": live_btn_label, "custom_id": "nshub_toggle_live_view"},
                 {"type": 2, "style": 2, "label": "🔄 Panel", "custom_id": "nshub_refresh_panel"},
             ],
         }
@@ -801,6 +889,18 @@ class DiscordRemoteBot:
             self._panel_tab = "live"
             include_ss = True
             notice = "Screenshot layar game live diperbarui."
+        elif cid == "nshub_toggle_live_view":
+            self._live_view_active = not self._live_view_active
+            if self._live_view_active:
+                self._panel_tab = "live"
+                self._live_view_started_at = time.monotonic()
+                self._live_view_last_edit_at = self._live_view_started_at
+                include_ss = True
+                notice = "📺 **Live View AKTIF** — layar game & statistik diperbarui otomatis tiap 6 detik (maks 10 menit)."
+            else:
+                self._live_view_message_id = None
+                self._panel_tab = "utama"
+                notice = "📺 **Live View DIMATIKAN**."
         elif cid == "nshub_refresh_browser":
             ok = self.reload_browser_fn()
             notice = "Tab browser di-reload via CDP." if ok else "Reload tidak tersedia (bukan mode browser_cdp)."
@@ -919,6 +1019,7 @@ class DiscordRemoteBot:
                 title="🤖 Perintah Remote Discord — NSHUB",
                 description=(
                     "`!panel` / `!hud` — **Buka tampilan visual & tombol interaktif NSHUB di Discord**\n"
+                    "`!live [on|off]` — **Live View auto-update screenshot & statistik tiap 6 detik**\n"
                     "`!ss` / `!screenshot` — Ambil screenshot layar game live\n"
                     "`!status` — Lihat Level, XP, XP/jam, Gold/jam, ETA & setting\n"
                     "`!roi` — Bandingkan ROI XP/jam & Gold/jam per misi/script\n"
@@ -942,6 +1043,24 @@ class DiscordRemoteBot:
         if cmd in ("!panel", "!hud", "!nshub", "!ui"):
             with_ss = bool(args and args[0].lower() in ("ss", "screenshot", "live"))
             return self.build_nshub_panel_payload(include_screenshot=with_ss)
+
+        if cmd in ("!live", "!liveview"):
+            sub = args[0].lower() if args else "on"
+            if sub in ("off", "stop", "0", "mati"):
+                self._live_view_active = False
+                self._live_view_message_id = None
+                return self.build_nshub_panel_payload(
+                    tab="utama",
+                    notice="📺 **Live View DIMATIKAN**.",
+                )
+            self._live_view_active = True
+            self._live_view_started_at = time.monotonic()
+            self._live_view_last_edit_at = self._live_view_started_at
+            return self.build_nshub_panel_payload(
+                include_screenshot=True,
+                tab="live",
+                notice="📺 **Live View AKTIF** — screenshot game & statistik diperbarui otomatis tiap 6 detik (ketik `!live off` untuk berhenti).",
+            )
 
         if cmd in ("!ss", "!screenshot"):
             frame = self.capture_frame_fn()
@@ -1452,8 +1571,9 @@ class DiscordRemoteBot:
                                 color=0xEF4444,
                             )
                         if reply is not None:
-                            send_discord_channel_message(
-                                cid,
+                            sent_id = _send_or_edit_discord_message(
+                                f"{DISCORD_API_BASE}/channels/{cid}/messages",
+                                "POST",
                                 self.config.discord_bot_token,
                                 title=reply.title,
                                 description=reply.description,
@@ -1462,6 +1582,45 @@ class DiscordRemoteBot:
                                 fields=reply.fields,
                                 components=reply.components,
                             )
+                            if sent_id and sent_id != "ok" and self._live_view_active and content.lower().startswith(("!live", "!panel", "!hud")):
+                                self._live_view_channel_id = cid
+                                self._live_view_message_id = sent_id
+                                self._live_view_last_edit_at = time.monotonic()
+
+                # Periodic Discord Live View auto-edit (every ~6s while active, max 10 min)
+                if (
+                    self._live_view_active
+                    and self._live_view_channel_id
+                    and self._live_view_message_id
+                ):
+                    now_lv = time.monotonic()
+                    if (now_lv - self._live_view_started_at) >= self._live_view_max_seconds:
+                        self._live_view_active = False
+                        self._live_view_message_id = None
+                    elif (now_lv - self._live_view_last_edit_at) >= self._live_view_interval_seconds:
+                        self._live_view_last_edit_at = now_lv
+                        try:
+                            lv_payload = self.build_nshub_panel_payload(
+                                include_screenshot=True,
+                                tab="live",
+                                notice=f"📺 **Live View AKTIF** (diperbarui {time.strftime('%H:%M:%S')}) — klik `📺 Live: ON` untuk berhenti.",
+                            )
+                            ok_edit = edit_discord_channel_message(
+                                self._live_view_channel_id,
+                                self._live_view_message_id,
+                                self.config.discord_bot_token,
+                                title=lv_payload.title,
+                                description=lv_payload.description,
+                                color=lv_payload.color,
+                                frame_bgr=lv_payload.frame_bgr,
+                                fields=lv_payload.fields,
+                                components=lv_payload.components,
+                            )
+                            if not ok_edit:
+                                self._live_view_active = False
+                                self._live_view_message_id = None
+                        except Exception as exc:
+                            logger.debug("Discord Live View refresh gagal: %s", exc)
 
                 self._wake_event.wait(self.poll_interval_seconds)
 
@@ -1647,7 +1806,14 @@ class DiscordRemoteBot:
                         data_block = d.get("data") or {}
                         cid = str(data_block.get("custom_id", "")).strip()
                         vals = data_block.get("values") or []
+                        msg_obj = d.get("message") or {}
+                        inter_ch = str(d.get("channel_id") or msg_obj.get("channel_id") or "").strip()
+                        inter_mid = str(msg_obj.get("id") or "").strip()
                         res = self.handle_component_interaction(cid, vals)
+                        if cid == "nshub_toggle_live_view" and self._live_view_active and inter_ch and inter_mid:
+                            self._live_view_channel_id = inter_ch
+                            self._live_view_message_id = inter_mid
+                            self._live_view_last_edit_at = time.monotonic()
                         if iid and itok:
                             _send_discord_interaction_callback(iid, itok, res, callback_type=7)
             except Exception as exc:

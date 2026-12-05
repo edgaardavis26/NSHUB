@@ -21,7 +21,7 @@ from PIL import Image, ImageDraw, ImageFont
 from bot.vision import LoadedTemplate, MatchResult, TemplateMatcher
 
 # Exact verified Ninja Saga XP-to-next-level anchors:
-# Lv44->45: 178,850 | Lv45->46: 197,801 | Lv46->47: 218,657 | Lv47->48: 241,587 | Lv54->55: 479,982
+# Lv44->45: 178,850 | Lv45->46: 197,801 | Lv46->47: 218,657 | Lv47->48: 241,587 | Lv54->55: 479,982 | Lv80->81: 5,437,326
 KNOWN_LEVEL_XP: dict[int, int] = {
     44: 178850,
     45: 197801,
@@ -29,11 +29,12 @@ KNOWN_LEVEL_XP: dict[int, int] = {
     47: 241587,
     54: 479982,
     55: 528656,
+    80: 5437326,
 }
 
-# Quadratic log-XP fit on exact verified points (0.00% error across Lv44..Lv54)
-_FIT_LV = np.array([44.0, 45.0, 47.0, 54.0], dtype=np.float64)
-_FIT_LOG_XP = np.log(np.array([178850.0, 197801.0, 241587.0, 479982.0], dtype=np.float64))
+# Quadratic log-XP fit anchored from Lv44 through Lv80 (exact at verified levels, <1% across Lv40..100)
+_FIT_LV = np.array([44.0, 45.0, 47.0, 54.0, 80.0], dtype=np.float64)
+_FIT_LOG_XP = np.log(np.array([178850.0, 197801.0, 241587.0, 479982.0, 5437326.0], dtype=np.float64))
 _LOG_XP_POLY = np.polyfit(_FIT_LV, _FIT_LOG_XP, 2)
 
 DEFAULT_MISSION_XP: dict[str, int] = {
@@ -42,10 +43,14 @@ DEFAULT_MISSION_XP: dict[str, int] = {
     "rock_village": 6880,
     "fierce_cats": 18950,
     "save_the_temple": 40290,
+    "the_legendary_weapon": 76840,
     "turkey_pumpkin": 15000,
     "eudemon_garden": 0,
     "hunting_house": 0,
     "daily_tp_routine": 0,
+    "senior_tutor_weight": 0,
+    "senior_tutor_red_orb": 0,
+    "senior_tutor_pipe": 0,
 }
 
 DEFAULT_MISSION_GOLD: dict[str, int] = {
@@ -54,10 +59,14 @@ DEFAULT_MISSION_GOLD: dict[str, int] = {
     "rock_village": 1400,
     "fierce_cats": 3000,
     "save_the_temple": 3500,
+    "the_legendary_weapon": 3900,
     "turkey_pumpkin": 0,
     "eudemon_garden": 0,
     "hunting_house": 0,
     "daily_tp_routine": 0,
+    "senior_tutor_weight": 0,
+    "senior_tutor_red_orb": 0,
+    "senior_tutor_pipe": 0,
 }
 
 
@@ -265,6 +274,67 @@ def _read_hud_badge_level(frame: np.ndarray, lx: int, ly: int) -> int | None:
     return val if 1 <= val <= 100 else None
 
 
+def _parse_xp_pair_from_text(raw_text: str) -> tuple[int, int] | None:
+    """Parse '1795117 / 5437326' from noisy OCR text on the Ninja Saga XP bar."""
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return None
+    # Normalize common OCR confusions inside numeric XP ratios
+    cleaned = txt.replace("O", "0").replace("o", "0").replace("S", "5").replace("s", "5")
+    m = re.search(r"(\d[\d,\.\s]{0,11}?)\s*[/|\\]\s*(\d[\d,\.\s]{2,11})", cleaned)
+    if not m:
+        return None
+    left = re.sub(r"\D", "", m.group(1))
+    right = re.sub(r"\D", "", m.group(2))
+    if not left or not right or len(right) < 3:
+        return None
+    curr_xp = int(left)
+    max_xp = int(right)
+    if max_xp <= 0 or curr_xp > int(max_xp * 1.05):
+        return None
+    return (min(curr_xp, max_xp), max_xp)
+
+
+def _read_xp_bar_via_ocr(xp_bgr: np.ndarray) -> tuple[int, int] | None:
+    """Fast WinRT OCR fallback for compressed 7-digit Lv 60..100 XP bars."""
+    if sys.platform != "win32" or xp_bgr is None or xp_bgr.size == 0:
+        return None
+    try:
+        from bot.mission_ocr import _GLOBAL_OCR_WORKER
+
+        big = cv2.resize(xp_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+        hsv = cv2.cvtColor(big, cv2.COLOR_BGR2HSV)
+        # Pure white outlined text mask on green/dark XP bar
+        white_mask = ((hsv[:, :, 2] >= 175) & (hsv[:, :, 1] <= 85)).astype(np.uint8) * 255
+        inv_white = 255 - white_mask
+        inv_bgr = cv2.cvtColor(inv_white, cv2.COLOR_GRAY2BGR)
+        texts = _GLOBAL_OCR_WORKER.recognize_batch([big, inv_bgr])
+        for t in texts:
+            parsed = _parse_xp_pair_from_text(t)
+            if parsed is not None:
+                return parsed
+    except Exception:
+        return None
+    return None
+
+
+def _measure_green_xp_bar_ratio(xp_bgr: np.ndarray) -> float | None:
+    """Estimate green XP bar fill ratio (0.0..1.0) as last-resort fallback when digits are blurred."""
+    if xp_bgr is None or xp_bgr.size == 0 or xp_bgr.shape[1] < 40:
+        return None
+    b = xp_bgr[:, :, 0].astype(np.int16)
+    g = xp_bgr[:, :, 1].astype(np.int16)
+    r = xp_bgr[:, :, 2].astype(np.int16)
+    green = (g >= 110) & ((g - b) >= 40) & ((g - r) >= 10)
+    active = np.where(green.any(axis=0))[0]
+    if len(active) < 3:
+        return 0.0
+    leftmost = int(active[0])
+    rightmost = int(active[-1])
+    bar_w = min(float(xp_bgr.shape[1]), 159.0)
+    return float(min(1.0, max(0.0, (rightmost - leftmost + 1) / max(40.0, bar_w))))
+
+
 def read_hud_xp_and_level(
     frame: np.ndarray,
     ox: int,
@@ -275,8 +345,8 @@ def read_hud_xp_and_level(
     """Read exact `current_xp / max_xp` and infer `level` from the top-left character bar."""
     if hud_cp_tmpl is None:
         return None
-    roi_h = min(frame.shape[0], max(hud_cp_tmpl.height + 50, int(frame.shape[0] * 0.30)))
-    roi_w = min(frame.shape[1], max(hud_cp_tmpl.width + 220, int(frame.shape[1] * 0.45)))
+    roi_h = min(frame.shape[0], max(hud_cp_tmpl.height + 90, int(frame.shape[0] * 0.35)))
+    roi_w = min(frame.shape[1], max(hud_cp_tmpl.width + 240, int(frame.shape[1] * 0.50)))
     hud_roi = frame[:roi_h, :roi_w]
     if hud_roi.shape[0] < hud_cp_tmpl.height or hud_roi.shape[1] < hud_cp_tmpl.width:
         return None
@@ -288,40 +358,55 @@ def read_hud_xp_and_level(
     fx, fy, fw, fh = res.box
     lx = fx - ox
     ly = fy - oy
-    xp_x0 = lx + fw + 4
-    xp_x1 = min(frame.shape[1], xp_x0 + 168)
+    xp_x0 = max(0, lx + fw - 4)
+    xp_x1 = min(frame.shape[1], lx + fw + 172)
     xp_y0 = max(0, ly + fh - 1)
     xp_y1 = min(frame.shape[0], ly + fh + 18)
     if (xp_x1 - xp_x0) < 60 or (xp_y1 - xp_y0) < 12:
         return None
 
-    xp_gray = cv2.cvtColor(frame[xp_y0:xp_y1, xp_x0:xp_x1], cv2.COLOR_BGR2GRAY)
+    xp_bgr = frame[xp_y0:xp_y1, xp_x0:xp_x1]
+    xp_gray = cv2.cvtColor(xp_bgr, cv2.COLOR_BGR2GRAY)
+    badge_lv = _read_hud_badge_level(frame, lx, ly)
+    green_ratio = _measure_green_xp_bar_ratio(xp_bgr)
+
     best_str = ""
     best_rank = 0.0
-    for fsz in (11, 12, 13):
+    for fsz in (10, 11, 12, 13):
         hits: list[tuple[float, int, str, int]] = []
         for ch in "0123456789/":
             tmpl = _render_outlined_glyph(ch, fsz)
             if tmpl.shape[0] > xp_gray.shape[0] or tmpl.shape[1] > xp_gray.shape[1]:
                 continue
             rm = cv2.matchTemplate(xp_gray, tmpl, cv2.TM_CCOEFF_NORMED)
-            ys, xs = np.where(rm >= 0.58)
+            min_sc = 0.44 if ch == "/" else (0.50 if fsz == 10 else 0.56)
+            ys, xs = np.where(rm >= min_sc)
             for y, x in zip(ys, xs):
                 hits.append((float(rm[y, x]), int(x), ch, tmpl.shape[1]))
         hits.sort(reverse=True)
         picked: list[tuple[float, int, str, int]] = []
         for sc, x, ch, w in hits:
-            if all(abs(x - px) >= max(4, int(min(w, pw) * 0.55)) for _, px, _, pw in picked):
+            min_sep = 3 if ch in ("/", "1") else max(4, int(w * 0.50))
+            if all(abs(x - px) >= min(min_sep, max(3, int(min(w, pw) * 0.50))) for _, px, _, pw in picked):
                 picked.append((sc, x, ch, w))
         picked.sort(key=lambda t: t[1])
         slash_idxs = [idx for idx, item in enumerate(picked) if item[2] == "/"]
         if not slash_idxs:
             continue
-        si = slash_idxs[0]
+        # Pick the slash with the highest score that splits into non-empty left & right digit runs
+        si = max(
+            slash_idxs,
+            key=lambda idx: (
+                1 if (idx > 0 and idx < len(picked) - 1) else 0,
+                picked[idx][0],
+            ),
+        )
         slash_x = picked[si][1]
         contiguous: list[tuple[float, int, str, int]] = [picked[si]]
         prev_x = slash_x
         for li in range(si - 1, -1, -1):
+            if picked[li][2] == "/":
+                continue
             max_gap = 14 if prev_x == slash_x else 12
             if (prev_x - picked[li][1]) <= max_gap:
                 contiguous.insert(0, picked[li])
@@ -330,6 +415,8 @@ def read_hud_xp_and_level(
                 break
         prev_x = slash_x
         for ri in range(si + 1, len(picked)):
+            if picked[ri][2] == "/":
+                continue
             max_gap = 14 if prev_x == slash_x else 12
             if (picked[ri][1] - prev_x) <= max_gap:
                 contiguous.append(picked[ri])
@@ -339,27 +426,90 @@ def read_hud_xp_and_level(
 
         candidate = "".join(t[2] for t in contiguous)
         avg = sum(t[0] for t in contiguous) / len(contiguous)
-        rank = avg * float(min(len(candidate), 12))
+        rank = avg * float(min(len(candidate), 15))
+        if "/" in candidate and green_ratio is not None:
+            l_part = candidate.split("/", 1)[0]
+            if l_part.isdigit():
+                ref_max = (
+                    KNOWN_LEVEL_XP[badge_lv]
+                    if (badge_lv is not None and badge_lv in KNOWN_LEVEL_XP)
+                    else (int(candidate.split("/", 1)[1]) if candidate.split("/", 1)[1].isdigit() else 0)
+                )
+                if ref_max > 0:
+                    cand_ratio = float(int(l_part)) / float(ref_max)
+                    if abs(cand_ratio - green_ratio) <= 0.14:
+                        rank += 2.5
         if "/" in candidate and len(candidate) >= 5 and rank > best_rank:
             best_rank = rank
             best_str = candidate
 
-    if "/" not in best_str:
-        return None
-    parts = best_str.split("/")
-    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit() or len(parts[1]) < 3:
-        return None
-    curr_xp = int(parts[0])
-    max_xp = int(parts[1])
-    if max_xp <= 0 or curr_xp > max_xp * 1.05:
-        return None
-    lv = infer_level_from_max_xp(max_xp)
-    if lv is None:
-        return None
-    badge_lv = _read_hud_badge_level(frame, lx, ly)
-    if badge_lv is not None and abs(badge_lv - lv) > 1:
-        return None
-    return HudStats(level=lv, current_xp=min(curr_xp, max_xp), max_xp=max_xp)
+    curr_xp: int | None = None
+    max_xp: int | None = None
+    if "/" in best_str:
+        parts = best_str.split("/")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and len(parts[1]) >= 3:
+            c_val, m_val = int(parts[0]), int(parts[1])
+            if m_val > 0 and c_val <= int(m_val * 1.05):
+                curr_xp, max_xp = min(c_val, m_val), m_val
+
+    # If yellow Lv badge was read cleanly (e.g. Lv 80) and left digits (current_xp) were parsed cleanly
+    # while right digits (7-digit max_xp) had a minor glyph slip, snap max_xp to exact KNOWN_LEVEL_XP[badge_lv]
+    # ONLY when right digits did NOT already cleanly infer a conflicting level!
+    raw_inferred_lv = infer_level_from_max_xp(max_xp) if max_xp is not None else None
+    if (
+        badge_lv is not None
+        and badge_lv in KNOWN_LEVEL_XP
+        and "/" in best_str
+        and (raw_inferred_lv is None or abs(raw_inferred_lv - badge_lv) <= 1)
+    ):
+        left_part = best_str.split("/", 1)[0]
+        if left_part.isdigit():
+            known_max = KNOWN_LEVEL_XP[badge_lv]
+            c_left = int(left_part)
+            right_ok = (
+                max_xp is None
+                or abs(known_max - max_xp) / float(max(1, known_max)) <= 0.25
+                or (
+                    green_ratio is not None
+                    and abs((float(c_left) / float(max(1, known_max))) - green_ratio) <= 0.14
+                )
+            )
+            if right_ok and 0 <= c_left <= int(known_max * 1.05):
+                curr_xp = min(c_left, known_max)
+                max_xp = known_max
+
+    # Verify inferred level; if glyph missed '/' or misread 7-digit Lv60..100 XP, try WinRT OCR!
+    lv: int | None = infer_level_from_max_xp(max_xp) if max_xp is not None else None
+    if curr_xp is None or max_xp is None or lv is None or (badge_lv is not None and abs(badge_lv - lv) > 1):
+        ocr_pair = _read_xp_bar_via_ocr(xp_bgr)
+        if ocr_pair is not None:
+            o_curr, o_max = ocr_pair
+            o_lv = infer_level_from_max_xp(o_max)
+            if o_lv is None and badge_lv is not None:
+                exp_b = xp_required_for_level(badge_lv)
+                if abs(exp_b - o_max) / float(max(1, exp_b)) <= 0.25:
+                    o_lv = badge_lv
+            if o_lv is not None and (badge_lv is None or abs(badge_lv - o_lv) <= 1):
+                return HudStats(level=o_lv, current_xp=o_curr, max_xp=o_max)
+
+    if curr_xp is not None and max_xp is not None:
+        if lv is None and badge_lv is not None:
+            exp_b = xp_required_for_level(badge_lv)
+            if abs(exp_b - max_xp) / float(max(1, exp_b)) <= 0.25:
+                lv = badge_lv
+        if lv is not None and (badge_lv is None or abs(badge_lv - lv) <= 1):
+            return HudStats(level=lv, current_xp=curr_xp, max_xp=max_xp)
+
+    # Final fallback: ONLY if XP text could not be parsed at all (no badge-vs-text conflict),
+    # estimate XP from green XP bar fill ratio using the yellow 'Lv XX' badge.
+    if lv is None and badge_lv is not None and 1 <= badge_lv <= 100:
+        ratio = _measure_green_xp_bar_ratio(xp_bgr)
+        if ratio is not None:
+            est_max = xp_required_for_level(badge_lv)
+            est_cur = int(round(est_max * ratio))
+            return HudStats(level=badge_lv, current_xp=min(est_cur, est_max), max_xp=est_max)
+
+    return None
 
 
 def find_all_recruit_buttons(
@@ -972,7 +1122,7 @@ class MissionProgressTracker:
         self._last_recorded_max_xp = stats.max_xp
 
     def record_run_duration(self, duration_seconds: float) -> None:
-        if duration_seconds >= 1.0:
+        if 1.0 <= duration_seconds <= 3600.0:
             self.run_durations.append(float(duration_seconds))
 
     def record_mission_completed(
@@ -985,7 +1135,11 @@ class MissionProgressTracker:
         mode = mission_mode or self.mission_mode
         self.runs_completed += 1
         def_xp, def_gold = resolve_default_mission_rewards(mode, self._base_dir)
-        xp_gain = self.xp_gains[-1] if self.xp_gains else int(def_xp)
+        xp_gain = int(def_xp)
+        if self.xp_gains:
+            latest_delta = int(self.xp_gains[-1])
+            if def_xp <= 0 or (int(def_xp * 0.5) <= latest_delta <= int(def_xp * 2.5)):
+                xp_gain = latest_delta
         gold_gain = int(def_gold)
         self.total_xp_gained += max(0, int(xp_gain))
         self.total_gold_gained += gold_gain
@@ -1031,9 +1185,14 @@ class MissionProgressTracker:
         last_dur = self.run_durations[-1] if self.run_durations else None
         avg_dur = (sum(self.run_durations) / len(self.run_durations)) if self.run_durations else None
         def_xp, def_gold = resolve_default_mission_rewards(self.mission_mode, self._base_dir)
-        avg_xp = (
-            (sum(self.xp_gains) / len(self.xp_gains))
+        valid_gains = (
+            [g for g in self.xp_gains if def_xp <= 0 or (int(def_xp * 0.5) <= g <= int(def_xp * 2.5))]
             if self.xp_gains
+            else []
+        )
+        avg_xp = (
+            (sum(valid_gains) / len(valid_gains))
+            if valid_gains
             else float(def_xp)
         )
         avg_gold = float(def_gold)

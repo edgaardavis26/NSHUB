@@ -56,9 +56,10 @@ _HTML_PAGE = """<!doctype html>
         <div class="stat"><small>Aksi Terakhir</small><b id="actionTxt">-</b></div>
       </div>
       <div class="grid" style="margin-top:8px;">
-        <div class="stat"><small>Level / XP per Jam</small><b id="xpTxt">Lv -- | -- XP/j</b></div>
-        <div class="stat"><small>Kecepatan Run (Avg / Best)</small><b id="speedTxt">-- / --</b></div>
-        <div class="stat"><small>Belajar Manual & AFK</small><b id="shadowTxt">-</b></div>
+        <div class="stat"><small>Level &amp; EXP</small><b id="xpTxt">Lv -- | -- XP/j</b></div>
+        <div class="stat"><small>Waktu Misi (Terakhir / Avg / Best)</small><b id="speedTxt">-- / -- / --</b></div>
+        <div class="stat"><small>Target &amp; ETA</small><b id="etaTxt">--</b></div>
+        <div class="stat"><small>Belajar Manual &amp; AFK</small><b id="shadowTxt">-</b></div>
       </div>
       <div class="stat" style="margin-top:10px;">
         <small>Grafik Tren Kecepatan Run (detik/run, terbaru di kanan)</small>
@@ -70,7 +71,11 @@ _HTML_PAGE = """<!doctype html>
       </p>
     </div>
     <div class="card">
-      <img id="preview" alt="Preview layar game akan tampil di sini setelah macro mulai memindai..." />
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+        <b>📺 Live View Game (Real-Time Stream)</b>
+        <span id="liveBadge" style="color:#4ade80;font-size:12px;font-weight:700;">● LIVE STREAM</span>
+      </div>
+      <img id="preview" src="/api/live.mjpeg" alt="Live View layar game akan tampil di sini..." />
     </div>
   </div>
   <script>
@@ -101,10 +106,16 @@ _HTML_PAGE = """<!doctype html>
             const a = await aRes.json();
             const lv = a.current_level ? `Lv ${a.current_level}` : 'Lv --';
             const xph = a.xp_per_hour ? `${Math.round(a.xp_per_hour).toLocaleString()} XP/j` : '-- XP/j';
-            document.getElementById('xpTxt').textContent = `${lv} | ${xph}`;
+            const curXp = (a.current_xp !== null && a.current_xp !== undefined && a.max_xp) ? ` (${Math.round(a.current_xp).toLocaleString()}/${Math.round(a.max_xp).toLocaleString()})` : '';
+            document.getElementById('xpTxt').textContent = `${lv}${curXp} | ${xph}`;
+            const lastD = a.last_duration ? `${a.last_duration.toFixed(1)}d` : '--';
             const avgD = a.avg_duration ? `${a.avg_duration.toFixed(1)}d` : '--';
             const bestD = a.best_duration ? `${a.best_duration.toFixed(1)}d` : '--';
-            document.getElementById('speedTxt').textContent = `${avgD} / ${bestD}`;
+            document.getElementById('speedTxt').textContent = `${lastD} / ${avgD} / ${bestD}`;
+            const etaEl = document.getElementById('etaTxt');
+            if (etaEl) {
+              etaEl.textContent = a.eta_text || '--';
+            }
             const shLbl = a.shadow_active ? `AKTIF (${a.shadow_clicks || 0} klik)` : `OFF (${a.shadow_missions || 0} misi)`;
             const afkLbl = a.keep_awake ? 'AFK: ON' : 'AFK: OFF';
             document.getElementById('shadowTxt').textContent = `${shLbl} · ${afkLbl}`;
@@ -133,13 +144,21 @@ _HTML_PAGE = """<!doctype html>
       await fetch('/api/stop', { method: 'POST' });
       await refresh();
     }
-    function refreshPreview() {
-      document.getElementById('preview').src = '/api/screenshot.jpg?t=' + Date.now();
+    const previewImg = document.getElementById('preview');
+    let mjpegFallbackTimer = null;
+    if (previewImg) {
+      previewImg.onerror = () => {
+        const badge = document.getElementById('liveBadge');
+        if (badge) badge.textContent = '● AUTO-REFRESH';
+        if (!mjpegFallbackTimer) {
+          mjpegFallbackTimer = setInterval(() => {
+            previewImg.src = '/api/screenshot.jpg?t=' + Date.now();
+          }, 600);
+        }
+      };
     }
     refresh();
-    refreshPreview();
-    setInterval(refresh, 1200);
-    setInterval(refreshPreview, 2500);
+    setInterval(refresh, 1000);
   </script>
 </body>
 </html>
@@ -189,16 +208,16 @@ class CloudWebServer:
     def update_preview_frame(self, frame_bgr: np.ndarray) -> None:
         now = time.monotonic()
         with self._lock:
-            if (now - self._last_encode_at) < 1.5 and self._last_jpeg is not None:
+            if (now - self._last_encode_at) < 0.24 and self._last_jpeg is not None:
                 return
             self._last_encode_at = now
         h, w = frame_bgr.shape[:2]
-        if w > 900:
-            scale = 900.0 / float(w)
-            resized = cv2.resize(frame_bgr, (900, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        if w > 960:
+            scale = 960.0 / float(w)
+            resized = cv2.resize(frame_bgr, (960, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
         else:
             resized = frame_bgr
-        ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
         if ok:
             with self._lock:
                 self._last_jpeg = buf.tobytes()
@@ -249,6 +268,29 @@ class CloudWebServer:
                         self._send_bytes(404, "text/plain", b"No frame yet")
                     else:
                         self._send_bytes(200, "image/jpeg", jpg)
+                elif path == "/api/live.mjpeg":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                    self.send_header("Pragma", "no-cache")
+                    self.end_headers()
+                    try:
+                        while parent._httpd is not None:
+                            with parent._lock:
+                                jpg = parent._last_jpeg
+                            if jpg is not None:
+                                chunk = (
+                                    b"--frame\r\n"
+                                    b"Content-Type: image/jpeg\r\n"
+                                    + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                                    + jpg
+                                    + b"\r\n"
+                                )
+                                self.wfile.write(chunk)
+                                self.wfile.flush()
+                            time.sleep(0.28)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        return
                 else:
                     self._send_bytes(404, "text/plain", b"Not found")
 

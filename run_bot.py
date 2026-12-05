@@ -1233,6 +1233,8 @@ def main(argv: list[str] | None = None) -> int:
             on_toggle_shadow_teach=_on_toggle_shadow_teach,
             on_export_debug_bundle=_on_export_debug_bundle,
             on_show_calibration=_on_show_calibration,
+            on_capture_live_frame=(lambda: _capture_live_view_frame()),
+            on_open_web_live=(lambda: _ensure_local_web_live_url()),
             require_friend_selection=False,
             position=hud_pos,
         )
@@ -1242,6 +1244,11 @@ def main(argv: list[str] | None = None) -> int:
 
     def _capture_remote_frame():
         try:
+            r_obj = active_runner_box.get("runner")
+            if r_obj is not None:
+                ctx = getattr(r_obj, "_last_frame_ctx", None)
+                if ctx is not None and ctx[0] is not None and controller.is_active:
+                    return ctx[0]
             if use_cdp and cdp_session is not None:
                 return cdp_session.capture_frame_with_offset()[0]
             tmp_s = MssScreenBackend()
@@ -1252,6 +1259,35 @@ def main(argv: list[str] | None = None) -> int:
                 tmp_s.close()
         except Exception as exc:
             logging.getLogger("ninjasaga_boss_macro").warning("Gagal ambil screenshot untuk Discord: %s", exc)
+            return None
+
+    def _capture_live_view_frame():
+        r_obj = active_runner_box.get("runner")
+        if r_obj is not None:
+            ctx = getattr(r_obj, "_last_frame_ctx", None)
+            if ctx is not None and ctx[0] is not None and controller.is_active:
+                return ctx[0]
+        return _capture_remote_frame()
+
+    web_server_box: dict[str, Any] = {"server": None}
+
+    def _ensure_local_web_live_url() -> str | None:
+        srv = web_server_box.get("server")
+        if srv is not None:
+            return f"http://127.0.0.1:{srv.port}/"
+        try:
+            from bot.cloud_web import CloudWebServer
+
+            port = int(args.web_port) if args.web_port is not None else 8081
+            srv = CloudWebServer(controller, config, host="127.0.0.1", port=port)
+            srv.start()
+            web_server_box["server"] = srv
+            fr = _capture_live_view_frame()
+            if fr is not None:
+                srv.update_preview_frame(fr)
+            return f"http://127.0.0.1:{port}/"
+        except Exception as exc:
+            logging.getLogger("ninjasaga_boss_macro").warning("Gagal membuka Web Live View: %s", exc)
             return None
 
     def _reload_remote_browser() -> bool:
@@ -1329,12 +1365,12 @@ def main(argv: list[str] | None = None) -> int:
     if config.discord_bot_token:
         remote_bot.start()
 
-    web_server = None
     if args.web_port is not None:
         from bot.cloud_web import CloudWebServer
 
         web_server = CloudWebServer(controller, config, host="127.0.0.1", port=args.web_port)
         web_server.start()
+        web_server_box["server"] = web_server
         if use_cdp and cdp_session is not None:
             try:
                 web_server.update_preview_frame(cdp_session.capture_frame_bgr())
@@ -1382,12 +1418,23 @@ def main(argv: list[str] | None = None) -> int:
                             )
                 except Exception:
                     pass
-        if web_server is not None:
-            web_server.update_progress(runs, refills, action_label)
+        srv = web_server_box.get("server")
+        if srv is not None:
+            srv.update_progress(runs, refills, action_label)
             r_obj = active_runner_box.get("runner")
             if r_obj is not None:
                 try:
-                    web_server.update_analytics(r_obj.get_analytics_snapshot())
+                    ana = r_obj.get_analytics_snapshot()
+                    if progress is not None:
+                        ana["current_xp"] = progress.current_xp
+                        ana["max_xp"] = progress.max_xp
+                        ana["last_duration"] = progress.last_run_seconds
+                        ana["eta_text"] = (
+                            f"Lv {progress.target_level} (~{progress.missions_to_target}x · {format_duration_short(progress.eta_seconds)})"
+                            if (progress.target_level is not None and progress.missions_to_target is not None)
+                            else "--"
+                        )
+                    srv.update_analytics(ana)
                 except Exception:
                     pass
 
@@ -1405,8 +1452,9 @@ def main(argv: list[str] | None = None) -> int:
         class _PreviewScreenProxy:
             def grab(self, region=None):
                 frame, ox, oy = raw_screen.grab(region)
-                if web_server is not None:
-                    web_server.update_preview_frame(frame)
+                srv = web_server_box.get("server")
+                if srv is not None:
+                    srv.update_preview_frame(frame)
                 return frame, ox, oy
 
             def reload(self) -> bool:
@@ -1445,7 +1493,7 @@ def main(argv: list[str] | None = None) -> int:
             def close(self) -> None:
                 raw_screen.close()
 
-        screen = _PreviewScreenProxy() if web_server is not None else raw_screen
+        screen = _PreviewScreenProxy()
         runner = BossMissionRunner(
             config,
             templates,
@@ -1500,7 +1548,7 @@ def main(argv: list[str] | None = None) -> int:
                             if hud is not None:
                                 hud.set_shutdown_pending(True)
                     if (
-                        (web_server is not None or hud is not None)
+                        (web_server_box.get("server") is not None or hud is not None)
                         and not controller.stop_requested
                         and (shutdown_scheduled or reason != StopReason.MAX_RUNS_REACHED or hud is not None)
                     ):
@@ -1518,8 +1566,9 @@ def main(argv: list[str] | None = None) -> int:
                                 f"Dijeda ({reason.value})",
                                 progress=runner.progress.snapshot(),
                             )
-                        if web_server is not None:
-                            web_server.update_progress(
+                        srv_stop = web_server_box.get("server")
+                        if srv_stop is not None:
+                            srv_stop.update_progress(
                                 runner.runs_completed,
                                 runner.token_refills_used,
                                 f"Dijeda ({reason.value}) - cek noVNC & klik ON lagi",
@@ -1569,8 +1618,9 @@ def main(argv: list[str] | None = None) -> int:
         if remote_bot is not None:
             remote_bot.stop()
         hotkey_listener.stop()
-        if web_server is not None:
-            web_server.stop()
+        srv_final = web_server_box.get("server")
+        if srv_final is not None:
+            srv_final.stop()
 
     reason = result_box["reason"]
     print(
