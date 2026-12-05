@@ -31,7 +31,9 @@ CHARGE_OFFSET = (0, 55, 52, 56)
 
 HP_BAR_REL = (73, 26, 248, 37)  # x0, y0, x1_inclusive, y1_inclusive inside stage
 CP_BAR_REL = (73, 40, 248, 49)
+SP_BAR_REL = (73, 72, 251, 84)
 BAR_WIDTH = HP_BAR_REL[2] - HP_BAR_REL[0] + 1  # 176px
+SAGE_TOGGLE_OFFSET = (328, 36, 58, 54)  # relative to anchor_box (right of B8)
 
 BASIC_SLOT_OFFSETS: tuple[tuple[str, int, int], ...] = (
     ("B1", -215, 39),
@@ -125,6 +127,9 @@ class BattleHudSnapshot:
     attack_slot: SlotState
     charge_slot: SlotState
     status_clues: tuple[str, ...] = ()
+    sp_ratio: float | None = None
+    sage_mode_active: bool = False
+    sage_toggle_box: tuple[int, int, int, int] | None = None
 
     @property
     def equipped_slot_count(self) -> int:
@@ -445,51 +450,179 @@ def classify_slot_patch(patch_bgr: np.ndarray, *, check_empty: bool = True) -> t
     return ("ready", stats)
 
 
+def detect_hp_cp_sp_ratios(
+    frame_bgr: np.ndarray,
+    anchor_box: tuple[int, int, int, int],
+    *,
+    scale: float = 1.0,
+) -> tuple[float | None, float | None, float | None]:
+    """Read player HP, CP, and Senjutsu SP fill percentages (0.0..1.0) from top-left battle HUD bars.
+
+    Automatically adapts to both classic HUD and Senior Ninja Tutor / Sage Mode HUD
+    (where the extra SP bar shifts HP/CP vertically by ~8-10px relative to btn_attack).
+    """
+    ax, ay, _, _ = anchor_box
+    sc = max(0.5, float(scale))
+    sx = int(round(ax - STAGE_ATTACK_X * sc))
+    sy = int(round(ay - STAGE_ATTACK_Y * sc))
+    fh, fw = frame_bgr.shape[:2]
+    x0 = sx + int(round(HP_BAR_REL[0] * sc))
+    x1 = sx + int(round(251 * sc))
+    if sx < 0 or sy < 0 or x0 < 0 or x1 >= fw or sy + int(round(62 * sc)) >= fh:
+        return (None, None, None)
+
+    bar_w = max(16.0, float(x1 - x0 + 1))
+
+    def _find_bar_in_window(
+        y_rel_lo: int,
+        y_rel_hi: int,
+        mode: str,
+        *,
+        fallback_y_rel: tuple[int, int] | None = None,
+    ) -> tuple[float | None, int | None]:
+        wy0 = max(0, sy + int(round(y_rel_lo * sc)))
+        wy1 = min(fh, sy + int(round(y_rel_hi * sc)) + 1)
+        if wy1 <= wy0 + 3:
+            return (None, None)
+        win = frame_bgr[wy0:wy1, x0 : x1 + 1]
+        if win.size == 0:
+            return (None, None)
+
+        b = win[:, :, 0].astype(np.int32)
+        g = win[:, :, 1].astype(np.int32)
+        r = win[:, :, 2].astype(np.int32)
+        if mode == "hp":
+            mask = (r - np.maximum(g, b) > 70) & (r > 130)
+        elif mode == "cp":
+            mask = (b - r > 55) & (b > 110)
+        else:  # "sp" orange bar
+            mask = (r > 180) & (g > 75) & (g < 175) & (b < 60)
+
+        row_counts = mask.sum(axis=1)
+        band_h = max(4, int(round(7 * sc)))
+        best_r0 = -1
+        best_sum = 0
+        max_r0 = max(0, mask.shape[0] - band_h)
+        for r0 in range(0, max_r0 + 1):
+            s = int(row_counts[r0 : r0 + band_h].sum())
+            if s > best_sum:
+                best_sum = s
+                best_r0 = r0
+
+        if best_r0 >= 0 and best_sum >= max(10, int(round(12 * sc))):
+            sub = mask[best_r0 : best_r0 + band_h, :]
+            col_counts = sub.sum(axis=0)
+            min_rows = 3 if sub.shape[0] >= 6 else 2
+            active_cols = np.where(col_counts >= min_rows)[0]
+            if len(active_cols) >= 2:
+                mid_y = sub.shape[0] // 2
+                if sub[:mid_y].any() and sub[mid_y:].any():
+                    rightmost = int(active_cols[-1])
+                    max_gap = max(18, int(round(28 * sc)))
+                    while len(active_cols) >= 2 and active_cols[-1] - active_cols[-2] > max_gap:
+                        active_cols = active_cols[:-1]
+                        rightmost = int(active_cols[-1])
+                    ratio = float(min(1.0, max(0.0, (rightmost + 1) / bar_w)))
+                    band_bot_rel = int(round((wy0 + best_r0 + band_h - sy) / sc))
+                    return (ratio, band_bot_rel)
+
+        # Fallback: genuinely empty dark bar track ONLY inside the expected narrow strip
+        if fallback_y_rel is not None:
+            fy0 = max(0, sy + int(round(fallback_y_rel[0] * sc)))
+            fy1 = min(fh, sy + int(round(fallback_y_rel[1] * sc)) + 1)
+            if fy1 > fy0 + 2:
+                strip = frame_bgr[fy0:fy1, x0 : x1 + 1]
+                gray_strip = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+                if float(gray_strip.mean()) < 115.0:
+                    return (0.0, fallback_y_rel[1])
+        return (None, None)
+
+    hp_ratio, hp_bot = _find_bar_in_window(
+        22,
+        46,
+        "hp",
+        fallback_y_rel=(HP_BAR_REL[1], HP_BAR_REL[3]),
+    )
+    cp_lo = max(36, (hp_bot - 1) if hp_bot is not None else 36)
+    cp_fb = (hp_bot + 2, hp_bot + 11) if hp_bot is not None else (CP_BAR_REL[1], CP_BAR_REL[3])
+    cp_ratio, cp_bot = _find_bar_in_window(cp_lo, 62, "cp", fallback_y_rel=cp_fb)
+
+    sp_ratio: float | None = None
+    if sy + int(round(88 * sc)) < fh:
+        sp_lo = max(66, (cp_bot + 8) if cp_bot is not None else 68)
+        sp_ratio, _ = _find_bar_in_window(sp_lo, 88, "sp", fallback_y_rel=None)
+
+    return (hp_ratio, cp_ratio, sp_ratio)
+
+
 def detect_hp_cp_ratios(
     frame_bgr: np.ndarray,
     anchor_box: tuple[int, int, int, int],
 ) -> tuple[float | None, float | None]:
     """Read player HP and CP fill percentages (0.0..1.0) from top-left battle HUD bars."""
+    hp_r, cp_r, _sp_r = detect_hp_cp_sp_ratios(frame_bgr, anchor_box, scale=1.0)
+    return (hp_r, cp_r)
+
+
+def detect_sage_mode_state(
+    frame_bgr: np.ndarray,
+    anchor_box: tuple[int, int, int, int],
+    *,
+    scale: float = 1.0,
+    basic_slots: Mapping[str, SlotState] | None = None,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[bool, tuple[int, int, int, int] | None]:
+    """Detect whether the Senjutsu/Sage Mode toggle button is present and whether Sage Mode bar is active.
+
+    Returns ``(sage_mode_active, sage_toggle_box_abs)``:
+    - In Normal Jutsu mode (with Senjutsu unlocked): yellow/orange tomoe '9' circle right of B8 -> ``(False, box)``.
+    - In Sage Mode (Senjutsu bar open): outer 4 slots B1/B2/B7/B8 disappear (bare background) and
+      toggle button turns into a red circle with white handsign + yellow arrow -> ``(True, box)``.
+    """
     ax, ay, _, _ = anchor_box
-    sx = ax - STAGE_ATTACK_X
-    sy = ay - STAGE_ATTACK_Y
     fh, fw = frame_bgr.shape[:2]
-    if sx < 0 or sy < 0 or sx + HP_BAR_REL[2] >= fw or sy + CP_BAR_REL[3] >= fh:
-        return (None, None)
+    sc = max(0.5, float(scale))
+    tx = ax + int(round(SAGE_TOGGLE_OFFSET[0] * sc))
+    ty = ay + int(round(SAGE_TOGGLE_OFFSET[1] * sc))
+    tw = max(24, int(round(SAGE_TOGGLE_OFFSET[2] * sc)))
+    th = max(24, int(round(SAGE_TOGGLE_OFFSET[3] * sc)))
+    if tx < 0 or ty < 0 or tx + tw > fw or ty + th > fh:
+        return (False, None)
 
-    def _measure_bar(y0: int, y1: int, mode: str) -> float | None:
-        strip = frame_bgr[sy + y0 : sy + y1 + 1, sx + HP_BAR_REL[0] : sx + HP_BAR_REL[2] + 1]
-        if strip.size == 0:
-            return None
-        b = strip[:, :, 0].astype(np.int32)
-        g = strip[:, :, 1].astype(np.int32)
-        r = strip[:, :, 2].astype(np.int32)
-        if mode == "hp":
-            mask = (r - np.maximum(g, b) > 75) & (r > 130)
-        else:
-            mask = (b - r > 55) & (b > 110)
+    roi = frame_bgr[ty : ty + th, tx : tx + tw]
+    if roi.size == 0:
+        return (False, None)
 
-        col_counts = mask.sum(axis=0)
-        min_rows = 3 if strip.shape[0] >= 8 else 2
-        active_cols = np.where(col_counts >= min_rows)[0]
-        if len(active_cols) >= 2:
-            mid_y = strip.shape[0] // 2
-            if not (mask[:mid_y].any() and mask[mid_y:].any()):
-                return None
-            rightmost = int(active_cols[-1])
-            while len(active_cols) >= 2 and active_cols[-1] - active_cols[-2] > 28:
-                active_cols = active_cols[:-1]
-                rightmost = int(active_cols[-1])
-            return float(min(1.0, max(0.0, (rightmost + 1) / float(BAR_WIDTH))))
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    h_ch = hsv[:, :, 0]
+    s_ch = hsv[:, :, 1]
+    v_ch = hsv[:, :, 2]
 
-        gray_strip = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
-        if float(gray_strip.mean()) < 115.0:
-            return 0.0
-        return None
+    orange_yellow = float(((h_ch >= 8) & (h_ch <= 32) & (s_ch >= 120) & (v_ch >= 140)).mean())
+    pure_red = float((((h_ch <= 10) | (h_ch >= 168)) & (s_ch >= 120) & (v_ch >= 110)).mean())
+    white_px = float(((s_ch <= 55) & (v_ch >= 190)).mean())
 
-    hp_ratio = _measure_bar(HP_BAR_REL[1], HP_BAR_REL[3], "hp")
-    cp_ratio = _measure_bar(CP_BAR_REL[1], CP_BAR_REL[3], "cp")
-    return (hp_ratio, cp_ratio)
+    abs_box = (tx + offset_x, ty + offset_y, tw, th)
+
+    outer_missing = 0
+    if basic_slots:
+        for sid in ("B1", "B2", "B7", "B8"):
+            st = basic_slots.get(sid)
+            if st is not None and st.gx_mean < 4.0 and st.v_p90 < 120.0:
+                outer_missing += 1
+
+    # Active Sage Mode bar: outer 4 normal slots gone AND red handsign return button visible
+    if outer_missing >= 3 and pure_red >= 0.10 and orange_yellow < 0.14:
+        return (True, abs_box)
+    if outer_missing == 4 and pure_red >= 0.08 and white_px >= 0.015 and orange_yellow < 0.14:
+        return (True, abs_box)
+
+    # Normal Jutsu bar with Senjutsu/Sage Mode toggle button present (yellow/orange tomoe '9')
+    if orange_yellow >= 0.16 and pure_red >= 0.04:
+        return (False, abs_box)
+
+    return (False, None)
 
 
 def inspect_battle_hud(
@@ -603,9 +736,36 @@ def inspect_battle_hud(
         **chg_stats,
     )
 
-    hp_ratio, cp_ratio = detect_hp_cp_ratios(frame_bgr, anchor_box) if abs(scale - 1.0) < 0.03 else (None, None)
+    hp_ratio, cp_ratio, sp_ratio = detect_hp_cp_sp_ratios(frame_bgr, anchor_box, scale=scale)
+    sage_active, sage_toggle_box = detect_sage_mode_state(
+        frame_bgr,
+        anchor_box,
+        scale=scale,
+        basic_slots=basic_slots,
+        offset_x=offset_x,
+        offset_y=offset_y,
+    )
+    if sage_active:
+        for sid in ("B1", "B2", "B7", "B8"):
+            old_s = basic_slots.get(sid)
+            if old_s is not None and old_s.status != "empty":
+                basic_slots[sid] = SlotState(
+                    slot_id=old_s.slot_id,
+                    kind=old_s.kind,
+                    box=old_s.box,
+                    center=old_s.center,
+                    status="empty",
+                    ring_index=old_s.ring_index,
+                    gray_mean=old_s.gray_mean,
+                    sat_p80=old_s.sat_p80,
+                    v_p90=old_s.v_p90,
+                    gx_mean=old_s.gx_mean,
+                    color_frac=old_s.color_frac,
+                )
 
     clues: list[str] = []
+    if sage_active:
+        clues.append("sage_mode_active")
     if equipped_basic and all(s.status != "ready" for s in equipped_basic):
         clues.append("all_basic_unavailable")
     if atk_status != "ready":
@@ -624,6 +784,9 @@ def inspect_battle_hud(
         attack_slot=attack_slot,
         charge_slot=charge_slot,
         status_clues=tuple(clues),
+        sp_ratio=sp_ratio,
+        sage_mode_active=sage_active,
+        sage_toggle_box=sage_toggle_box,
     )
 
 

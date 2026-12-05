@@ -13501,6 +13501,144 @@ class V21UpgradeTests(unittest.TestCase):
         self.assertEqual(direct_sol.total_clicks, 0)
         self.assertEqual(len(direct_sol.path), 3)
 
+    def test_sage_mode_detection_sp_bar_and_auto_exit_guard(self) -> None:
+        from dataclasses import replace
+        from bot.combat_slots import (
+            BASIC_SLOT_OFFSETS,
+            SAGE_TOGGLE_OFFSET,
+            SLOT_SIZE,
+            STAGE_ATTACK_X,
+            STAGE_ATTACK_Y,
+            inspect_battle_hud,
+        )
+        from bot.self_learning import DetectedEnemyTarget, detect_battle_enemies_with_hp
+
+        base_dir = Path(__file__).resolve().parent.parent
+        base_cfg = load_config(base_dir / "config.json")
+        tmpls = load_templates(base_cfg, base_dir)
+        matcher = TemplateMatcher()
+
+        def _make_sage_frame(*, sage_active: bool) -> np.ndarray:
+            frame = np.full((600, 960, 3), (32, 26, 20), dtype=np.uint8)
+            ax, ay = 444, 410
+            sx, sy = ax - STAGE_ATTACK_X, ay - STAGE_ATTACK_Y
+
+            # Paste real btn_attack & btn_charge templates at exact canonical centers
+            t_atk = tmpls["btn_attack"].bgr
+            t_chg = tmpls["btn_charge"].bgr
+            ah, aw = t_atk.shape[:2]
+            ch_h, ch_w = t_chg.shape[:2]
+            atk_x0 = ax + (52 - aw) // 2
+            atk_y0 = ay + (53 - ah) // 2
+            frame[atk_y0 : atk_y0 + ah, atk_x0 : atk_x0 + aw] = t_atk
+            chg_x0 = ax + (52 - ch_w) // 2
+            chg_y0 = ay + 55 + (56 - ch_h) // 2
+            frame[chg_y0 : chg_y0 + ch_h, chg_x0 : chg_x0 + ch_w] = t_chg
+
+            # Draw Senior Tutor HUD bars (HP shifted to y_rel=35..43, CP=47..56, SP=73..82)
+            cv2.rectangle(frame, (sx + 92, sy + 35), (sx + 228, sy + 43), (25, 35, 220), -1)  # ~85% HP red
+            cv2.rectangle(frame, (sx + 92, sy + 47), (sx + 251, sy + 56), (220, 155, 18), -1)  # 100% CP blue
+            cv2.rectangle(frame, (sx + 92, sy + 73), (sx + 251, sy + 82), (18, 125, 240), -1)  # 100% SP orange
+
+            # Draw slots: in normal mode draw all 8 colorful framed slots; in Sage mode only B3..B6 exist
+            for slot_id, dx, dy in BASIC_SLOT_OFFSETS:
+                if sage_active and slot_id in ("B1", "B2", "B7", "B8"):
+                    continue
+                bx0, by0 = ax + dx, ay + dy
+                cv2.rectangle(frame, (bx0, by0), (bx0 + SLOT_SIZE - 1, by0 + SLOT_SIZE - 1), (90, 95, 105), 2)
+                if sage_active and slot_id != "B3":
+                    cv2.rectangle(frame, (bx0 + 3, by0 + 3), (bx0 + SLOT_SIZE - 4, by0 + SLOT_SIZE - 4), (72, 72, 72), -1)
+                else:
+                    cv2.rectangle(frame, (bx0 + 3, by0 + 3), (bx0 + SLOT_SIZE - 4, by0 + SLOT_SIZE - 4), (30, 170, 235), -1)
+                    cv2.circle(frame, (bx0 + SLOT_SIZE // 2, by0 + SLOT_SIZE // 2), 11, (240, 240, 240), -1)
+
+            # Draw Sage Mode toggle button right of B8
+            tx = ax + SAGE_TOGGLE_OFFSET[0]
+            ty = ay + SAGE_TOGGLE_OFFSET[1]
+            tw, th = SAGE_TOGGLE_OFFSET[2], SAGE_TOGGLE_OFFSET[3]
+            tcx, tcy = tx + tw // 2, ty + th // 2
+            if not sage_active:
+                # Yellow/orange tomoe '9' toggle (Normal -> Sage)
+                cv2.circle(frame, (tcx, tcy), 22, (20, 195, 250), -1)
+                cv2.circle(frame, (tcx, tcy), 11, (15, 55, 225), -1)
+            else:
+                # Red handsign exit button (Sage -> Normal)
+                cv2.circle(frame, (tcx, tcy), 22, (20, 25, 215), -1)
+                cv2.rectangle(frame, (tcx - 7, tcy - 9), (tcx + 7, tcy + 7), (245, 245, 245), -1)
+            return frame
+
+        # 1. Normal mode with Senior Tutor HUD + Sage button visible
+        norm_frame = _make_sage_frame(sage_active=False)
+        hud_norm = inspect_battle_hud(norm_frame, matcher, tmpls)
+        self.assertIsNotNone(hud_norm)
+        assert hud_norm is not None
+        self.assertIsNotNone(hud_norm.hp_ratio)
+        self.assertIsNotNone(hud_norm.cp_ratio)
+        self.assertIsNotNone(hud_norm.sp_ratio)
+        self.assertGreater(hud_norm.hp_ratio or 0.0, 0.70)
+        self.assertGreater(hud_norm.cp_ratio or 0.0, 0.90)
+        self.assertGreater(hud_norm.sp_ratio or 0.0, 0.90)
+        self.assertFalse(hud_norm.sage_mode_active)
+        self.assertIsNotNone(hud_norm.sage_toggle_box)
+
+        # 2. Sage Mode active -> HUD detects sage_mode_active=True & runner auto-clicks exit button!
+        sage_frame = _make_sage_frame(sage_active=True)
+        hud_sage = inspect_battle_hud(sage_frame, matcher, tmpls)
+        self.assertIsNotNone(hud_sage)
+        assert hud_sage is not None
+        self.assertTrue(hud_sage.sage_mode_active)
+        self.assertIsNotNone(hud_sage.sage_toggle_box)
+        for outer_id in ("B1", "B2", "B7", "B8"):
+            self.assertEqual(hud_sage.basic_slots[outer_id].status, "empty")
+
+        clk = FakeClock()
+        clk.advance(50.0)
+        inp = FakeInputBackend(clk)
+        scr = FakeScreenBackend([sage_frame])
+        runner = BossMissionRunner(
+            replace(base_cfg, mission_mode="the_legendary_weapon", auto_login_enabled=False),
+            templates=tmpls,
+            screen=scr,
+            inputs=inp,
+            clock=clk,
+            dry_run=False,
+        )
+        out = runner.step()
+        self.assertEqual(out.action, "exit_sage_mode")
+        self.assertEqual(out.clicked_template, "btn_sage_exit")
+        self.assertIsNotNone(out.click_point)
+        assert out.click_point is not None and hud_sage.sage_toggle_box is not None
+        sx, sy, sw, sh = hud_sage.sage_toggle_box
+        self.assertTrue(sx <= out.click_point[0] <= sx + sw)
+        self.assertTrue(sy <= out.click_point[1] <= sy + sh)
+        # Exiting Sage Mode is a free UI toggle and must NOT mark the battle turn as spent
+        self.assertFalse(runner.action_taken_this_turn)
+
+        # 3. Enemy target click guard: lower enemy near Sage Mode button must click above Jutsu/Sage bar, never Sage button!
+        cv2.rectangle(norm_frame, (720, 336), (850, 342), (20, 25, 225), -1)  # lower enemy HP bar
+        enemies = detect_battle_enemies_with_hp(norm_frame, anchor_box=hud_norm.anchor_box)
+        self.assertGreaterEqual(len(enemies), 1)
+        for en in enemies:
+            self.assertLess(en.click_point[1], hud_norm.anchor_box[1] + 30)
+
+        # Direct guard test on _click_ai_enemy_target even with a point right on the Sage toggle button
+        runner._last_battle_hud_anchor = hud_norm.anchor_box
+        runner._last_sage_toggle_box = hud_norm.sage_toggle_box
+        assert hud_norm.sage_toggle_box is not None
+        stx, sty, stw, sth = hud_norm.sage_toggle_box
+        bad_enemy = DetectedEnemyTarget(
+            index=3,
+            hp_ratio=0.57,
+            bar_box=(stx - 20, sty - 20, 120, 6),
+            click_point=(stx + stw // 2, sty + sth // 2),
+            bar_width=120,
+        )
+        inp.clicks.clear()
+        runner._click_ai_enemy_target(bad_enemy, "lowest_hp", 3)
+        self.assertEqual(len(inp.clicks), 1)
+        clicked_x, clicked_y = inp.clicks[0]
+        self.assertLess(clicked_y, sty - 14)
+
 
 if __name__ == "__main__":
     unittest.main()

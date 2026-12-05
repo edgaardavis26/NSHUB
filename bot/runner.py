@@ -593,6 +593,10 @@ class BossMissionRunner:
         self._last_marginal_match: tuple[str, np.ndarray, float] | None = None
         self._last_frame_ctx: tuple[np.ndarray, int, int] | None = None
         self._last_battle_cp_ratio: float | None = None
+        self._last_battle_sp_ratio: float | None = None
+        self._last_battle_hud_anchor: tuple[int, int, int, int] | None = None
+        self._last_sage_toggle_box: tuple[int, int, int, int] | None = None
+        self._last_sage_exit_click_at: float = 0.0
         self._battle_slot_last_cast_turn: dict[str, int] = {}
         self._learned_slot_min_cooldown: dict[str, int] = {}
         self._learned_slot_loadout_sig: tuple[str, ...] = ()
@@ -1897,6 +1901,7 @@ class BossMissionRunner:
         oy: int,
         *,
         allow_ocr: bool = True,
+        anchor_box: tuple[int, int, int, int] | None = None,
     ) -> list[DetectedEnemyTarget]:
         """Detect battle enemy HP/CP bars and enrich at most once per wave (optional WinRT OCR)."""
         enemies = detect_battle_enemies_with_hp(
@@ -1904,6 +1909,7 @@ class BossMissionRunner:
             offset_x=ox,
             offset_y=oy,
             enemy_hints=self._battle_enemy_hints or None,
+            anchor_box=anchor_box,
         )
         if not enemies:
             self.last_enemy_summary = ""
@@ -2041,6 +2047,25 @@ class BossMissionRunner:
         total_enemies: int,
     ) -> None:
         tx, ty = enemy.click_point
+        # Hard guard: NEVER click inside the bottom Jutsu bar or the Sage Mode toggle button!
+        anchor = self._last_battle_hud_anchor
+        sage_box = self._last_sage_toggle_box
+        hit_sage = False
+        if sage_box is not None:
+            sx, sy, sw, sh = sage_box
+            if (sx - 14) <= tx <= (sx + sw + 14) and (sy - 14) <= ty <= (sy + sh + 14):
+                hit_sage = True
+        hit_bar = anchor is not None and ty >= (anchor[1] + 30)
+        if hit_sage or hit_bar:
+            safe_ceiling = (anchor[1] + 22) if anchor is not None else (ty - 64)
+            bar_top = enemy.bar_box[1]
+            ty = max(40, min(safe_ceiling, bar_top - 42))
+            logger.debug(
+                "Target musuh #%d digeser ke torso atas (%d, %d) agar tidak menyentuh bar Jutsu/Sage Mode.",
+                enemy.index,
+                tx,
+                ty,
+            )
         if self.dry_run:
             logger.info(
                 "[DRY-RUN] Smart AI memilih target Musuh #%d (HP %.0f%%, %d musuh, mode=%s) di (%d, %d)",
@@ -2911,7 +2936,68 @@ class BossMissionRunner:
             )
             and not self.config.manual_attack_override
         )
-        enemies = self._detect_enriched_enemies(frame, ox, oy, allow_ocr=need_enemy_ocr)
+        hud = inspect_battle_hud(
+            frame,
+            self.matcher,
+            self.templates,
+            offset_x=ox,
+            offset_y=oy,
+            hint_scale=self._cross_pc_scale,
+        )
+        local_anchor: tuple[int, int, int, int] | None = None
+        if hud is not None:
+            self._last_battle_cp_ratio = hud.cp_ratio
+            self._last_battle_sp_ratio = hud.sp_ratio
+            self._last_battle_hud_anchor = hud.anchor_box
+            self._last_sage_toggle_box = hud.sage_toggle_box
+            local_anchor = (
+                hud.anchor_box[0] - ox,
+                hud.anchor_box[1] - oy,
+                hud.anchor_box[2],
+                hud.anchor_box[3],
+            )
+            # Auto-recovery: if Sage Mode / Senjutsu bar (SP 4-slot view) was accidentally opened,
+            # click the red handsign return toggle immediately (free UI toggle, does not spend turn!).
+            if hud.sage_mode_active and hud.sage_toggle_box is not None:
+                if (now - self._last_sage_exit_click_at) >= 0.85:
+                    sx, sy, sw, sh = hud.sage_toggle_box
+                    toggle_res = MatchResult(
+                        name="btn_sage_exit",
+                        matched=True,
+                        score=1.0,
+                        box=hud.sage_toggle_box,
+                        center=(sx + sw // 2, sy + sh // 2),
+                        reason="sage_mode_exit_toggle",
+                    )
+                    sp_tag = (
+                        f" (SP {hud.sp_ratio * 100:.0f}%)"
+                        if hud.sp_ratio is not None
+                        else ""
+                    )
+                    pt = self._perform_click(
+                        toggle_res,
+                        f"keluar dari bar Sage Mode / Senjutsu{sp_tag} kembali ke slot Jutsu normal",
+                        unhover=True,
+                        allow_self_heal=False,
+                    )
+                    self._last_sage_exit_click_at = self.clock()
+                    self.last_battle_activity_at = self._last_sage_exit_click_at
+                    self.inputs.sleep(0.22)
+                    return StepOutcome(
+                        action="exit_sage_mode",
+                        clicked_template="btn_sage_exit",
+                        click_point=pt,
+                    )
+                self.inputs.sleep(self.config.poll_interval_seconds)
+                return StepOutcome(action="wait_sage_exit")
+
+        enemies = self._detect_enriched_enemies(
+            frame,
+            ox,
+            oy,
+            allow_ocr=need_enemy_ocr,
+            anchor_box=local_anchor,
+        )
         enemy_hp_ratio = enemies[0].hp_ratio if enemies else estimate_enemy_hp_ratio(frame)
         primary_enemy_hp = enemies[0].hp_ratio if enemies else enemy_hp_ratio
         equipped_skill_ids: tuple[str, ...] = ()
@@ -2929,16 +3015,7 @@ class BossMissionRunner:
             except Exception:
                 equipped_skill_ids = ()
 
-        hud = inspect_battle_hud(
-            frame,
-            self.matcher,
-            self.templates,
-            offset_x=ox,
-            offset_y=oy,
-            hint_scale=self._cross_pc_scale,
-        )
         if hud is not None:
-            self._last_battle_cp_ratio = hud.cp_ratio
             self.brain.observe_turn_hud(hud, max(1, self.battle_turn_count), enemy_hp_ratio=primary_enemy_hp)
 
         if (

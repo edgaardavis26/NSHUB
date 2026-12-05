@@ -80,6 +80,7 @@ def detect_battle_enemies_with_hp(
     *,
     max_enemies: int = 3,
     enemy_hints: Mapping[int, tuple[str, int | None, int | None]] | Sequence[tuple[str, int | None, int | None]] | None = None,
+    anchor_box: tuple[int, int, int, int] | None = None,
 ) -> list[DetectedEnemyTarget]:
     """Detect up to `max_enemies` active enemy HP/CP bars & safe torso click targets on the right battle zone."""
     if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 120 or frame_bgr.shape[1] < 200:
@@ -90,6 +91,13 @@ def detect_battle_enemies_with_hp(
     x1 = min(fw, cx0 + int(cw * 0.96))
     y0 = max(0, cy0 + int(ch * 0.12))
     y1 = min(fh, cy0 + int(ch * 0.58))
+    battle_bar_ceiling: int | None = None
+    if anchor_box is not None:
+        ax, ay, _aw, _ah = anchor_box
+        # Strictly exclude the bottom Jutsu bar & Sage Mode toggle button (y >= ay + 32) from HP bar scanning!
+        if ay > y0 + 40:
+            y1 = min(y1, ay + 30)
+            battle_bar_ceiling = offset_y + ay + 30
     roi = frame_bgr[y0:y1, x0:x1]
     if roi.size == 0:
         return []
@@ -98,6 +106,15 @@ def detect_battle_enemies_with_hp(
     g = roi[:, :, 1].astype(np.int16)
     r = roi[:, :, 2].astype(np.int16)
     red_mask = (r >= 135) & (r - g >= 55) & (r - b >= 70)
+    if anchor_box is not None:
+        # Also mask out Attack/Dodge center button cluster so btn_dodge is never read as an enemy HP bar
+        ax, ay, aw, _ah = anchor_box
+        sc_est = max(0.5, aw / 52.0)
+        ex0 = max(0, int(round(ax - 8 * sc_est)) - x0)
+        ex1 = min(roi.shape[1], int(round(ax + 122 * sc_est)) - x0)
+        ey0 = max(0, int(round(ay - 6 * sc_est)) - y0)
+        if ex1 > ex0 and ey0 < roi.shape[0]:
+            red_mask[ey0:, ex0:ex1] = False
     blue_mask = (b >= 135) & (b - r >= 55) & (g >= 60)
     dark_track = (r <= 58) & (g <= 58) & (b <= 58)
 
@@ -200,6 +217,9 @@ def detect_battle_enemies_with_hp(
         abs_y = offset_y + y0 + bar_top
         cx = abs_x + total_w // 2
         cy = min(offset_y + cy0 + int(ch * 0.68), abs_y + max(28, int(ch * 0.09)))
+        if battle_bar_ceiling is not None and cy >= battle_bar_ceiling:
+            # Lower enemy whose HP bar sits just above the Jutsu/Sage bar: click torso ABOVE HP bar!
+            cy = max(offset_y + y0 + 18, abs_y - max(36, int(ch * 0.075)))
         raw_hits.append((hp_ratio, cp_ratio, (abs_x, abs_y, int(total_w), int(bar_h)), (int(cx), int(cy)), int(total_w)))
 
     raw_hits.sort(key=lambda item: (item[2][1], item[2][0]))
