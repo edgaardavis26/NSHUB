@@ -13260,6 +13260,247 @@ class V21UpgradeTests(unittest.TestCase):
         self.assertNotEqual(out.action, "auto_recover_reload")
         self.assertEqual(scr.reloaded, 0)
 
+    def test_special_tutor_exam_mode_labels_and_registration(self) -> None:
+        from bot.config import CATALOG_BY_NAME, MISSION_MODES, MISSION_MODE_LABELS
+
+        self.assertIn("senior_tutor_weight", MISSION_MODES)
+        self.assertIn("senior_tutor_red_orb", MISSION_MODES)
+        self.assertIn("senior_tutor_pipe", MISSION_MODES)
+        self.assertLessEqual(len(MISSION_MODES), 25)
+        self.assertEqual(MISSION_MODE_LABELS["senior_tutor_weight"], "Ujian Hitung Berat Senjata")
+        self.assertEqual(MISSION_MODE_LABELS["senior_tutor_red_orb"], "Ujian Klik YinYang Merah")
+        self.assertEqual(MISSION_MODE_LABELS["senior_tutor_pipe"], "Ujian Sambung Ujung")
+        self.assertIn("target_yinyang_red", CATALOG_BY_NAME)
+        tmpl_path = Path(__file__).resolve().parent.parent / "templates" / "target_yinyang_red.png"
+        self.assertTrue(tmpl_path.is_file())
+
+    def test_red_orb_yinyang_solver_clicks_red_and_ignores_blue(self) -> None:
+        from dataclasses import replace
+        from bot.red_orb_minigame import RedOrbDetector, RedOrbSolver
+
+        base_dir = Path(__file__).resolve().parent.parent
+        orb = cv2.imread(str(base_dir / "templates" / "target_yinyang_red.png"), cv2.IMREAD_COLOR)
+        self.assertIsNotNone(orb)
+        assert orb is not None
+        det = RedOrbDetector(orb)
+
+        def _blit_circle(canvas: np.ndarray, sprite: np.ndarray, cx: int, cy: int) -> None:
+            sh, sw = sprite.shape[:2]
+            rad = min(sw, sh) // 2 - 2
+            yy, xx = np.ogrid[:sh, :sw]
+            mask = (xx - sw // 2) ** 2 + (yy - sh // 2) ** 2 <= rad * rad
+            x0 = cx - sw // 2
+            y0 = cy - sh // 2
+            roi = canvas[y0 : y0 + sh, x0 : x0 + sw]
+            roi[mask] = sprite[mask]
+
+        # 1. Mixed frame: 2 BLUE decoys + 1 solid red decoy + 1 real Red YinYang orb (1.0x)
+        canvas = np.full((600, 960, 3), (4, 22, 50), dtype=np.uint8)
+        blue_orb = orb[:, :, ::-1].copy()  # BGR -> RGB swaps Red <-> Blue!
+        _blit_circle(canvas, blue_orb, 200, 220)
+        blue_small = cv2.resize(blue_orb, (104, 104), interpolation=cv2.INTER_AREA)
+        _blit_circle(canvas, blue_small, 200, 440)
+        cv2.circle(canvas, (420, 420), 65, (5, 30, 175), -1)
+        cv2.circle(canvas, (420, 420), 66, (0, 0, 0), 4)
+        _blit_circle(canvas, orb, 680, 300)
+
+        matches = det.find_all(canvas)
+        self.assertEqual(len(matches), 1)
+        self.assertLessEqual(abs(matches[0].x - 680), 3)
+        self.assertLessEqual(abs(matches[0].y - 300), 3)
+
+        # 2. Multi-scale check: 0.72x scaled Red YinYang orb on smaller Chrome canvas
+        scaled_canvas = np.full((540, 960, 3), (12, 30, 48), dtype=np.uint8)
+        orb_small = cv2.resize(orb, (105, 105), interpolation=cv2.INTER_AREA)
+        _blit_circle(scaled_canvas, orb_small, 480, 270)
+        _blit_circle(scaled_canvas, blue_small, 220, 270)
+        scaled_matches = det.find_all(scaled_canvas)
+        self.assertEqual(len(scaled_matches), 1)
+        self.assertLessEqual(abs(scaled_matches[0].x - 480), 4)
+        self.assertLessEqual(abs(scaled_matches[0].y - 270), 4)
+
+        # 3. Blue-only frame MUST produce 0 clicks even immediately after locking on Red!
+        solver = RedOrbSolver(det)
+        act_red = solver.step(canvas, 10.0)
+        self.assertIsNotNone(act_red)
+        assert act_red is not None
+        self.assertEqual(act_red.kind, "click_orb")
+        self.assertIsNotNone(act_red.point)
+
+        blue_only = np.full((600, 960, 3), (4, 22, 50), dtype=np.uint8)
+        _blit_circle(blue_only, blue_orb, 680, 300)  # Blue appears at EXACT previous red location!
+        act_after = solver.step(blue_only, 10.05)
+        # Must NOT click the blue orb (may wait_orb, never click_orb)
+        if act_after is not None:
+            self.assertNotEqual(act_after.kind, "click_orb")
+            self.assertIsNone(act_after.point)
+
+        # 4. End-to-end BossMissionRunner integration
+        base_cfg = load_config(base_dir / "config.json")
+        tmpls = load_templates(base_cfg, base_dir)
+        clk = FakeClock()
+        clk.advance(50.0)
+        inp = FakeInputBackend(clk)
+        scr = FakeScreenBackend([canvas])
+        runner = BossMissionRunner(
+            replace(
+                base_cfg,
+                mission_mode="senior_tutor_red_orb",
+                auto_login_enabled=False,
+                auto_recover_stuck_seconds=60.0,
+            ),
+            templates=tmpls,
+            screen=scr,
+            inputs=inp,
+            clock=clk,
+            dry_run=False,
+        )
+        out = runner.step()
+        self.assertEqual(out.action, "orb_click_orb")
+        self.assertIsNotNone(out.click_point)
+        assert out.click_point is not None
+        self.assertLessEqual(abs(out.click_point[0] - 680), 4)
+        self.assertLessEqual(abs(out.click_point[1] - 300), 4)
+
+    def test_pipe_puzzle_solver_board_detection_astar_and_rotation_queue(self) -> None:
+        from dataclasses import replace
+        from bot.pipe_minigame import (
+            CellInfo,
+            DirMask,
+            PipeBoard,
+            PipePuzzleSolver,
+            PipeType,
+            PortInfo,
+            detect_pipe_board,
+            rotate_cw,
+            solve_pipe_board,
+        )
+
+        # 1. Render a synthetic 5x5 Pipe Puzzle board (cell=64px, origin=(260, 110))
+        canvas = np.full((540, 960, 3), (28, 22, 18), dtype=np.uint8)
+        gx, gy, cell_sz = 260, 110, 64
+        rows, cols = 5, 5
+
+        # Construct a clean solvable path along row 2 -> down at col 2 -> right -> up at col 4 -> exit Right(2,4)
+        # Target masks along path:
+        # (2,0): L|R (Straight, currently U|D -> 1 click)
+        # (2,1): L|R (Straight, currently L|R -> 0 clicks)
+        # (2,2): L|D (Elbow, currently U|R -> 2 CW clicks: UR->RD->DL)
+        # (3,2): U|R (Elbow, currently R|D -> 3 CW clicks: RD->DL->LU->UR)
+        # (3,3): L|R (Straight, currently U|D -> 1 click)
+        # (3,4): L|U (Elbow, currently U|R -> 3 CW clicks: UR->RD->DL->LU)
+        # (2,4): D|R (Elbow, currently R|D -> 0 clicks)
+        layout: list[list[DirMask]] = [
+            [DirMask.UP | DirMask.RIGHT, DirMask.LEFT | DirMask.RIGHT, DirMask.DOWN | DirMask.LEFT, DirMask.UP | DirMask.DOWN, DirMask.LEFT | DirMask.UP],
+            [DirMask.RIGHT | DirMask.DOWN, DirMask.UP | DirMask.DOWN, DirMask.LEFT | DirMask.UP, DirMask.UP | DirMask.RIGHT, DirMask.DOWN | DirMask.LEFT],
+            [DirMask.UP | DirMask.DOWN, DirMask.LEFT | DirMask.RIGHT, DirMask.UP | DirMask.RIGHT, DirMask.UP | DirMask.DOWN, DirMask.RIGHT | DirMask.DOWN],
+            [DirMask.LEFT | DirMask.UP, DirMask.UP | DirMask.RIGHT, DirMask.RIGHT | DirMask.DOWN, DirMask.UP | DirMask.DOWN, DirMask.UP | DirMask.RIGHT],
+            [DirMask.LEFT | DirMask.RIGHT, DirMask.DOWN | DirMask.LEFT, DirMask.UP | DirMask.DOWN, DirMask.RIGHT | DirMask.DOWN, DirMask.LEFT | DirMask.UP],
+        ]
+
+        pipe_bgr = (30, 125, 225)
+        arm_half = 8
+        for r in range(rows):
+            for c in range(cols):
+                x0 = gx + c * cell_sz
+                y0 = gy + r * cell_sz
+                cx = x0 + cell_sz // 2
+                cy = y0 + cell_sz // 2
+                m = layout[r][c]
+                cv2.rectangle(canvas, (cx - arm_half, cy - arm_half), (cx + arm_half, cy + arm_half), pipe_bgr, -1)
+                if m & DirMask.UP:
+                    cv2.rectangle(canvas, (cx - arm_half, y0 + 2), (cx + arm_half, cy), pipe_bgr, -1)
+                if m & DirMask.RIGHT:
+                    cv2.rectangle(canvas, (cx, cy - arm_half), (x0 + cell_sz - 2, cy + arm_half), pipe_bgr, -1)
+                if m & DirMask.DOWN:
+                    cv2.rectangle(canvas, (cx - arm_half, cy), (cx + arm_half, y0 + cell_sz - 2), pipe_bgr, -1)
+                if m & DirMask.LEFT:
+                    cv2.rectangle(canvas, (x0 + 2, cy - arm_half), (cx, cy + arm_half), pipe_bgr, -1)
+
+        # Draw Start port (glowing yellow icon) touching Left edge of (row=2, col=0)
+        sy = gy + 2 * cell_sz + cell_sz // 2
+        cv2.rectangle(canvas, (gx - 56, sy - 24), (gx - 12, sy + 24), (40, 215, 235), -1)  # yellow glow body
+        cv2.rectangle(canvas, (gx - 22, sy - 10), (gx - 1, sy + 10), (190, 245, 255), -1)  # bright cap
+
+        # Draw End port (pure white icon, no yellow glow) touching Right edge of (row=2, col=4)
+        ey = gy + 2 * cell_sz + cell_sz // 2
+        gr_right = gx + cols * cell_sz
+        cv2.rectangle(canvas, (gr_right + 12, ey - 24), (gr_right + 56, ey + 24), (245, 245, 245), -1)  # white body
+        cv2.rectangle(canvas, (gr_right + 1, ey - 10), (gr_right + 22, ey + 10), (245, 245, 245), -1)  # white cap
+
+        board = detect_pipe_board(canvas)
+        self.assertIsNotNone(board)
+        assert board is not None
+        self.assertEqual((board.rows, board.cols), (5, 5))
+        self.assertTrue(board.start_port.found)
+        self.assertTrue(board.end_port.found)
+        self.assertEqual((board.start_port.row, board.start_port.col, board.start_port.edge), (2, 0, DirMask.LEFT))
+        self.assertEqual((board.end_port.row, board.end_port.col, board.end_port.edge), (2, 4, DirMask.RIGHT))
+
+        sol = solve_pipe_board(board, clockwise=True)
+        self.assertTrue(sol.found)
+        self.assertGreater(sol.total_clicks, 0)
+
+        # Verify simulated CW rotations along solution path connect Start -> End cleanly!
+        sim_masks = [[board.cells[r][c].current_mask for c in range(cols)] for r in range(rows)]
+        for st in sol.path:
+            rotated = rotate_cw(sim_masks[st.row][st.col], st.clicks_needed)
+            self.assertEqual(rotated, st.target_mask)
+            self.assertTrue(bool(rotated & st.enter_dir))
+            self.assertTrue(bool(rotated & st.exit_dir))
+
+        # 2. Verify BossMissionRunner executes stability check -> queued pipe clicks -> post-solve stage wait
+        base_dir = Path(__file__).resolve().parent.parent
+        base_cfg = load_config(base_dir / "config.json")
+        tmpls = load_templates(base_cfg, base_dir)
+        clk = FakeClock()
+        clk.advance(100.0)
+        inp = FakeInputBackend(clk)
+        scr = FakeScreenBackend([canvas])
+        runner = BossMissionRunner(
+            replace(
+                base_cfg,
+                mission_mode="senior_tutor_pipe",
+                auto_login_enabled=False,
+                auto_recover_stuck_seconds=60.0,
+            ),
+            templates=tmpls,
+            screen=scr,
+            inputs=inp,
+            clock=clk,
+            dry_run=False,
+        )
+        # Frame 1 confirms stability; Frame 2 dispatches first rotation click
+        o1 = runner.step()
+        self.assertEqual(o1.action, "pipe_wait_stable")
+        o2 = runner.step()
+        self.assertEqual(o2.action, "pipe_click_pipe")
+        self.assertIsNotNone(o2.click_point)
+
+        # Drain remaining queued clicks -> next step must wait for stage transition (no double-rotation!)
+        for _ in range(sol.total_clicks - 1):
+            o_next = runner.step()
+            self.assertEqual(o_next.action, "pipe_click_pipe")
+        o_wait = runner.step()
+        self.assertEqual(o_wait.action, "pipe_wait_stage")
+
+        # 3. Verify direct simple-path solver (also handles direct 0-click already-connected board)
+        direct_cells = [
+            [CellInfo(PipeType.STRAIGHT, DirMask.LEFT | DirMask.RIGHT) for _ in range(3)]
+            for _ in range(3)
+        ]
+        direct_board = PipeBoard(
+            rows=3,
+            cols=3,
+            cells=direct_cells,
+            start_port=PortInfo(row=1, col=0, edge=DirMask.LEFT, found=True),
+            end_port=PortInfo(row=1, col=2, edge=DirMask.RIGHT, found=True),
+        )
+        direct_sol = solve_pipe_board(direct_board, clockwise=True)
+        self.assertTrue(direct_sol.found)
+        self.assertEqual(direct_sol.total_clicks, 0)
+        self.assertEqual(len(direct_sol.path), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

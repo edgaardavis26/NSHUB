@@ -1574,7 +1574,7 @@ class MacroToggleHUD:
             return "tp"
         if key in ("hunting_house", "eudemon_garden"):
             return "daily"
-        if key == "senior_tutor_weight":
+        if key in ("senior_tutor_weight", "senior_tutor_red_orb", "senior_tutor_pipe"):
             return "special"
         if key in ("rock_village", "blacksmith_trouble", "assassins_plot", "fierce_cats", "save_the_temple", "the_legendary_weapon"):
             return "grade_a"

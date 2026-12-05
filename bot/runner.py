@@ -52,6 +52,8 @@ from bot.village_popups import (
     estimate_village_canvas_bounds,
 )
 from bot.weight_minigame import WeightScaleSolver, is_weight_scale_screen
+from bot.red_orb_minigame import RedOrbSolver, is_red_orb_screen
+from bot.pipe_minigame import PipePuzzleSolver, is_pipe_puzzle_screen
 from bot.afk_guard import WindowsKeepAwake, build_overnight_digest
 from bot.autopilot import CareerAutopilot, DailyChainScheduler, FleetScheduler
 from bot.debug_bundle import export_debug_bundle as build_debug_zip_bundle
@@ -570,6 +572,8 @@ class BossMissionRunner:
         self.seal_solver = KekkaiSealSolver()
         self.target_solver = TargetMinigameSolver()
         self.weight_solver = WeightScaleSolver()
+        self.red_orb_solver = RedOrbSolver()
+        self.pipe_solver = PipePuzzleSolver()
         self._kekkai_signpost_attempts: int = 0
         self._kekkai_last_signpost_side: str | None = None
         self._kekkai_last_floor_seal_at: float = 0.0
@@ -792,6 +796,8 @@ class BossMissionRunner:
         self.seal_solver.reset()
         self.target_solver.reset()
         self.weight_solver.reset()
+        self.red_orb_solver.reset()
+        self.pipe_solver.reset()
         self._set_target_fast_capture(False)
         self._kekkai_signpost_attempts = 0
         self._kekkai_last_signpost_side = None
@@ -6837,14 +6843,131 @@ class BossMissionRunner:
         self.inputs.sleep(max(0.02, float(act.wait_seconds)))
         return StepOutcome(action=f"weight_{act.kind}")
 
+    def _handle_red_orb_minigame(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Pure-vision ultra-fast solver for 'Ujian Klik YinYang Merah' (ignores blue orbs 100%)."""
+        st_frame, st_ox, st_oy, _st_rect = self._slice_stage_frame(frame, ox, oy)
+        act = self.red_orb_solver.step(st_frame, now, offset_x=st_ox, offset_y=st_oy)
+        if act is None:
+            self._set_target_fast_capture(False)
+            return None
+
+        self._set_target_fast_capture(act.kind in ("click_orb", "wait_orb"))
+        self._step_minigame_active = True
+        self.unknown_since = None
+        self.left_main_menu = True
+        self.last_real_progress_at = now
+
+        if act.point is not None:
+            cx, cy = act.point
+            if act.kind == "click_orb":
+                if not self.dry_run:
+                    self.inputs.click(cx, cy)
+                now_c = self.clock()
+                self._consecutive_idle_steps = 0
+                self.last_activity_at = now_c
+                self.last_real_progress_at = now_c
+                self.last_discord_alert_at = 0.0
+                self.last_activity_desc = f"orb_{act.kind} ({act.description})"
+                self.last_nav_click_name = f"orb_{act.kind}"
+                self.last_nav_click_at = now_c
+                prefix = "[DRY-RUN] Akan klik" if self.dry_run else "Klik"
+                logger.info("%s orb_%s (%s) di (%d, %d)", prefix, act.kind, act.description, cx, cy)
+                if act.wait_seconds > 0.0:
+                    self.inputs.sleep(float(act.wait_seconds))
+                return StepOutcome(
+                    action=f"orb_{act.kind}",
+                    clicked_template=f"orb_{act.kind}",
+                    click_point=(cx, cy),
+                )
+
+            box = act.box or (cx - 40, cy - 16, 80, 32)
+            target = MatchResult(
+                name=f"orb_{act.kind}",
+                matched=True,
+                score=1.0,
+                box=(box[0] + st_ox, box[1] + st_oy, box[2], box[3]),
+                center=(cx, cy),
+                reason="red_orb_solver",
+            )
+            pt = self._perform_click(
+                target,
+                act.description or f"YinYang Merah ({act.kind})",
+                unhover=True,
+                allow_self_heal=False,
+            )
+            self.last_nav_click_name = f"orb_{act.kind}"
+            self.last_nav_click_at = self.clock()
+            self.inputs.sleep(max(0.02, float(act.wait_seconds)))
+            return StepOutcome(
+                action=f"orb_{act.kind}",
+                clicked_template=f"orb_{act.kind}",
+                click_point=pt,
+            )
+
+        self.inputs.sleep(max(0.015, float(act.wait_seconds)))
+        return StepOutcome(action=f"orb_{act.kind}")
+
+    def _handle_pipe_minigame(
+        self,
+        now: float,
+        frame: np.ndarray,
+        ox: int,
+        oy: int,
+    ) -> StepOutcome | None:
+        """Pure-vision solver for 'Ujian Sambung Ujung' (Pipe Puzzle Solver)."""
+        st_frame, st_ox, st_oy, _st_rect = self._slice_stage_frame(frame, ox, oy)
+        act = self.pipe_solver.step(st_frame, now, offset_x=st_ox, offset_y=st_oy)
+        if act is None:
+            return None
+
+        self._step_minigame_active = True
+        self.unknown_since = None
+        self.left_main_menu = True
+        self.last_real_progress_at = now
+        if act.point is not None:
+            cx, cy = act.point
+            box = act.box or (cx - 24, cy - 24, 48, 48)
+            target = MatchResult(
+                name=f"pipe_{act.kind}",
+                matched=True,
+                score=1.0,
+                box=(box[0] + st_ox, box[1] + st_oy, box[2], box[3]),
+                center=(cx, cy),
+                reason="pipe_puzzle_solver",
+            )
+            pt = self._perform_click(
+                target,
+                act.description or f"Sambung Ujung ({act.kind})",
+                unhover=(act.kind == "click_play"),
+                allow_self_heal=False,
+            )
+            self.last_nav_click_name = f"pipe_{act.kind}"
+            self.last_nav_click_at = self.clock()
+            self.inputs.sleep(max(0.02, float(act.wait_seconds)))
+            return StepOutcome(
+                action=f"pipe_{act.kind}",
+                clicked_template=f"pipe_{act.kind}",
+                click_point=pt,
+            )
+
+        self.inputs.sleep(max(0.02, float(act.wait_seconds)))
+        return StepOutcome(action=f"pipe_{act.kind}")
+
     def _is_active_minigame_or_kekkai_screen(self, frame: np.ndarray) -> bool:
-        """Return True if frame displays a card/recipe scroll minigame, Weight Scale, or Kekkai Seal puzzle/map."""
+        """Return True if frame displays a card/recipe scroll minigame, Exam solver, or Kekkai Seal puzzle/map."""
         frame_id = id(frame)
         if frame_id != self._step_frame_id:
             self._reset_step_caches(frame_id)
         if self._step_minigame_active is not None:
             return self._step_minigame_active
         st_frame, _st_ox, _st_oy, st_rect = self._slice_stage_frame(frame, 0, 0)
+        eff_mode = self._effective_mission_mode()
         active = bool(
             _detect_pair_grid_origin(st_frame, stage_rect=st_rect)[3]
             or detect_scroll_card_board(st_frame) is not None
@@ -6853,6 +6976,8 @@ class BossMissionRunner:
             or detect_kekkai_floor_seal(st_frame) is not None
             or is_kekkai_seals_hud_visible(st_frame)
             or is_weight_scale_screen(st_frame)
+            or (eff_mode == "senior_tutor_red_orb" and is_red_orb_screen(st_frame))
+            or (eff_mode == "senior_tutor_pipe" and is_pipe_puzzle_screen(st_frame))
         )
         self._step_minigame_active = active
         return active
@@ -7451,11 +7576,29 @@ class BossMissionRunner:
             if target_fast_out is not None:
                 return target_fast_out
 
-        # 0-weight-fast. Ultra-fast active Weight Scale loop (Senior Ninja Tutor Stage 1-1)
+        # 0-weight-fast. Ultra-fast active Weight Scale loop (Ujian Hitung Berat Senjata)
         if not self.in_battle and self.weight_solver.is_recently_active(now, window_seconds=8.0):
             weight_fast_out = self._handle_weight_minigame(now, frame, ox, oy)
             if weight_fast_out is not None:
                 return weight_fast_out
+
+        # 0-red-orb-fast. Ultra-fast active YinYang Merah loop (Ujian Klik YinYang Merah)
+        if not self.in_battle and (
+            self._effective_mission_mode() == "senior_tutor_red_orb"
+            and self.red_orb_solver.is_recently_active(now, window_seconds=8.0)
+        ):
+            orb_fast_out = self._handle_red_orb_minigame(now, frame, ox, oy)
+            if orb_fast_out is not None:
+                return orb_fast_out
+
+        # 0-pipe-fast. Ultra-fast active Pipe Puzzle loop (Ujian Sambung Ujung)
+        if not self.in_battle and (
+            self._effective_mission_mode() == "senior_tutor_pipe"
+            and self.pipe_solver.is_recently_active(now, window_seconds=8.0)
+        ):
+            pipe_fast_out = self._handle_pipe_minigame(now, frame, ox, oy)
+            if pipe_fast_out is not None:
+                return pipe_fast_out
 
         if not self.dry_run and (now - self._last_debug_frame_at) >= 12.0:
             self._last_debug_frame_at = now
@@ -7817,7 +7960,7 @@ class BossMissionRunner:
                 return map_fast_out
 
         # 1a. Auto-Recovery on prolonged stuck / repeat-click / ping-pong loop (runs only AFTER CAPTCHA/Defeat safety checks)
-        _minigame_exempt_prefixes = ("target_", "card_", "seal_", "weight_")
+        _minigame_exempt_prefixes = ("target_", "card_", "seal_", "weight_", "orb_", "pipe_")
         repeat_stuck = (
             not self.in_battle
             and self._repeat_click_name is not None
@@ -8048,14 +8191,19 @@ class BossMissionRunner:
             if story_outcome is not None:
                 return story_outcome
 
-        # 1e-weight. Pure-vision Senior Ninja Tutor Stage 1-1 ('Weight' Scale) — auto-active in any mode
-        if not self.in_battle:
+        # 1e-weight. Pure-vision Ujian Hitung Berat Senjata — auto-active except when dedicated Red Orb / Pipe exam mode is selected
+        if not self.in_battle and self._effective_mission_mode() not in ("senior_tutor_red_orb", "senior_tutor_pipe"):
             weight_outcome = self._handle_weight_minigame(now, frame, ox, oy)
             if weight_outcome is not None:
                 return weight_outcome
 
         # 1e. Pure-vision card minigames (e.g. TP Training msn170..msn174)
-        if not self.in_battle and self._effective_mission_mode() not in GRADE_A_MISSION_MODES:
+        if not self.in_battle and self._effective_mission_mode() not in (
+            *GRADE_A_MISSION_MODES,
+            "senior_tutor_weight",
+            "senior_tutor_red_orb",
+            "senior_tutor_pipe",
+        ):
             card_outcome = self._handle_card_minigame(now, frame, ox, oy)
             if card_outcome is not None:
                 return card_outcome
@@ -8357,18 +8505,24 @@ class BossMissionRunner:
                 walk_out = self._handle_generic_forest_walk(now, frame, ox, oy)
                 if walk_out is not None:
                     return walk_out
-        elif self._effective_mission_mode() == "senior_tutor_weight":
+        elif self._effective_mission_mode() in ("senior_tutor_weight", "senior_tutor_red_orb", "senior_tutor_pipe"):
+            eff_exam_mode = self._effective_mission_mode()
             char_grid_outcome = self._handle_character_select_grid(now, frame, ox, oy)
             if char_grid_outcome is not None:
                 return char_grid_outcome
 
-            weight_out = self._handle_weight_minigame(now, frame, ox, oy)
-            if weight_out is not None:
-                return weight_out
+            if eff_exam_mode == "senior_tutor_weight":
+                exam_out = self._handle_weight_minigame(now, frame, ox, oy)
+            elif eff_exam_mode == "senior_tutor_red_orb":
+                exam_out = self._handle_red_orb_minigame(now, frame, ox, oy)
+            else:
+                exam_out = self._handle_pipe_minigame(now, frame, ox, oy)
+            if exam_out is not None:
+                return exam_out
 
             for nav_name, desc, action_label, debounce_sec in (
-                ("btn_weight_play", "tombol merah 'Play' intro Weight Scale", "click_weight_play", 0.75),
-                ("btn_exam_stage_start", "tombol hijau 'Start' Road to Ninja Tutor Stage 1-1", "click_exam_start", 0.75),
+                ("btn_weight_play", "tombol merah 'Play' intro Ujian Special Tutor", "click_weight_play", 0.75),
+                ("btn_exam_stage_start", "tombol hijau 'Start' Road to Ninja Tutor", "click_exam_start", 0.75),
                 ("btn_exam_senior_tutor", "ikon 'Senior Ninja Tutor' di banner Take the exam now!", "click_exam_banner", 0.85),
                 ("btn_char_play", "tombol Play masuk desa (pilih karakter)", "click_char_play", 0.50),
             ):
