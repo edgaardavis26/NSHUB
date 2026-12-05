@@ -13082,6 +13082,31 @@ class V21UpgradeTests(unittest.TestCase):
             self.assertFalse(any(len(c) >= 2 and c[1] == "pull" for c in seen_cmds))
             self.assertTrue(any(len(c) >= 2 and c[1] == "push" for c in seen_cmds))
 
+    def test_bundled_turkey_and_christmas_minigames_auto_load_without_custom_missions_json(self) -> None:
+        from bot.custom_missions import load_custom_missions
+
+        # 1) Empty directory with neither custom_missions.json nor data/learned_missions.json -> []
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertEqual(load_custom_missions(root), [])
+
+            # 2) Copy ONLY data/learned_missions.json (like a fresh GitHub clone/update without custom_missions.json)
+            repo_learned = Path(__file__).resolve().parent.parent / "data" / "learned_missions.json"
+            (root / "data").mkdir(parents=True, exist_ok=True)
+            (root / "data" / "learned_missions.json").write_text(
+                repo_learned.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            loaded = load_custom_missions(root)
+            keys = {m.key for m in loaded}
+            self.assertIn("custom_event_turkey_minigame", keys)
+            self.assertIn("custom_event_natal_minigame", keys)
+            self.assertIn("custom_event_natal_normal", keys)
+            self.assertIn("custom_event_natal_medium", keys)
+            self.assertIn("custom_event_natal_mystery", keys)
+            for m in loaded:
+                self.assertEqual(m.category, "event")
+
 
 if __name__ == "__main__":
     unittest.main()
