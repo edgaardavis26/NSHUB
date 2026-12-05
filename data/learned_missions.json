@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-02 14:55:31",
+  "updated_at": "2026-12-03 20:50:43",
   "profiles": {
     "custom_event_natal_bos_medium": {
       "mission_mode": "custom_event_natal_bos_medium",
@@ -701,6 +701,229 @@
       ],
       "clicks_recorded": 62,
       "updated_at": "2026-12-02 08:53:19"
+    },
+    "custom_save_the_temple": {
+      "mission_mode": "custom_save_the_temple",
+      "label": "[Belajar] SAVE THE TEMPLE",
+      "archetype": "kekkai_seal",
+      "has_battle": true,
+      "has_forest_walk": true,
+      "has_cutscene": true,
+      "detected_minigame": "kekkai_seal",
+      "walk_hotspots": [
+        [
+          0.6052,
+          0.4374
+        ],
+        [
+          0.9146,
+          0.466
+        ],
+        [
+          0.9125,
+          0.4636
+        ],
+        [
+          0.9135,
+          0.4636
+        ]
+      ],
+      "playbook_steps": [
+        {
+          "step_idx": 1,
+          "scene_id": "village#a9298d",
+          "dhash": "a9698d4c9e2b1ac1e9e1ae99",
+          "scene_type": "village",
+          "fx": 205,
+          "fy": 621,
+          "xf": 0.1594,
+          "yf": 0.3814,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_001.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 2,
+          "scene_id": "mission_room#ab6a48",
+          "dhash": "ab6a480d52d0af0dd81dad92",
+          "scene_type": "mission_room",
+          "fx": 736,
+          "fy": 647,
+          "xf": 0.7125,
+          "yf": 0.4124,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_002.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 3,
+          "scene_id": "mission_room#ab6a66",
+          "dhash": "ab6a6606a37aa7adca1dadd2",
+          "scene_type": "mission_room",
+          "fx": 936,
+          "fy": 792,
+          "xf": 0.9208,
+          "yf": 0.5852,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_003.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 4,
+          "scene_id": "event_menu#ab6a66",
+          "dhash": "ab6a6607a24aa6adca1dadd2",
+          "scene_type": "event_menu",
+          "fx": 936,
+          "fy": 792,
+          "xf": 0.9208,
+          "yf": 0.5852,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_004.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 7,
+          "scene_id": "event_menu#ab6a66",
+          "dhash": "ab6a6607a26aa6adca1dadd2",
+          "scene_type": "event_menu",
+          "fx": 762,
+          "fy": 713,
+          "xf": 0.7396,
+          "yf": 0.4911,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_007.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 8,
+          "scene_id": "event_menu#ab6a66",
+          "dhash": "ab6a6606827ca74dca1dadd2",
+          "scene_type": "event_menu",
+          "fx": 919,
+          "fy": 792,
+          "xf": 0.9031,
+          "yf": 0.5852,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_008.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 9,
+          "scene_id": "cutscene#ab44c0",
+          "dhash": "ab44c01732631c3003e1ae99",
+          "scene_type": "cutscene",
+          "fx": 634,
+          "fy": 743,
+          "xf": 0.6062,
+          "yf": 0.5268,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_009.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 13,
+          "scene_id": "map_walk#ab682e",
+          "dhash": "ab682e42c42c2000e7e1ae99",
+          "scene_type": "map_walk",
+          "fx": 633,
+          "fy": 668,
+          "xf": 0.6052,
+          "yf": 0.4374,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_013.png",
+          "is_walk": true
+        },
+        {
+          "step_idx": 18,
+          "scene_id": "victory#a36b22",
+          "dhash": "a36b22310751f501b7e1ae99",
+          "scene_type": "victory",
+          "fx": 657,
+          "fy": 793,
+          "xf": 0.6302,
+          "yf": 0.5864,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_018.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 19,
+          "scene_id": "victory#a36b22",
+          "dhash": "a36b22310751f501b7e1ae99",
+          "scene_type": "victory",
+          "fx": 890,
+          "fy": 686,
+          "xf": 0.8729,
+          "yf": 0.4589,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_019.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 20,
+          "scene_id": "map_walk#ab682e",
+          "dhash": "ab682e30c10c2000e7e1ae99",
+          "scene_type": "map_walk",
+          "fx": 930,
+          "fy": 692,
+          "xf": 0.9146,
+          "yf": 0.466,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_020.png",
+          "is_walk": true
+        },
+        {
+          "step_idx": 39,
+          "scene_id": "victory#a36b22",
+          "dhash": "8b6b23b11f55f501b7e1ae99",
+          "scene_type": "victory",
+          "fx": 663,
+          "fy": 793,
+          "xf": 0.6365,
+          "yf": 0.5864,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_039.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 45,
+          "scene_id": "event_menu#ab49a3",
+          "dhash": "ab49a3e00ea0fa0075e3ae99",
+          "scene_type": "event_menu",
+          "fx": 630,
+          "fy": 732,
+          "xf": 0.6021,
+          "yf": 0.5137,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_045.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 46,
+          "scene_id": "event_menu#ab4000",
+          "dhash": "ab4000000363000003e1ae99",
+          "scene_type": "event_menu",
+          "fx": 578,
+          "fy": 684,
+          "xf": 0.5479,
+          "yf": 0.4565,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_046.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 47,
+          "scene_id": "cutscene#ab44c0",
+          "dhash": "ab44c01632631c3003e1ae99",
+          "scene_type": "cutscene",
+          "fx": 577,
+          "fy": 684,
+          "xf": 0.5469,
+          "yf": 0.4565,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_047.png",
+          "is_walk": false
+        },
+        {
+          "step_idx": 48,
+          "scene_id": "victory#ab445c",
+          "dhash": "ab445c171265455957e1ae99",
+          "scene_type": "victory",
+          "fx": 915,
+          "fy": 726,
+          "xf": 0.899,
+          "yf": 0.5066,
+          "patch_file": "data/learned_patches/custom_save_the_temple_step_048.png",
+          "is_walk": false
+        }
+      ],
+      "clicks_recorded": 50,
+      "updated_at": "2026-12-03 20:50:43"
     },
     "fierce_cats": {
       "mission_mode": "fierce_cats",

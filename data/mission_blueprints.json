@@ -665,6 +665,16 @@
       ],
       "notes": "Mini-game Kartu (Auto-Solver Pure Vision)"
     },
+    "msn2": {
+      "msn_id": "msn2",
+      "kind": "direct_battle",
+      "has_walk_area": false,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [],
+      "notes": "Dialog langsung battle"
+    },
     "msn214": {
       "msn_id": "msn214",
       "kind": "walk_battle",
@@ -749,6 +759,135 @@
       "auto_playable": true,
       "click_targets": [],
       "named_objects": [],
+      "notes": "Map jalan + battle"
+    },
+    "msn218": {
+      "msn_id": "msn218",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [],
+      "notes": "Map jalan + battle"
+    },
+    "msn219": {
+      "msn_id": "msn219",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "walkAreaMc",
+          "x": -71.8,
+          "y": 119.0
+        },
+        {
+          "name": "exitMc",
+          "x": -22.8,
+          "y": 139.1
+        },
+        {
+          "name": "walkAreaMc",
+          "x": -90.0,
+          "y": 112.0
+        }
+      ],
+      "named_objects": [
+        "link_1",
+        "blockAreaMc",
+        "linkAreaMc",
+        "walkAreaMc",
+        "exitMc",
+        "goMc"
+      ],
+      "notes": "Map jalan + battle"
+    },
+    "msn220": {
+      "msn_id": "msn220",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "walkAreaMc",
+          "x": -71.8,
+          "y": 119.0
+        },
+        {
+          "name": "exitMc",
+          "x": -22.8,
+          "y": 139.1
+        },
+        {
+          "name": "walkAreaMc",
+          "x": -90.0,
+          "y": 112.0
+        }
+      ],
+      "named_objects": [
+        "link_1",
+        "blockAreaMc",
+        "linkAreaMc",
+        "walkAreaMc",
+        "exitMc",
+        "goMc"
+      ],
+      "notes": "Map jalan + battle"
+    },
+    "msn221": {
+      "msn_id": "msn221",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [],
+      "notes": "Map jalan + battle"
+    },
+    "msn222": {
+      "msn_id": "msn222",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [],
+      "notes": "Map jalan + battle"
+    },
+    "msn223": {
+      "msn_id": "msn223",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "walkAreaMc",
+          "x": -71.8,
+          "y": 119.0
+        },
+        {
+          "name": "exitMc",
+          "x": -22.8,
+          "y": 139.1
+        },
+        {
+          "name": "walkAreaMc",
+          "x": -90.0,
+          "y": 112.0
+        }
+      ],
+      "named_objects": [
+        "link_1",
+        "blockAreaMc",
+        "linkAreaMc",
+        "walkAreaMc",
+        "exitMc",
+        "goMc"
+      ],
       "notes": "Map jalan + battle"
     },
     "msn224": {
@@ -866,6 +1005,418 @@
       "click_targets": [],
       "named_objects": [],
       "notes": "Map jalan + battle"
+    },
+    "msn259": {
+      "msn_id": "msn259",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": false,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "walkAreaMc",
+          "x": -15.1,
+          "y": 192.8
+        },
+        {
+          "name": "npcMc",
+          "x": 2.0,
+          "y": -90.0
+        },
+        {
+          "name": "walkAreaMc",
+          "x": -16.7,
+          "y": 238.3
+        },
+        {
+          "name": "exitMc",
+          "x": -26.6,
+          "y": 105.3
+        },
+        {
+          "name": "npcMc",
+          "x": 0.0,
+          "y": -95.0
+        },
+        {
+          "name": "walkAreaMc",
+          "x": -13.1,
+          "y": 216.9
+        }
+      ],
+      "named_objects": [
+        "right_upper_arm",
+        "right_lower_arm",
+        "upper_body",
+        "head",
+        "left_upper_arm",
+        "left_lower_arm",
+        "link_2",
+        "hit3",
+        "blockAreaMc",
+        "linkAreaMc",
+        "npcMc",
+        "walkAreaMc",
+        "link_1",
+        "hit2",
+        "goMc",
+        "hit1",
+        "exitMc"
+      ],
+      "notes": "Map jalan + battle"
+    },
+    "msn260": {
+      "msn_id": "msn260",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": false,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "walkAreaMc",
+          "x": -15.1,
+          "y": 192.8
+        },
+        {
+          "name": "npcMc",
+          "x": 2.0,
+          "y": -90.0
+        },
+        {
+          "name": "walkAreaMc",
+          "x": -16.7,
+          "y": 238.3
+        },
+        {
+          "name": "exitMc",
+          "x": -26.6,
+          "y": 105.3
+        },
+        {
+          "name": "npcMc",
+          "x": 0.0,
+          "y": 82.0
+        },
+        {
+          "name": "walkAreaMc",
+          "x": -15.1,
+          "y": 177.9
+        }
+      ],
+      "named_objects": [
+        "link_2",
+        "hit3",
+        "blockAreaMc",
+        "linkAreaMc",
+        "npcMc",
+        "walkAreaMc",
+        "link_1",
+        "hit2",
+        "goMc",
+        "hit1",
+        "exitMc"
+      ],
+      "notes": "Map jalan + battle"
+    },
+    "msn261": {
+      "msn_id": "msn261",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": false,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "walkAreaMc",
+          "x": -15.1,
+          "y": 192.8
+        },
+        {
+          "name": "npcMc",
+          "x": 2.0,
+          "y": -90.0
+        },
+        {
+          "name": "walkAreaMc",
+          "x": -16.7,
+          "y": 238.3
+        },
+        {
+          "name": "exitMc",
+          "x": -26.6,
+          "y": 105.3
+        },
+        {
+          "name": "npcMc",
+          "x": 0.0,
+          "y": 82.0
+        },
+        {
+          "name": "walkAreaMc",
+          "x": -15.1,
+          "y": 177.9
+        }
+      ],
+      "named_objects": [
+        "right_upper_arm",
+        "right_lower_arm",
+        "upper_body",
+        "head",
+        "left_upper_arm",
+        "left_lower_arm",
+        "link_2",
+        "hit3",
+        "blockAreaMc",
+        "linkAreaMc",
+        "npcMc",
+        "walkAreaMc",
+        "link_1",
+        "hit2",
+        "goMc",
+        "hit1",
+        "exitMc"
+      ],
+      "notes": "Map jalan + battle"
+    },
+    "msn262": {
+      "msn_id": "msn262",
+      "kind": "walk_battle",
+      "has_walk_area": true,
+      "has_dialogue": false,
+      "auto_playable": true,
+      "click_targets": [
+        {
+          "name": "walkAreaMc",
+          "x": -15.1,
+          "y": 192.8
+        },
+        {
+          "name": "npcMc",
+          "x": 2.0,
+          "y": -90.0
+        },
+        {
+          "name": "walkAreaMc",
+          "x": -16.7,
+          "y": 238.3
+        },
+        {
+          "name": "exitMc",
+          "x": -26.6,
+          "y": 105.3
+        },
+        {
+          "name": "npcMc",
+          "x": 0.0,
+          "y": 82.0
+        },
+        {
+          "name": "walkAreaMc",
+          "x": -15.1,
+          "y": 177.9
+        }
+      ],
+      "named_objects": [
+        "right_upper_arm",
+        "right_lower_arm",
+        "upper_body",
+        "head",
+        "left_upper_arm",
+        "left_lower_arm",
+        "link_2",
+        "hit3",
+        "blockAreaMc",
+        "linkAreaMc",
+        "npcMc",
+        "walkAreaMc",
+        "link_1",
+        "hit2",
+        "goMc",
+        "hit1",
+        "exitMc"
+      ],
+      "notes": "Map jalan + battle"
+    },
+    "msn266": {
+      "msn_id": "msn266",
+      "kind": "minigame_quiz",
+      "has_walk_area": false,
+      "has_dialogue": true,
+      "auto_playable": false,
+      "click_targets": [],
+      "named_objects": [
+        "right_upper_arm",
+        "right_lower_arm",
+        "upper_body",
+        "head",
+        "left_upper_arm",
+        "left_lower_arm",
+        "mc_heart_0",
+        "mc_heart_1",
+        "mc_heart_2",
+        "mc_heart_4",
+        "mc_heart_3",
+        "mc_heart_5",
+        "flashMC",
+        "timeDelayTxt",
+        "costTxt",
+        "txt",
+        "clickMask",
+        "glowAni",
+        "confirmBtn_1",
+        "confirmBtn_0",
+        "comboTxt",
+        "comboMC",
+        "icon",
+        "left_libra_5",
+        "left_libra_3",
+        "left_libra_4",
+        "left_libra_1",
+        "left_libra_0",
+        "left_libra_2",
+        "right_libra_5",
+        "right_libra_3",
+        "right_libra_4"
+      ],
+      "notes": "Mini-game / Quiz (butuh input manual)"
+    },
+    "msn267": {
+      "msn_id": "msn267",
+      "kind": "minigame_quiz",
+      "has_walk_area": false,
+      "has_dialogue": true,
+      "auto_playable": false,
+      "click_targets": [],
+      "named_objects": [
+        "skin_color",
+        "hair_color_1",
+        "hair_color_2",
+        "mc_heart_0",
+        "mc_heart_1",
+        "mc_heart_2",
+        "mc_heart_4",
+        "mc_heart_3",
+        "mc_heart_5",
+        "flashMC",
+        "costTxt",
+        "txt",
+        "clickMask",
+        "glowAni",
+        "confirmBtn_1",
+        "confirmBtn_0",
+        "confirmBtn_2",
+        "comboTxt",
+        "comboMC",
+        "WIND",
+        "exampleTxt",
+        "rememberTxt",
+        "btnGo",
+        "btnLeft",
+        "btnRight",
+        "guessTxt",
+        "watchTxt",
+        "icon_cover",
+        "replayTxt2",
+        "replayTxt1",
+        "extratimeTxt",
+        "extralifeTxt"
+      ],
+      "notes": "Mini-game / Quiz (butuh input manual)"
+    },
+    "msn268": {
+      "msn_id": "msn268",
+      "kind": "minigame_quiz",
+      "has_walk_area": false,
+      "has_dialogue": true,
+      "auto_playable": false,
+      "click_targets": [],
+      "named_objects": [
+        "right_upper_arm",
+        "right_lower_arm",
+        "upper_body",
+        "head",
+        "left_upper_arm",
+        "left_lower_arm",
+        "mc_heart_0",
+        "mc_heart_4",
+        "mc_heart_5",
+        "mc_heart_1",
+        "mc_heart_2",
+        "mc_heart_3",
+        "flashMC",
+        "costTxt",
+        "txt",
+        "clickMask",
+        "glowAni",
+        "confirmBtn_0",
+        "confirmBtn_1",
+        "gg",
+        "itemhitArea",
+        "WIND",
+        "curTargetTxt",
+        "btnGo",
+        "btnLeft",
+        "btnRight",
+        "instructionTxt",
+        "totalKunaiTxt",
+        "needTxt",
+        "watchMc",
+        "replayTxt1",
+        "extraKunaiTxt"
+      ],
+      "notes": "Mini-game / Quiz (butuh input manual)"
+    },
+    "msn270": {
+      "msn_id": "msn270",
+      "kind": "direct_battle",
+      "has_walk_area": false,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [
+        "CP_animation",
+        "txt",
+        "clickMask",
+        "WIND",
+        "curTargetTxt",
+        "watchMc",
+        "timer",
+        "btnGo",
+        "btnLeft",
+        "btnRight",
+        "totalKunaiTxt",
+        "needTxt",
+        "costTxt",
+        "replayTxt1",
+        "sectxt",
+        "timetxt",
+        "btn",
+        "btnFail",
+        "timeDelayTxt",
+        "glowAni",
+        "confirmBtn",
+        "myTokenTxt",
+        "timeTxt2",
+        "btnPay",
+        "helpTxt",
+        "requireTxt",
+        "confirmTxt",
+        "timeReqTxt",
+        "btnClose",
+        "titleTxt",
+        "lbl_timeCount2",
+        "failTxt"
+      ],
+      "notes": "Dialog langsung battle"
+    },
+    "msn274": {
+      "msn_id": "msn274",
+      "kind": "direct_battle",
+      "has_walk_area": false,
+      "has_dialogue": true,
+      "auto_playable": true,
+      "click_targets": [],
+      "named_objects": [],
+      "notes": "Dialog langsung battle"
     },
     "msn3": {
       "msn_id": "msn3",
