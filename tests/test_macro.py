@@ -13195,6 +13195,71 @@ class V21UpgradeTests(unittest.TestCase):
             )
             self.assertIsNone(eng._save_healed_template("btn_mission_room", pink_mr))
 
+    def test_handsign_minigame_4_rounds_never_triggers_pingpong_stuck_reload(self) -> None:
+        from dataclasses import replace
+
+        base_dir = Path(__file__).resolve().parent.parent
+        base_cfg = load_config(base_dir / "config.json")
+        tmpls = load_templates(base_cfg, base_dir)
+
+        class ReloadTrackingScreen:
+            def __init__(self) -> None:
+                self.reloaded = 0
+                self.frame = np.full((600, 960, 3), 40, dtype=np.uint8)
+
+            def grab(self, region: Any = None) -> tuple[np.ndarray, int, int]:
+                return self.frame, 0, 0
+
+            def reload_page(self, **kw: Any) -> bool:
+                self.reloaded += 1
+                return True
+
+            def close(self) -> None:
+                pass
+
+        scr = ReloadTrackingScreen()
+        clk = FakeClock()
+        clk.advance(200.0)
+        inp = FakeInputBackend(clk)
+        runner = BossMissionRunner(
+            replace(
+                base_cfg,
+                mission_mode="daily_tp_routine",
+                auto_recover_stuck_seconds=100.0,
+                auto_login_enabled=False,
+            ),
+            templates=tmpls,
+            screen=scr,
+            inputs=inp,
+            clock=clk,
+            dry_run=False,
+        )
+        # Simulate exact 4-round TP Hand-Sign Jutsu click sequence (12 clicks over 75s):
+        # R1 (Start + 2 cards), R2 (Start + 2 cards), R3 (Start + 4 cards), R4 (Start + card #1)
+        seq = [
+            (125.0, "card_click_start"),
+            (145.0, "card_click_card"),
+            (145.5, "card_click_card"),
+            (148.0, "card_click_start"),
+            (161.0, "card_click_card"),
+            (161.5, "card_click_card"),
+            (164.0, "card_click_start"),
+            (188.0, "card_click_card"),
+            (188.4, "card_click_card"),
+            (188.8, "card_click_card"),
+            (189.2, "card_click_card"),
+            (191.0, "card_click_start"),
+            (199.5, "card_click_card"),
+        ]
+        runner._recent_click_history.clear()
+        for ts, nm in seq:
+            runner._recent_click_history.append((ts, nm))
+        runner.last_activity_at = 199.5
+        runner.last_real_progress_at = 199.5
+        out = runner.step()
+        self.assertNotEqual(out.action, "auto_recover_reload")
+        self.assertEqual(scr.reloaded, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

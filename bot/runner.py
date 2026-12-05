@@ -7817,11 +7817,12 @@ class BossMissionRunner:
                 return map_fast_out
 
         # 1a. Auto-Recovery on prolonged stuck / repeat-click / ping-pong loop (runs only AFTER CAPTCHA/Defeat safety checks)
+        _minigame_exempt_prefixes = ("target_", "card_", "seal_", "weight_")
         repeat_stuck = (
             not self.in_battle
             and self._repeat_click_name is not None
             and self._repeat_click_name != "banner_click_continue"
-            and not str(self._repeat_click_name).startswith("target_")
+            and not str(self._repeat_click_name).startswith(_minigame_exempt_prefixes)
             and self._repeat_click_count >= 20
             and (now - self._repeat_click_since) >= min(45.0, self.config.auto_recover_stuck_seconds)
         )
@@ -7835,7 +7836,8 @@ class BossMissionRunner:
             non_story_recent = [
                 (ts, nm)
                 for ts, nm in self._recent_click_history
-                if nm != "banner_click_continue" and not str(nm).startswith("target_")
+                if nm != "banner_click_continue"
+                and not str(nm).startswith(_minigame_exempt_prefixes)
             ]
             if len(non_story_recent) >= 12:
                 uniq_names = sorted({nm for _, nm in non_story_recent})
