@@ -174,9 +174,18 @@ def configure_logging(verbose: bool = False) -> None:
     handlers: list[logging.Handler] = []
     if sys.stdout is not None:
         handlers.append(logging.StreamHandler(sys.stdout))
+    from logging.handlers import RotatingFileHandler
+
     log_dir = BASE_DIR / "debug"
     log_dir.mkdir(parents=True, exist_ok=True)
-    handlers.append(logging.FileHandler(log_dir / "macro.log", encoding="utf-8"))
+    handlers.append(
+        RotatingFileHandler(
+            log_dir / "macro.log",
+            maxBytes=3 * 1024 * 1024,
+            backupCount=2,
+            encoding="utf-8",
+        )
+    )
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(levelname)s] %(message)s",
@@ -1271,6 +1280,48 @@ def main(argv: list[str] | None = None) -> int:
 
     web_server_box: dict[str, Any] = {"server": None}
 
+    def _web_switch_mission(mode: str) -> bool:
+        try:
+            config.mission_mode = mode
+            config.mission_name = MISSION_MODE_LABELS.get(mode, mode)
+            r_obj = active_runner_box.get("runner")
+            if r_obj is not None:
+                r_obj.config.mission_mode = mode
+                r_obj.config.mission_name = config.mission_name
+                r_obj.progress.mission_mode = mode
+            save_config(config, config_path)
+            return True
+        except Exception:
+            return False
+
+    def _web_reload_tab() -> bool:
+        try:
+            r_obj = active_runner_box.get("runner")
+            if r_obj is not None and hasattr(r_obj.screen, "reload"):
+                return bool(r_obj.screen.reload())
+            if cdp_session is not None:
+                return bool(cdp_session.reload())
+        except Exception:
+            pass
+        return False
+
+    def _web_update_settings(payload: dict[str, object]) -> dict[str, object]:
+        updated: dict[str, object] = {}
+        for key in ("auto_sage_mode_enabled", "smart_finisher_enabled", "proactive_antilag_refresh"):
+            if key in payload and hasattr(config, key):
+                val = bool(payload[key])
+                setattr(config, key, val)
+                r_obj = active_runner_box.get("runner")
+                if r_obj is not None and hasattr(r_obj.config, key):
+                    setattr(r_obj.config, key, val)
+                updated[key] = val
+        if updated:
+            try:
+                save_config(config, config_path)
+            except Exception:
+                pass
+        return updated
+
     def _ensure_local_web_live_url() -> str | None:
         srv = web_server_box.get("server")
         if srv is not None:
@@ -1279,7 +1330,15 @@ def main(argv: list[str] | None = None) -> int:
             from bot.cloud_web import CloudWebServer
 
             port = int(args.web_port) if args.web_port is not None else 8081
-            srv = CloudWebServer(controller, config, host="127.0.0.1", port=port)
+            srv = CloudWebServer(
+                controller,
+                config,
+                host="0.0.0.0",
+                port=port,
+                on_switch_mission=_web_switch_mission,
+                on_reload_tab=_web_reload_tab,
+                on_update_settings=_web_update_settings,
+            )
             srv.start()
             web_server_box["server"] = srv
             fr = _capture_live_view_frame()
@@ -1368,7 +1427,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.web_port is not None:
         from bot.cloud_web import CloudWebServer
 
-        web_server = CloudWebServer(controller, config, host="127.0.0.1", port=args.web_port)
+        web_server = CloudWebServer(
+            controller,
+            config,
+            host="0.0.0.0",
+            port=args.web_port,
+            on_switch_mission=_web_switch_mission,
+            on_reload_tab=_web_reload_tab,
+            on_update_settings=_web_update_settings,
+        )
         web_server.start()
         web_server_box["server"] = web_server
         if use_cdp and cdp_session is not None:

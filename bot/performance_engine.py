@@ -152,6 +152,16 @@ class PerformanceWatchdog:
             return True, f"Proactive Anti-Lag: durasi misi melambat +{slow_pct:.0f}% ({slow_streak}x berturut-turut vs baseline {base:.1f}d)"
         if z_score >= 2.2 and slow_pct >= 22.0 and slow_streak >= 2:
             return True, f"Proactive Anti-Lag: anomali lag browser (z={z_score:.1f}, +{slow_pct:.0f}%)"
+        # Rolling 3-run average slowdown guard (>30% slower than baseline even without high capture ms)
+        if len(hist) >= 6:
+            recent3 = list(hist)[-3:]
+            recent3_avg = sum(recent3) / 3.0
+            if recent3_avg >= base * 1.30 and (recent3_avg - base) >= 12.0:
+                pct3 = ((recent3_avg - base) / max(1.0, base)) * 100.0
+                return True, (
+                    f"Proactive Anti-Lag: rata-rata 3 run terakhir melambat +{pct3:.0f}% "
+                    f"({recent3_avg:.1f}d vs baseline {base:.1f}d) -> reload bersih di sela misi"
+                )
         return False, ""
 
     def mark_refreshed(self, now: float | None = None) -> None:

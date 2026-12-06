@@ -21,7 +21,7 @@ from PIL import Image, ImageDraw, ImageFont
 from bot.vision import LoadedTemplate, MatchResult, TemplateMatcher
 
 # Exact verified Ninja Saga XP-to-next-level anchors:
-# Lv44->45: 178,850 | Lv45->46: 197,801 | Lv46->47: 218,657 | Lv47->48: 241,587 | Lv54->55: 479,982 | Lv80->81: 5,437,326
+# Lv44->45: 178,850 | Lv45->46: 197,801 | Lv46->47: 218,657 | Lv47->48: 241,587 | Lv54->55: 479,982 | Lv80->81: 5,437,326 | Lv84->85: 7,807,145
 KNOWN_LEVEL_XP: dict[int, int] = {
     44: 178850,
     45: 197801,
@@ -30,11 +30,12 @@ KNOWN_LEVEL_XP: dict[int, int] = {
     54: 479982,
     55: 528656,
     80: 5437326,
+    84: 7807145,
 }
 
-# Quadratic log-XP fit anchored from Lv44 through Lv80 (exact at verified levels, <1% across Lv40..100)
-_FIT_LV = np.array([44.0, 45.0, 47.0, 54.0, 80.0], dtype=np.float64)
-_FIT_LOG_XP = np.log(np.array([178850.0, 197801.0, 241587.0, 479982.0, 5437326.0], dtype=np.float64))
+# Quadratic log-XP fit anchored from Lv44 through Lv84 (exact at verified levels, <1% across Lv40..100)
+_FIT_LV = np.array([44.0, 45.0, 47.0, 54.0, 80.0, 84.0], dtype=np.float64)
+_FIT_LOG_XP = np.log(np.array([178850.0, 197801.0, 241587.0, 479982.0, 5437326.0, 7807145.0], dtype=np.float64))
 _LOG_XP_POLY = np.polyfit(_FIT_LV, _FIT_LOG_XP, 2)
 
 DEFAULT_MISSION_XP: dict[str, int] = {
@@ -1138,7 +1139,9 @@ class MissionProgressTracker:
         xp_gain = int(def_xp)
         if self.xp_gains:
             latest_delta = int(self.xp_gains[-1])
-            if def_xp <= 0 or (int(def_xp * 0.5) <= latest_delta <= int(def_xp * 2.5)):
+            if def_xp > 0 and (int(def_xp * 0.5) <= latest_delta <= int(def_xp * 2.5)):
+                xp_gain = latest_delta
+            elif def_xp <= 0 and (duration_seconds is None or duration_seconds >= 12.0) and 500 <= latest_delta <= 35000:
                 xp_gain = latest_delta
         gold_gain = int(def_gold)
         self.total_xp_gained += max(0, int(xp_gain))
@@ -1185,11 +1188,10 @@ class MissionProgressTracker:
         last_dur = self.run_durations[-1] if self.run_durations else None
         avg_dur = (sum(self.run_durations) / len(self.run_durations)) if self.run_durations else None
         def_xp, def_gold = resolve_default_mission_rewards(self.mission_mode, self._base_dir)
-        valid_gains = (
-            [g for g in self.xp_gains if def_xp <= 0 or (int(def_xp * 0.5) <= g <= int(def_xp * 2.5))]
-            if self.xp_gains
-            else []
-        )
+        if def_xp > 0:
+            valid_gains = [g for g in self.xp_gains if int(def_xp * 0.5) <= g <= int(def_xp * 2.5)]
+        else:
+            valid_gains = [g for g in self.xp_gains if 500 <= g <= 35000]
         avg_xp = (
             (sum(valid_gains) / len(valid_gains))
             if valid_gains
@@ -1201,8 +1203,12 @@ class MissionProgressTracker:
         xp_per_hr: float | None = None
         gold_per_hr: float | None = None
         if avg_dur is not None and avg_dur > 0:
-            xp_per_hr = (avg_xp / avg_dur) * 3600.0
-            xp_per_min = (avg_xp / avg_dur) * 60.0
+            raw_xph = (avg_xp / avg_dur) * 3600.0
+            # Guard against bogus XP/hr spikes (e.g. 29M XP/hr on 7s TP popup close)
+            if def_xp <= 0 and raw_xph > 3_000_000.0:
+                raw_xph = 0.0
+            xp_per_hr = raw_xph
+            xp_per_min = raw_xph / 60.0
             gold_per_hr = (avg_gold / avg_dur) * 3600.0
         elif self.total_xp_gained > 0 and elapsed >= 5.0:
             xp_per_hr = (self.total_xp_gained / elapsed) * 3600.0

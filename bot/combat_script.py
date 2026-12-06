@@ -25,6 +25,8 @@ class CombatCondition:
     cp_above: float | None = None
     hp_below: float | None = None
     hp_above: float | None = None
+    sp_below: float | None = None
+    sp_above: float | None = None
     enemy_hp_below: float | None = None
     enemy_hp_above: float | None = None
     when_restriction: bool = False
@@ -45,6 +47,8 @@ class CombatCondition:
                 self.cp_above is not None,
                 self.hp_below is not None,
                 self.hp_above is not None,
+                self.sp_below is not None,
+                self.sp_above is not None,
                 self.enemy_hp_below is not None,
                 self.enemy_hp_above is not None,
                 self.when_restriction,
@@ -146,6 +150,23 @@ DEFAULT_COMBAT_SCRIPT_TEXTS: dict[str, str] = {
 ## Fallback
 - Kalau semua cooldown, attack biasa
 """,
+    "Senior Tutor Sage Burst.md": """# Senior Tutor Sage Burst (Lv 80+ SP & Senjutsu)
+# Aktifkan Sage Mode otomatis saat SP penuh di Combat 3, sisanya hemat CP
+
+- Jangan pakai charge
+- Jika kena restriction, attack biasa
+
+## Combat 1 dan 2
+- Attack biasa
+
+## Combat 3
+- Jika SP penuh, pakai sage mode lalu senjutsu 1-4
+- Gunakan slot 1-4 secara berurutan
+- Sisanya pakai slot 5-8
+
+## Fallback
+- Kalau semua cooldown, attack biasa
+""",
 }
 
 ENEMY_LABELS: dict[str, str] = {
@@ -209,6 +230,8 @@ _ACTION_TOKEN_RE = re.compile(
     r"|kanan\s+ke\s+kiri"
     r"|(?:semua\s+talent|talent\s*(?:1\s*(?:-|–|sampai|hingga|s/?d\.?|to)\s*[38]|mana\s*saja|bebas|apa\s*saja|tersedia|apapun)|(?:pakai|gunakan)\s+talent(?!\s*[1-8]\b))"
     r"|(?:semua\s+skill|\bauto(?:\s*skill)?\b)"
+    r"|\b(?:sage\s*mode|senjutsu(?:\s*(?:1\s*(?:-|–|s/?d\.?|sampai|hingga|to)\s*4|semua|apa\s*saja))?)\b(?!\s*[1-4]\b)"
+    r"|\bsenjutsu\s*([1-4])\b"
     r"|\bhell\s*fire(?:\s*(?:iii|3))?\b"
     r"|\b(?:talent|tl|t)\s*([1-8])\b"
     r"|\b(?:slot|jutsu|skill|s|b)\s*([1-8])\b"
@@ -248,9 +271,13 @@ def _normalize_single_match_token(m: re.Match[str], random_hint: bool) -> str:
             return f"B_RANGE:{lo}:{hi}:ANY" if random_hint else f"B_RANGE:{lo}:{hi}:LR"
         return f"B_RANGE:{hi}:{lo}:ANY" if random_hint else f"B_RANGE:{hi}:{lo}:RL"
     if m.group(3):
-        return f"T{m.group(3)}"
+        return f"SENJUTSU_{m.group(3)}"
     if m.group(4):
-        return f"B{m.group(4)}"
+        return f"T{m.group(4)}"
+    if m.group(5):
+        return f"B{m.group(5)}"
+    if "sage" in full or "senjutsu" in full:
+        return "SENJUTSU_ANY"
     if re.search(r"hell\s*fire", full):
         return "B4"
     if "kanan ke kiri" in full:
@@ -346,6 +373,8 @@ def _parse_condition_and_strip(
     cp_above: float | None = None
     hp_below: float | None = None
     hp_above: float | None = None
+    sp_below: float | None = None
+    sp_above: float | None = None
     enemy_hp_below: float | None = None
     enemy_hp_above: float | None = None
     when_restriction = False
@@ -505,6 +534,34 @@ def _parse_condition_and_strip(
 
     _sub_pattern(r"\b(?:hp|darah|nyawa)\s*(rendah|sekarat|kritis|low|tipis|penuh|full|tinggi)\b", _on_hp_word)
 
+    # SP (Senjutsu / Sage Mode) threshold
+    def _on_sp_cmp(m: re.Match[str]) -> str:
+        nonlocal sp_below, sp_above
+        op = m.group(1).lower()
+        ratio = _clamp_ratio_pct(m.group(2))
+        if any(k in op for k in ("bawah", "kurang", "below", "under", "<")):
+            sp_below = ratio
+        else:
+            sp_above = ratio
+        return " "
+
+    _sub_pattern(
+        r"\b(?:sp|sage\s*sp|senjutsu\s*sp)\s*(di\s*bawah|dibawah|kurang\s*dari|below|under|<=?|"
+        r"di\s*atas|diatas|lebih\s*dari|above|over|>=?)\s*(\d+(?:[.,]\d+)?)\s*%?",
+        _on_sp_cmp,
+    )
+
+    def _on_sp_word(m: re.Match[str]) -> str:
+        nonlocal sp_below, sp_above
+        w = m.group(1).lower()
+        if any(k in w for k in ("rendah", "habis", "low", "kosong", "sedikit")):
+            sp_below = 0.25
+        else:
+            sp_above = 0.90
+        return " "
+
+    _sub_pattern(r"\b(?:sp|sage\s*sp|senjutsu\s*sp)\s*(rendah|habis|low|kosong|sedikit|penuh|full|tinggi|siap|ready)\b", _on_sp_word)
+
     # Restriction
     if re.search(r"\b(?:restriction|tidak\s+bisa\s+(?:skill|jutsu)|kena\s+silent|terkena\s+restriction)\b", work, re.IGNORECASE):
         when_restriction = True
@@ -531,6 +588,8 @@ def _parse_condition_and_strip(
             cp_above is not None,
             hp_below is not None,
             hp_above is not None,
+            sp_below is not None,
+            sp_above is not None,
             enemy_hp_below is not None,
             enemy_hp_above is not None,
             when_restriction,
@@ -555,6 +614,8 @@ def _parse_condition_and_strip(
         cp_above=cp_above,
         hp_below=hp_below,
         hp_above=hp_above,
+        sp_below=sp_below,
+        sp_above=sp_above,
         enemy_hp_below=enemy_hp_below,
         enemy_hp_above=enemy_hp_above,
         when_restriction=when_restriction,
@@ -709,6 +770,7 @@ def _condition_matches(
     battle_number: int = 1,
     hp_ratio: float | None,
     cp_ratio: float | None,
+    sp_ratio: float | None = None,
     restriction_active: bool,
     active_enemies: frozenset[str] = frozenset(),
     enemy_hp_ratio: float | None = None,
@@ -742,6 +804,12 @@ def _condition_matches(
             return False
     if cond.hp_above is not None:
         if hp_ratio is None or hp_ratio < cond.hp_above:
+            return False
+    if cond.sp_below is not None:
+        if sp_ratio is None or sp_ratio >= cond.sp_below:
+            return False
+    if cond.sp_above is not None:
+        if sp_ratio is None or sp_ratio < cond.sp_above:
             return False
     if cond.enemy_hp_below is not None:
         if enemy_hp_ratio is None or enemy_hp_ratio >= cond.enemy_hp_below:
@@ -887,6 +955,7 @@ def evaluate_combat_script(
             battle_number=max(1, int(battle_number)),
             hp_ratio=hud.hp_ratio,
             cp_ratio=hud.cp_ratio,
+            sp_ratio=hud.sp_ratio,
             restriction_active=restriction_active,
             active_enemies=enemy_set,
             enemy_hp_ratio=enemy_hp_ratio,
@@ -970,6 +1039,10 @@ def _describe_condition(cond: CombatCondition) -> str:
         parts.append(f"HP < {int(round(cond.hp_below * 100))}%")
     if cond.hp_above is not None:
         parts.append(f"HP >= {int(round(cond.hp_above * 100))}%")
+    if cond.sp_below is not None:
+        parts.append(f"SP < {int(round(cond.sp_below * 100))}%")
+    if cond.sp_above is not None:
+        parts.append(f"SP >= {int(round(cond.sp_above * 100))}%")
     if cond.when_restriction:
         parts.append("Kena Restriction")
     if cond.battles:
@@ -1004,10 +1077,67 @@ _TOKEN_LABEL: dict[str, str] = {
     "B_ALL_RL": "Slot 8→1",
     "B_ANY": "Slot 1-8 (Acak)",
     "T_ANY": "Semua Talent (T1-T8)",
+    "SENJUTSU_1": "Senjutsu 1 (Sage)",
+    "SENJUTSU_2": "Senjutsu 2 (Sage)",
+    "SENJUTSU_3": "Senjutsu 3 (Sage)",
+    "SENJUTSU_4": "Senjutsu 4 (Sage)",
+    "SENJUTSU_ANY": "Sage Mode / Senjutsu 1-4",
     "AUTO": "Semua Talent + Slot 1-8",
     "attack": "Attack Biasa",
     "charge": "Charge",
 }
+
+SENJUTSU_SLOT_MAP: dict[str, str] = {
+    "SENJUTSU_1": "B3",
+    "SENJUTSU_2": "B4",
+    "SENJUTSU_3": "B5",
+    "SENJUTSU_4": "B6",
+}
+
+
+def script_requested_senjutsu_slots(
+    script: ParsedCombatScript | None,
+    *,
+    turn_number: int,
+    battle_number: int = 1,
+    hp_ratio: float | None = None,
+    cp_ratio: float | None = None,
+    sp_ratio: float | None = None,
+    restriction_active: bool = False,
+    active_enemies: Iterable[str] = (),
+    enemy_hp_ratio: float | None = None,
+) -> tuple[str, ...] | None:
+    """Return ordered Sage Mode bar slot IDs (`B3..B6`) if the highest-matching script rule requests Sage/Senjutsu."""
+    if script is None or not script.rules or restriction_active:
+        return None
+    enemy_set = frozenset(active_enemies)
+    ordered_rules = sorted(enumerate(script.rules), key=lambda pair: (pair[1].condition.fallback_rank, pair[0]))
+    for _idx, rule in ordered_rules:
+        if not _condition_matches(
+            rule.condition,
+            turn_number=max(1, int(turn_number)),
+            battle_number=max(1, int(battle_number)),
+            hp_ratio=hp_ratio,
+            cp_ratio=cp_ratio,
+            sp_ratio=sp_ratio,
+            restriction_active=restriction_active,
+            active_enemies=enemy_set,
+            enemy_hp_ratio=enemy_hp_ratio,
+        ):
+            continue
+        out: list[str] = []
+        for tok in rule.actions:
+            if tok == "SENJUTSU_ANY":
+                for sid in ("B3", "B4", "B5", "B6"):
+                    if sid not in out:
+                        out.append(sid)
+            elif tok in SENJUTSU_SLOT_MAP:
+                sid = SENJUTSU_SLOT_MAP[tok]
+                if sid not in out:
+                    out.append(sid)
+        if out:
+            return tuple(out)
+    return None
 
 
 def _format_token_label(tok: str) -> str:

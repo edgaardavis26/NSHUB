@@ -13834,6 +13834,242 @@ class V21UpgradeTests(unittest.TestCase):
         self.assertEqual(out_nudge.action, "click_story_continue")
         self.assertEqual(runner._story_nudge_count, 1)
 
+    def test_lv84_anti_spike_sage_mode_finisher_daily_chain_watchdog_and_pwa(self) -> None:
+        from dataclasses import replace
+        import json as _json
+        from unittest import mock
+        import urllib.request
+        from bot.cloud_web import CloudWebServer
+        from bot.combat_script import (
+            DEFAULT_COMBAT_SCRIPT_TEXTS,
+            parse_combat_script,
+            script_requested_senjutsu_slots,
+        )
+        from bot.combat_slots import BattleHudSnapshot, SlotState
+        from bot.self_learning import DetectedEnemyTarget
+        from bot.hotkeys import MacroController
+        from bot.performance_engine import PerformanceWatchdog
+        from bot.progress import (
+            HudStats,
+            MissionProgressTracker,
+            infer_level_from_max_xp,
+            xp_required_for_level,
+        )
+
+        # 1. Lv 84 anchor exact + anti-spike XP/hr guard on 0-XP TP routine
+        self.assertEqual(xp_required_for_level(84), 7807145)
+        self.assertEqual(infer_level_from_max_xp(7807145), 84)
+        self.assertIsNone(infer_level_from_max_xp(5286561))
+
+        clk = FakeClock()
+        tp_tracker = MissionProgressTracker(mission_mode="daily_tp_routine", clock=clk)
+        tp_tracker.update_hud_stats(HudStats(level=84, current_xp=5011484, max_xp=7807145))
+        tp_tracker.update_hud_stats(HudStats(level=84, current_xp=5200000, max_xp=7807145))
+        tp_tracker.record_mission_completed("daily_tp_routine", duration_seconds=7.0)
+        tp_snap = tp_tracker.snapshot()
+        self.assertEqual(tp_snap.xp_per_hour, 0.0)
+
+        # 2. Senior Tutor Sage Burst script parsing (SP condition + Senjutsu 1-4)
+        sage_script = parse_combat_script(
+            DEFAULT_COMBAT_SCRIPT_TEXTS["Senior Tutor Sage Burst.md"],
+            name="Senior Tutor Sage Burst.md",
+        )
+        self.assertIsNone(
+            script_requested_senjutsu_slots(sage_script, turn_number=1, battle_number=3, sp_ratio=0.40)
+        )
+        self.assertEqual(
+            script_requested_senjutsu_slots(sage_script, turn_number=1, battle_number=3, sp_ratio=1.0),
+            ("B3", "B4", "B5", "B6"),
+        )
+        self.assertIsNone(
+            script_requested_senjutsu_slots(sage_script, turn_number=1, battle_number=1, sp_ratio=1.0)
+        )
+
+        # 3. Auto-Sage Mode enter -> cast Senjutsu -> exit + Smart Finisher in BossMissionRunner
+        base_dir = Path(__file__).resolve().parent.parent
+        base_cfg = load_config(base_dir / "config.json")
+        tmpls = load_templates(base_cfg, base_dir)
+        blank = np.full((600, 960, 3), (30, 30, 30), dtype=np.uint8)
+        atk_patch = tmpls["btn_attack"].bgr
+        blank[358 : 358 + atk_patch.shape[0], 436 : 436 + atk_patch.shape[1]] = atk_patch
+        clk2 = FakeClock()
+        clk2.advance(50.0)
+        inp2 = FakeInputBackend(clk2)
+
+        def _make_slot(sid: str, kind: str, status: str, cx: int, cy: int) -> SlotState:
+            return SlotState(slot_id=sid, kind=kind, box=(cx - 20, cy - 20, 40, 40), center=(cx, cy), status=status)
+
+        hud_enter = BattleHudSnapshot(
+            anchor_box=(436, 358, 52, 53),
+            anchor_source="btn_attack",
+            hp_ratio=0.95,
+            cp_ratio=0.80,
+            sp_ratio=1.0,
+            sage_mode_active=False,
+            sage_toggle_box=(764, 394, 58, 54),
+            basic_slots={f"B{i}": _make_slot(f"B{i}", "basic", "ready", 200 + i * 50, 420) for i in range(1, 9)},
+            talent_slots={},
+            ring_slots={},
+            attack_slot=_make_slot("attack", "attack", "ready", 462, 384),
+            charge_slot=_make_slot("charge", "charge", "ready", 462, 440),
+        )
+        runner = BossMissionRunner(
+            replace(
+                base_cfg,
+                mission_mode="the_legendary_weapon",
+                auto_sage_mode_enabled=True,
+                auto_sage_min_sp=0.85,
+                smart_finisher_enabled=True,
+                smart_finisher_hp_threshold=0.18,
+                combat_skill_mode="classic",
+                combat_script_file="",
+                manual_attack_override=False,
+                poll_interval_seconds=0.01,
+                post_action_wait_seconds=0.01,
+            ),
+            templates=tmpls,
+            screen=FakeScreenBackend([blank, blank, blank]),
+            inputs=inp2,
+            clock=clk2,
+            dry_run=False,
+        )
+        runner._lw_boss_engaged = True
+        runner._last_sage_exit_click_at = 0.0
+        with mock.patch("bot.runner.inspect_battle_hud", return_value=hud_enter):
+            out_enter = runner._handle_combat_turn(clk2(), blank, 0, 0)
+        self.assertIsNotNone(out_enter)
+        assert out_enter is not None
+        self.assertEqual(out_enter.action, "enter_sage_mode")
+
+        # Once inside Sage Mode bar with B3 ready -> casts Senjutsu 1!
+        hud_in_sage = replace(hud_enter, sage_mode_active=True)
+        clk2.advance(1.5)
+        with mock.patch("bot.runner.inspect_battle_hud", return_value=hud_in_sage):
+            out_sen = runner._handle_combat_turn(clk2(), blank, 0, 0)
+        self.assertIsNotNone(out_sen)
+        assert out_sen is not None
+        self.assertEqual(out_sen.action, "cast_senjutsu_1")
+
+        # Smart Finisher: 1 enemy at 12% HP overrides Smart AI jutsu -> fast Attack!
+        fin_runner = BossMissionRunner(
+            replace(
+                base_cfg,
+                mission_mode="save_the_temple",
+                auto_sage_mode_enabled=False,
+                smart_finisher_enabled=True,
+                smart_finisher_hp_threshold=0.18,
+                combat_skill_mode="smart_ai",
+                manual_attack_override=False,
+                poll_interval_seconds=0.01,
+                post_action_wait_seconds=0.01,
+            ),
+            templates=tmpls,
+            screen=FakeScreenBackend([blank]),
+            inputs=inp2,
+            clock=clk2,
+            dry_run=False,
+        )
+        fin_runner._run_wave_count = 3
+        low_enemy = DetectedEnemyTarget(
+            index=0,
+            bar_box=(650, 260, 120, 10),
+            click_point=(710, 220),
+            hp_ratio=0.12,
+            bar_width=120,
+        )
+        with (
+            mock.patch("bot.runner.inspect_battle_hud", return_value=hud_enter),
+            mock.patch.object(fin_runner, "_detect_enriched_enemies", return_value=[low_enemy]),
+        ):
+            out_fin = fin_runner._handle_combat_turn(clk2(), blank, 0, 0)
+        self.assertIsNotNone(out_fin)
+        assert out_fin is not None
+        self.assertEqual(out_fin.action, "smart_ai_attack")
+
+        # 4. Full Daily Chain transitions into user's configured daily_chain_autofarm_mission
+        chain_runner = BossMissionRunner(
+            replace(
+                base_cfg,
+                mission_mode="full_daily_chain",
+                career_autopilot_enabled=False,
+                daily_chain_autofarm_mission="the_legendary_weapon",
+            ),
+            templates=tmpls,
+            screen=FakeScreenBackend([blank]),
+            inputs=inp2,
+            clock=clk2,
+            dry_run=True,
+        )
+        self.assertEqual(chain_runner._effective_mission_mode(), "hunting_house")
+        chain_runner._advance_full_daily_chain("hunting_house_done")
+        self.assertEqual(chain_runner._effective_mission_mode(), "eudemon_garden")
+        chain_runner._advance_full_daily_chain("eudemon_done")
+        self.assertEqual(chain_runner._effective_mission_mode(), "daily_tp_routine")
+        chain_runner._advance_full_daily_chain("daily_tp_done")
+        self.assertEqual(chain_runner.config.mission_mode, "the_legendary_weapon")
+
+        # 5. PerformanceWatchdog rolling 3-run degradation triggers proactive anti-lag refresh
+        wd = PerformanceWatchdog()
+        for dur in (95.0, 96.0, 94.0, 130.0, 132.0, 135.0):
+            wd.record_mission_duration("the_legendary_weapon", dur)
+        should_ref, ref_reason = wd.should_proactive_refresh("the_legendary_weapon", now=2000.0)
+        self.assertTrue(should_ref)
+        self.assertIn("Anti-Lag", ref_reason)
+
+        # 6. Mobile PWA Web Dashboard endpoints (/manifest.webmanifest, /sw.js, /api/mission, /api/settings, /api/reload)
+        cfg_web = replace(base_cfg)
+        ctrl = MacroController()
+        reloaded = {"called": False}
+        srv = CloudWebServer(
+            ctrl,
+            cfg_web,
+            host="127.0.0.1",
+            port=0,
+            on_reload_tab=lambda: (reloaded.__setitem__("called", True) or True),
+        )
+        srv.start()
+        try:
+            assert srv._httpd is not None
+            port = srv._httpd.server_address[1]
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/manifest.webmanifest", timeout=3.0) as resp:
+                mf = _json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(mf["short_name"], "NSHUB")
+            self.assertEqual(mf["display"], "standalone")
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/sw.js", timeout=3.0) as resp:
+                self.assertIn(b"skipWaiting", resp.read())
+
+            req_m = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/mission",
+                data=_json.dumps({"mission_mode": "full_daily_chain"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_m, timeout=3.0) as resp:
+                res_m = _json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(res_m["ok"])
+            self.assertEqual(cfg_web.mission_mode, "full_daily_chain")
+
+            req_s = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/settings",
+                data=_json.dumps({"auto_sage_mode_enabled": True, "smart_finisher_enabled": False}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_s, timeout=3.0) as resp:
+                res_s = _json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(res_s["ok"])
+            self.assertTrue(cfg_web.auto_sage_mode_enabled)
+            self.assertFalse(cfg_web.smart_finisher_enabled)
+
+            req_r = urllib.request.Request(f"http://127.0.0.1:{port}/api/reload", data=b"{}", method="POST")
+            with urllib.request.urlopen(req_r, timeout=3.0) as resp:
+                res_r = _json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(res_r["reloaded"])
+            self.assertTrue(reloaded["called"])
+        finally:
+            srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

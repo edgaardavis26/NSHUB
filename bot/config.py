@@ -1431,6 +1431,11 @@ class BotConfig:
     proactive_antilag_refresh: bool = True
     afk_keep_awake: bool = True
     shadow_teach_enabled: bool = False
+    smart_finisher_enabled: bool = True
+    smart_finisher_hp_threshold: float = 0.18
+    auto_sage_mode_enabled: bool = False
+    auto_sage_min_sp: float = 0.85
+    daily_chain_autofarm_mission: str = "the_legendary_weapon"
     templates: dict[str, TemplateSpec] = field(default_factory=dict)
 
     def resolve_templates_dir(self, base_dir: Path) -> Path:
@@ -1817,6 +1822,11 @@ def load_config(config_path: Path) -> BotConfig:
         proactive_antilag_refresh=bool(raw.get("proactive_antilag_refresh", True)),
         afk_keep_awake=bool(raw.get("afk_keep_awake", True)),
         shadow_teach_enabled=bool(raw.get("shadow_teach_enabled", False)),
+        smart_finisher_enabled=bool(raw.get("smart_finisher_enabled", True)),
+        smart_finisher_hp_threshold=max(0.05, min(0.50, float(raw.get("smart_finisher_hp_threshold", 0.18)))),
+        auto_sage_mode_enabled=bool(raw.get("auto_sage_mode_enabled", False)),
+        auto_sage_min_sp=max(0.20, min(1.0, float(raw.get("auto_sage_min_sp", 0.85)))),
+        daily_chain_autofarm_mission=str(raw.get("daily_chain_autofarm_mission", "the_legendary_weapon")).strip() or "the_legendary_weapon",
         templates=templates,
     )
 
@@ -1906,6 +1916,11 @@ def save_config(config: BotConfig, config_path: Path) -> None:
         "proactive_antilag_refresh": config.proactive_antilag_refresh,
         "afk_keep_awake": config.afk_keep_awake,
         "shadow_teach_enabled": config.shadow_teach_enabled,
+        "smart_finisher_enabled": config.smart_finisher_enabled,
+        "smart_finisher_hp_threshold": config.smart_finisher_hp_threshold,
+        "auto_sage_mode_enabled": config.auto_sage_mode_enabled,
+        "auto_sage_min_sp": config.auto_sage_min_sp,
+        "daily_chain_autofarm_mission": config.daily_chain_autofarm_mission,
         "templates": {
             name: {
                 "filename": spec.filename,

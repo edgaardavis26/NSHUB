@@ -82,6 +82,7 @@ from bot.combat_script import (
     ParsedCombatScript,
     evaluate_combat_script,
     load_combat_script_file,
+    script_requested_senjutsu_slots,
 )
 from bot.combat_slots import (
     CombatDecision,
@@ -868,13 +869,21 @@ class BossMissionRunner:
         self._disabled_battle_since = None
         logger.info("[Full Daily Chain] Tahap '%s' selesai -> lanjut: %s", stage_reason, nxt or "selesai")
         if nxt == "auto_farm":
-            choice = self.autopilot.choose_optimal_mission(
-                self.progress.current_level,
-                self.config.target_level,
-                self.base_dir,
-                self.brain,
-                daily_tp_done_today=True,
+            choice = (
+                self.autopilot.choose_optimal_mission(
+                    self.progress.current_level,
+                    self.config.target_level,
+                    self.base_dir,
+                    self.brain,
+                    daily_tp_done_today=True,
+                )
+                if self.config.career_autopilot_enabled
+                else None
             )
+            if choice is None:
+                pref_mode = str(self.config.daily_chain_autofarm_mission or "the_legendary_weapon").strip()
+                if pref_mode and pref_mode != "full_daily_chain":
+                    choice = (pref_mode, "target auto-farm pilihan user")
             if choice is not None:
                 new_mode, r_txt = choice
                 new_cat = get_catalog_mission_by_key(self.base_dir, new_mode)
@@ -2971,40 +2980,130 @@ class BossMissionRunner:
                 hud.anchor_box[2],
                 hud.anchor_box[3],
             )
-            # Auto-recovery: if Sage Mode / Senjutsu bar (SP 4-slot view) was accidentally opened,
-            # click the red handsign return toggle immediately (free UI toggle, does not spend turn!).
-            if hud.sage_mode_active and hud.sage_toggle_box is not None:
-                if (now - self._last_sage_exit_click_at) >= 0.85:
-                    sx, sy, sw, sh = hud.sage_toggle_box
-                    toggle_res = MatchResult(
-                        name="btn_sage_exit",
-                        matched=True,
-                        score=1.0,
-                        box=hud.sage_toggle_box,
-                        center=(sx + sw // 2, sy + sh // 2),
-                        reason="sage_mode_exit_toggle",
+            # Auto-Sage Mode / Senjutsu Burst + Accidental-Entry Guard:
+            # 1) Check if active Markdown script or auto_sage_mode_enabled intentionally requests Sage Mode right now.
+            want_sage_slots: tuple[str, ...] | None = None
+            if not self.restriction_seen_this_turn and not self.config.manual_attack_override:
+                script_for_sage = active_script if active_script is not None else self._load_active_combat_script()
+                cur_bnum = self._current_mission_battle_number()
+                if script_for_sage is not None and script_for_sage.rules:
+                    want_sage_slots = script_requested_senjutsu_slots(
+                        script_for_sage,
+                        turn_number=max(1, self.battle_turn_count),
+                        battle_number=cur_bnum,
+                        hp_ratio=hud.hp_ratio,
+                        cp_ratio=hud.cp_ratio,
+                        sp_ratio=hud.sp_ratio,
+                        restriction_active=self.restriction_seen_this_turn,
+                        active_enemies=(),
+                        enemy_hp_ratio=None,
                     )
-                    sp_tag = (
-                        f" (SP {hud.sp_ratio * 100:.0f}%)"
-                        if hud.sp_ratio is not None
-                        else ""
-                    )
-                    pt = self._perform_click(
-                        toggle_res,
-                        f"keluar dari bar Sage Mode / Senjutsu{sp_tag} kembali ke slot Jutsu normal",
-                        unhover=True,
-                        allow_self_heal=False,
-                    )
-                    self._last_sage_exit_click_at = self.clock()
-                    self.last_battle_activity_at = self._last_sage_exit_click_at
-                    self.inputs.sleep(0.22)
-                    return StepOutcome(
-                        action="exit_sage_mode",
-                        clicked_template="btn_sage_exit",
-                        click_point=pt,
-                    )
-                self.inputs.sleep(self.config.poll_interval_seconds)
-                return StepOutcome(action="wait_sage_exit")
+                if (
+                    want_sage_slots is None
+                    and self.config.auto_sage_mode_enabled
+                    and hud.sp_ratio is not None
+                    and hud.sp_ratio >= float(self.config.auto_sage_min_sp)
+                    and (cur_bnum >= 3 or not is_lw_mode)
+                ):
+                    want_sage_slots = ("B3", "B4", "B5", "B6")
+
+            # 2) If currently inside Sage Mode bar: cast ready Senjutsu when requested, otherwise exit cleanly!
+            if hud.sage_mode_active:
+                if want_sage_slots:
+                    for s_idx, sid in enumerate(want_sage_slots, start=1):
+                        slot = hud.basic_slots.get(sid)
+                        if (
+                            slot is not None
+                            and slot.status == "ready"
+                            and f"sage_{sid}" not in self.blocked_actions_this_turn
+                        ):
+                            sp_tag = f" (SP {hud.sp_ratio * 100:.0f}%)" if hud.sp_ratio is not None else ""
+                            sen_res = MatchResult(
+                                name=f"senjutsu_{s_idx}",
+                                matched=True,
+                                score=1.0,
+                                box=slot.box,
+                                center=slot.center,
+                                reason="auto_sage_senjutsu",
+                            )
+                            pt = self._perform_click(
+                                sen_res,
+                                f"pakai Senjutsu {s_idx} ({sid}) dalam Sage Mode{sp_tag}",
+                                unhover=True,
+                                allow_self_heal=False,
+                            )
+                            self.action_taken_this_turn = True
+                            self.last_turn_action_kind = f"sage_{sid}"
+                            self.last_turn_action_at = self.clock()
+                            self.last_battle_activity_at = self.last_turn_action_at
+                            self.inputs.sleep(min(0.22, self.config.post_action_wait_seconds * 0.7))
+                            return StepOutcome(
+                                action=f"cast_senjutsu_{s_idx}",
+                                clicked_template=f"senjutsu_{s_idx}",
+                                click_point=pt,
+                            )
+                # Exit Sage Mode if accidental OR if no Senjutsu slot is ready/available
+                if hud.sage_toggle_box is not None:
+                    if (now - self._last_sage_exit_click_at) >= 0.85:
+                        sx, sy, sw, sh = hud.sage_toggle_box
+                        toggle_res = MatchResult(
+                            name="btn_sage_exit",
+                            matched=True,
+                            score=1.0,
+                            box=hud.sage_toggle_box,
+                            center=(sx + sw // 2, sy + sh // 2),
+                            reason="sage_mode_exit_toggle",
+                        )
+                        sp_tag = (
+                            f" (SP {hud.sp_ratio * 100:.0f}%)"
+                            if hud.sp_ratio is not None
+                            else ""
+                        )
+                        pt = self._perform_click(
+                            toggle_res,
+                            f"keluar dari bar Sage Mode / Senjutsu{sp_tag} kembali ke slot Jutsu normal",
+                            unhover=True,
+                            allow_self_heal=False,
+                        )
+                        self._last_sage_exit_click_at = self.clock()
+                        self.last_battle_activity_at = self._last_sage_exit_click_at
+                        self.inputs.sleep(0.22)
+                        return StepOutcome(
+                            action="exit_sage_mode",
+                            clicked_template="btn_sage_exit",
+                            click_point=pt,
+                        )
+                    self.inputs.sleep(self.config.poll_interval_seconds)
+                    return StepOutcome(action="wait_sage_exit")
+            elif (
+                want_sage_slots
+                and hud.sage_toggle_box is not None
+                and (now - self._last_sage_exit_click_at) >= 1.2
+            ):
+                sx, sy, sw, sh = hud.sage_toggle_box
+                toggle_res = MatchResult(
+                    name="btn_sage_enter",
+                    matched=True,
+                    score=1.0,
+                    box=hud.sage_toggle_box,
+                    center=(sx + sw // 2, sy + sh // 2),
+                    reason="sage_mode_enter_toggle",
+                )
+                sp_tag = f" (SP {hud.sp_ratio * 100:.0f}%)" if hud.sp_ratio is not None else ""
+                pt = self._perform_click(
+                    toggle_res,
+                    f"aktifkan bar Sage Mode / Senjutsu{sp_tag}",
+                    unhover=True,
+                    allow_self_heal=False,
+                )
+                self._last_sage_exit_click_at = self.clock()
+                self.last_battle_activity_at = self._last_sage_exit_click_at
+                self.inputs.sleep(0.22)
+                return StepOutcome(
+                    action="enter_sage_mode",
+                    clicked_template="btn_sage_enter",
+                    click_point=pt,
+                )
 
         enemies = self._detect_enriched_enemies(
             frame,
@@ -3159,6 +3258,22 @@ class BossMissionRunner:
                     exact_enemy_hp=exact_hps,
                 )
                 if decision is not None:
+                    if (
+                        self.config.smart_finisher_enabled
+                        and len(enemies) == 1
+                        and primary_enemy_hp is not None
+                        and 0.0 < primary_enemy_hp <= float(self.config.smart_finisher_hp_threshold)
+                        and decision.skill_kind in ("basic", "talent")
+                        and hud.attack_slot.status == "ready"
+                        and "attack" not in effective_blocked
+                    ):
+                        decision = CombatDecision(
+                            action_key="attack",
+                            slot=hud.attack_slot,
+                            reason=f"smart_finisher:hp={primary_enemy_hp * 100:.0f}%",
+                            skill_kind="attack",
+                        )
+                        ai_reason = f"Smart Finisher (HP musuh {primary_enemy_hp * 100:.0f}% -> Attack hemat CP)"
                     if self.battle_turn_count <= 1 and self._current_run_opener_slot is None:
                         self._current_run_opener_slot = decision.action_key
                     chosen_enemy: DetectedEnemyTarget | None = None
@@ -3216,6 +3331,22 @@ class BossMissionRunner:
                         rng=self.rng,
                     )
                     if decision is not None:
+                        if (
+                            self.config.smart_finisher_enabled
+                            and len(enemies) == 1
+                            and primary_enemy_hp is not None
+                            and 0.0 < primary_enemy_hp <= float(self.config.smart_finisher_hp_threshold)
+                            and decision.skill_kind in ("basic", "talent")
+                            and hud.attack_slot.status == "ready"
+                            and "attack" not in effective_blocked
+                            and "attack" not in script.excluded_actions
+                        ):
+                            decision = CombatDecision(
+                                action_key="attack",
+                                slot=hud.attack_slot,
+                                reason=f"smart_finisher:hp={primary_enemy_hp * 100:.0f}%",
+                                skill_kind="attack",
+                            )
                         if decision.action_key != "charge" and len(enemies) >= 2:
                             jounin_tgt = (
                                 self._find_legendary_weapon_jounin_target(enemies)
@@ -7492,7 +7623,7 @@ class BossMissionRunner:
             return ok
         if self.config.proactive_antilag_refresh:
             should_ref, reason_txt = self.perf_watchdog.should_proactive_refresh(
-                self.config.mission_mode,
+                self._effective_mission_mode(),
                 now,
             )
             if should_ref:
